@@ -50,6 +50,16 @@ macro_rules! include_str {
         ::core::compile_error!("a std macro the caller shadows")
     };
 }
+macro_rules! concat {
+    ($($t:tt)*) => {
+        ::core::compile_error!("a std macro the caller shadows")
+    };
+}
+macro_rules! env {
+    ($($t:tt)*) => {
+        ::core::compile_error!("a std macro the caller shadows")
+    };
+}
 macro_rules! unreachable {
     ($($t:tt)*) => {
         ::core::compile_error!("a std macro the caller shadows")
