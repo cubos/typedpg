@@ -11,6 +11,7 @@ mod codegen;
 mod copy_in_macro;
 mod embed_migrations;
 mod from_row;
+mod include_path;
 mod migrations_hash;
 mod pg_type_map;
 mod query_macro;
