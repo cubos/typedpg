@@ -568,36 +568,45 @@ pub(crate) fn migration_file_paths(dirs: &[&Path]) -> Vec<PathBuf> {
 /// The items are anonymous constants, so the migrations' contents do not
 /// end up in the binary — only the dependency Cargo needs does. They do
 /// land in the crate's metadata, though, so they are emitted once per
-/// crate: every query would otherwise carry a copy of the migrations.
+/// crate: every query would otherwise carry a copy of the migrations. Each
+/// path is named relative to the crate (see [`crate::include_path`]), so
+/// the expansion does not change with the checkout.
 pub(crate) fn tracked_migrations_items(paths: &[PathBuf]) -> Vec<TokenStream> {
     // The crates whose migrations are already recorded: the macro server
     // serves every crate of a build, so the set is keyed by the crate.
     let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(crate_dir) = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
         // No crate to key on: record them every time.
-        return items(paths);
+        return items(paths, None);
     };
-    if !tracked.insert(crate_dir) {
+    if !tracked.insert(crate_dir.clone()) {
         return Vec::new();
     }
-    items(paths)
+    items(paths, Some(&crate_dir))
 }
 
 /// The crates whose migrations are already recorded as dependencies.
 static TRACKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// The `include_str!` items for each path.
-fn items(paths: &[PathBuf]) -> Vec<TokenStream> {
+/// The `include_str!` items for each path, relative to `manifest_dir`.
+fn items(paths: &[PathBuf], manifest_dir: Option<&Path>) -> Vec<TokenStream> {
     paths
         .iter()
-        .filter_map(|path| {
-            // A path that is not UTF-8 cannot be written as a literal:
-            // the dependency is not recorded, but the analysis still reads
-            // the file.
-            let path = path.to_str()?;
-            let path = syn::LitStr::new(path, Span::call_site());
-            Some(quote::quote! { const _: &str = ::core::include_str!(#path); })
+        // A path that is not UTF-8 cannot be written as a literal: the
+        // dependency is not recorded, but the analysis still reads the file.
+        .filter(|path| path.to_str().is_some())
+        .map(|path| {
+            let include = match manifest_dir {
+                Some(dir) => crate::include_path::include_str(path, dir),
+                // Without a crate to resolve against, keep the spelling the
+                // analysis read: the dependency is still recorded.
+                None => {
+                    let literal = syn::LitStr::new(&path.to_string_lossy(), Span::call_site());
+                    quote::quote! { ::core::include_str!(#literal) }
+                }
+            };
+            quote::quote! { const _: &str = #include; }
         })
         .collect()
 }
@@ -884,6 +893,25 @@ mod catalog_tests {
         assert!(text.contains("0001_a.sql"), "{text}");
         // An anonymous constant: the migrations' contents stay out of the
         // binary.
+        assert!(text.contains("const _"), "{text}");
+    }
+
+    /// The dependency items are part of the crate's expansion, so they must
+    /// not name the checkout either: the same crate in two worktrees has to
+    /// expand to the same tokens.
+    #[test]
+    fn the_dependency_items_name_the_migrations_relative_to_the_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("0001_a.sql"), "CREATE TABLE a ();").unwrap();
+        let paths = super::migration_file_paths(&[dir.path()]);
+
+        let text: String = super::items(&paths, Some(dir.path()))
+            .iter()
+            .map(|i| i.to_string())
+            .collect();
+        assert!(!text.contains(&dir.path().display().to_string()), "{text}");
+        assert!(text.contains("CARGO_MANIFEST_DIR"), "{text}");
+        assert!(text.contains("0001_a.sql"), "{text}");
         assert!(text.contains("const _"), "{text}");
     }
 
