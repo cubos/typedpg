@@ -334,6 +334,44 @@ mod tests {
         }
     }
 
+    /// A CHECK over a call tree (`char_length(message) BETWEEN 1 AND 72`)
+    /// bounds the same expression in a WHEN.
+    #[test]
+    fn a_check_over_an_expression_decides_a_branch() {
+        let mut db = typedpg_analyzer::PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE TABLE v (
+                id uuid PRIMARY KEY,
+                message text CHECK (message IS NULL OR char_length(message) BETWEEN 1 AND 72)
+             );",
+        )
+        .unwrap();
+        let sql = "SELECT CASE WHEN char_length(message) > 72 THEN 1 ELSE 2 END FROM v";
+        let findings = lint_rule(&db, sql, RULE);
+        assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+        assert_eq!(
+            &sql[findings[0].span.clone()],
+            "WHEN char_length(message) > 72 THEN 1",
+            "{sql}"
+        );
+        assert!(
+            findings[0].message.contains(
+                "never taken: its condition is never true (`char_length(message)` is always \
+                 between 1 and 72 where this is evaluated)"
+            ),
+            "{sql}: {}",
+            findings[0].message
+        );
+        assert!(findings[0].fix.is_empty());
+        for sql in [
+            "SELECT CASE WHEN char_length(message) > 50 THEN 1 ELSE 2 END FROM v",
+            "SELECT CASE WHEN char_length(message) <= 100 THEN 1 ELSE 2 END FROM v",
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
+        }
+    }
+
     #[test]
     fn a_simple_case_value_the_operand_never_equals_is_reported() {
         let mut db = typedpg_analyzer::PgCatalog::new().unwrap();

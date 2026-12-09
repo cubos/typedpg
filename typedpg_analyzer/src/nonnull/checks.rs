@@ -860,12 +860,91 @@ const MAX_INLINE_DEPTH: usize = 8;
 /// What a literal of a constraint is about: a column, or an expression
 /// over one whose value a JSON constraint speaks of — a key of a jsonb
 /// value (`x -> 'k'`, as text `x ->> 'k'`) or the JSON type of one
-/// (`jsonb_typeof(x)`), with the built-in operators and function.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// (`jsonb_typeof(x)`), with the built-in operators and function — or a
+/// call tree over the relation's columns (see [`ExprSubject`]).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Subject {
     Column(String),
     Field(Box<Subject>, String, bool),
     Typeof(Box<Subject>),
+    Expr(ExprSubject),
+}
+
+// `ast::Node` carries no `Eq` / `Hash` (a few of its nodes hold floats);
+// a subject is equal to itself and the name identifies it.
+impl Eq for Subject {}
+
+impl std::hash::Hash for Subject {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name().hash(state);
+    }
+}
+
+/// An expression over the relation's columns a constraint compares with
+/// constants: a tree of plain function calls, constants and columns (see
+/// [`super::exprs::function_tree`]) whose every call resolved, when the
+/// constraint was created, to an IMMUTABLE routine. The value is typed
+/// `numeric` for the reading of its constants (see [`Subject::ty`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExprSubject {
+    /// The expression as the constraint wrote it, its columns bare.
+    node: ast::Node,
+    /// The routine each call resolved to, in tree order (the same order
+    /// as [`super::exprs::FunctionTree::calls`]).
+    procs: Vec<crate::oid::PgProcOid>,
+    /// Every call is strict (a NULL argument gives a NULL result), so an
+    /// arm of a clause saying a column it reads is NULL has it NULL.
+    strict: bool,
+    /// The columns it reads.
+    columns: HashSet<String>,
+}
+
+impl ExprSubject {
+    fn node(&self, qualifier: Option<&str>) -> ast::Node {
+        let mut node = self.node.clone();
+        node.rewrite(&mut |_| true, &mut |n| {
+            let ast::Node::ColumnRef(c) = n else {
+                return;
+            };
+            let Some(name) = crate::expr::extract_string_fields(&c.fields)
+                .last()
+                .cloned()
+            else {
+                return;
+            };
+            let mut fields: Vec<Option<ast::Node>> = Vec::new();
+            if let Some(q) = qualifier {
+                fields.push(string_node(q));
+            }
+            fields.push(string_node(&name));
+            c.fields = fields;
+            c.location = -1;
+        });
+        node
+    }
+
+    fn renamed(&self, rename: &dyn Fn(&str) -> String) -> ExprSubject {
+        let mut node = self.node.clone();
+        node.rewrite(&mut |_| true, &mut |n| {
+            let ast::Node::ColumnRef(c) = n else {
+                return;
+            };
+            let Some(name) = crate::expr::extract_string_fields(&c.fields)
+                .last()
+                .cloned()
+            else {
+                return;
+            };
+            c.fields = vec![string_node(&rename(&name))];
+            c.location = -1;
+        });
+        ExprSubject {
+            node,
+            procs: self.procs.clone(),
+            strict: self.strict,
+            columns: self.columns.iter().map(|c| rename(c)).collect(),
+        }
+    }
 }
 
 impl Subject {
@@ -873,6 +952,14 @@ impl Subject {
     pub(crate) fn name(&self) -> String {
         match self {
             Subject::Column(c) => c.clone(),
+            // By the expression without its source locations and the
+            // routines it resolved to: the same call tree written twice
+            // in a constraint is one subject.
+            Subject::Expr(e) => format!(
+                "\u{2}Expr({}, {:?})",
+                super::exprs::key(Some(&e.node)),
+                e.procs
+            ),
             other => format!("\u{2}{other:?}"),
         }
     }
@@ -884,6 +971,29 @@ impl Subject {
             Subject::Column(c) => column_type(c),
             Subject::Field(_, _, false) => Some(oid::JSONB),
             Subject::Field(_, _, true) | Subject::Typeof(_) => Some(oid::TEXT),
+            // The ordered space of `numeric` reads every integer and
+            // numeric constant exactly, and never strengthens one as an
+            // integer's.
+            Subject::Expr(_) => Some(oid::NUMERIC),
+        }
+    }
+
+    /// Whether it is, or is a key / JSON type of, a call tree (see
+    /// [`ExprSubject`]).
+    fn over_call_tree(&self) -> bool {
+        match self {
+            Subject::Expr(_) => true,
+            Subject::Field(x, _, _) | Subject::Typeof(x) => x.over_call_tree(),
+            Subject::Column(_) => false,
+        }
+    }
+
+    /// The routines the expression's calls resolved to, in tree order (none
+    /// for the other subjects).
+    fn procs(&self) -> &[crate::oid::PgProcOid] {
+        match self {
+            Subject::Expr(e) => &e.procs,
+            _ => &[],
         }
     }
 
@@ -893,29 +1003,25 @@ impl Subject {
             Subject::Column(c) => Subject::Column(rename(c)),
             Subject::Field(x, k, t) => Subject::Field(Box::new(x.renamed(rename)), k.clone(), *t),
             Subject::Typeof(x) => Subject::Typeof(Box::new(x.renamed(rename))),
+            Subject::Expr(e) => Subject::Expr(e.renamed(rename)),
         }
     }
 
     /// The expression as the parser makes it, its column qualified by
     /// `qualifier` (or bare): what a query reading it writes.
     pub(crate) fn node(&self, qualifier: Option<&str>) -> ast::Node {
-        let string = |s: &str| {
-            Some(ast::Node::String(NodeBox::new(ast::String {
-                sval: s.to_owned(),
-            })))
-        };
         match self {
             Subject::Column(c) => ast::Node::ColumnRef(NodeBox::new(ast::ColumnRef {
                 fields: qualifier
                     .into_iter()
                     .chain([c.as_str()])
-                    .map(string)
+                    .map(string_node)
                     .collect(),
                 location: -1,
             })),
             Subject::Field(x, k, text) => ast::Node::AExpr(NodeBox::new(ast::AExpr {
                 kind: ast::AExprKind::AexprOp,
-                name: vec![string(if *text { "->>" } else { "->" })],
+                name: vec![string_node(if *text { "->>" } else { "->" })],
                 lexpr: Some(x.node(qualifier)),
                 rexpr: Some(ast::Node::AConst(NodeBox::new(ast::AConst {
                     isnull: false,
@@ -927,24 +1033,33 @@ impl Subject {
                 location: -1,
             })),
             Subject::Typeof(x) => ast::Node::FuncCall(NodeBox::new(ast::FuncCall {
-                funcname: vec![string("jsonb_typeof")],
+                funcname: vec![string_node("jsonb_typeof")],
                 args: vec![Some(x.node(qualifier))],
                 funcformat: ast::CoercionForm::CoerceExplicitCall,
                 location: -1,
                 ..Default::default()
             })),
+            Subject::Expr(e) => e.node(qualifier),
         }
     }
 }
 
+fn string_node(s: &str) -> Option<ast::Node> {
+    Some(ast::Node::String(NodeBox::new(ast::String {
+        sval: s.to_owned(),
+    })))
+}
+
 impl Cx<'_> {
     /// What `n` is about, when a literal can be: a column, a parameter
-    /// standing for one, or a key / JSON type of one.
+    /// standing for one, or a key / JSON type of one — or a call tree over
+    /// the relation's columns (see [`ExprSubject`]).
     fn subject_of(&self, n: Option<&ast::Node>) -> Option<Subject> {
         use crate::nonnull::{JsonbBuiltin as J, StrictNode as S};
-        match n? {
+        let n = n?;
+        let subject = match n {
             ast::Node::ColumnRef(_) => {
-                let c = column_name(n)?;
+                let c = column_name(Some(n))?;
                 match self.env {
                     // A body's names are its parameters.
                     Some(env) => env.get(&c).cloned(),
@@ -973,18 +1088,85 @@ impl Cx<'_> {
                     "->>" if self.trust.trusts(e.location, S::Jsonb(J::FieldText)) => true,
                     _ => return None,
                 };
-                let x = self.subject_of(e.lexpr.as_ref())?;
+                // Over a column (or a key of one) only: a call tree's
+                // facts are its value's, matched with the routines it
+                // resolved to (see [`ExprSubject`]).
+                let x = self
+                    .subject_of(e.lexpr.as_ref())
+                    .filter(|x| !x.over_call_tree())?;
                 let key = string_constant(e.rexpr.as_ref())?;
                 Some(Subject::Field(Box::new(x), key, text))
             }
             ast::Node::FuncCall(f) if self.trust.trusts(f.location, S::Jsonb(J::Typeof)) => {
                 let [arg] = f.args.as_slice() else {
-                    return None;
+                    return self.expr_subject(n);
                 };
-                Some(Subject::Typeof(Box::new(self.subject_of(arg.as_ref())?)))
+                self.subject_of(arg.as_ref())
+                    .filter(|x| !x.over_call_tree())
+                    .map(|x| Subject::Typeof(Box::new(x)))
             }
             _ => None,
+        };
+        subject.or_else(|| self.expr_subject(n))
+    }
+
+    /// The expression subject `n` is, when it is a call tree over the
+    /// relation's columns whose every call resolved to an IMMUTABLE routine
+    /// — and, inside a `LANGUAGE sql` body, never (its names are the
+    /// body's parameters).
+    fn expr_subject(&self, n: &ast::Node) -> Option<Subject> {
+        if self.env.is_some() {
+            return None;
         }
+        let tree = super::exprs::function_tree(Some(n))?;
+        for c in &tree.columns {
+            if (self.column_type)(c).is_none() || (self.is_composite)(c) {
+                return None;
+            }
+        }
+        let mut procs = Vec::with_capacity(tree.calls.len());
+        let mut strict = true;
+        for f in &tree.calls {
+            let proc = self.trust.call(f.location)?;
+            let p = self.snapshot.pg_proc.get(&proc)?;
+            // The constraint held when the row was written; the query runs
+            // later, under other settings. A query that may set a STABLE
+            // routine's GUCs sees another value, so only IMMUTABLE counts.
+            if p.provolatile != crate::pg_catalog::ProVolatile::Immutable {
+                return None;
+            }
+            // A parameter left to its DEFAULT runs that expression too,
+            // and nothing says it is immutable.
+            if f.args.len() != p.proargtypes.len() {
+                return None;
+            }
+            // The routine's current strictness, and the argument
+            // coercions' as the constraint resolved them: a NULL column
+            // argument gives a NULL result only then.
+            strict &= p.proisstrict
+                && self
+                    .trust
+                    .trusts(f.location, crate::nonnull::StrictNode::Func);
+            procs.push(proc);
+        }
+        let subject = Subject::Expr(ExprSubject {
+            node: n.clone(),
+            procs,
+            strict,
+            columns: tree.columns.into_iter().collect(),
+        });
+        // A name some column has would mix the two up in the literals'
+        // maps.
+        if (self.column_type)(&subject.name()).is_some() {
+            return None;
+        }
+        Some(subject)
+    }
+
+    /// Whether the subject named `name` is an expression (see
+    /// [`ExprSubject`]).
+    fn expr_name(&self, name: &str) -> bool {
+        matches!(self.subjects.borrow().get(name), Some(Subject::Expr(_)))
     }
 
     /// The name of what `n` is about (see [`Cx::subject_of`]), registered.
@@ -1615,6 +1797,65 @@ impl RelationChecks {
                     }
                 }
             }
+            // An expression subject's value: a clause left with several
+            // arms says it satisfies one arm's comparisons, provided every
+            // arm left either states some or has it NULL — itself, or a
+            // column a strict call reads (a NULL argument gives a NULL
+            // result). An arm with neither may hold of any non-NULL value,
+            // so it leaves the clause saying nothing.
+            for clause in &self.expr_clauses {
+                let survivors: Vec<&Vec<Lit>> = clause
+                    .arms
+                    .iter()
+                    .filter(|arm| !arm.iter().any(|l| self.refuted(l, k, &s)))
+                    .collect();
+                if survivors.len() < 2 {
+                    continue;
+                }
+                for (name, subject) in &self.subjects {
+                    let Subject::Expr(e) = subject else {
+                        continue;
+                    };
+                    let mut arms: Vec<Vec<ValPred>> = Vec::new();
+                    let mut usable = true;
+                    for arm in &survivors {
+                        if arm.iter().any(|l| matches!(l, Lit::IsNull(a) if a == name)) {
+                            continue;
+                        }
+                        if e.strict
+                            && arm
+                                .iter()
+                                .any(|l| matches!(l, Lit::IsNull(a) if e.columns.contains(a)))
+                        {
+                            continue;
+                        }
+                        let preds: Vec<ValPred> = arm
+                            .iter()
+                            .filter_map(|l| match l {
+                                Lit::Val(c, p) if c == name => Some(p.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        if preds.is_empty() {
+                            usable = false;
+                            break;
+                        }
+                        if !arms.contains(&preds) {
+                            arms.push(preds);
+                        }
+                    }
+                    if !usable || arms.is_empty() || arms.len() > MAX_ARMS {
+                        continue;
+                    }
+                    if arms.len() == 1 {
+                        for p in arms.into_iter().next().expect("one arm") {
+                            changed |= learn(&mut s, &Lit::Val(name.clone(), p));
+                        }
+                    } else {
+                        changed |= learn(&mut s, &Lit::Val(name.clone(), ValPred::AnyOf(arms)));
+                    }
+                }
+            }
             if !changed {
                 break;
             }
@@ -1646,7 +1887,10 @@ impl RelationChecks {
         };
         let mut out = HashSet::new();
         for (name, subject) in &self.subjects {
-            if !s.non_null.contains(name) {
+            // A call tree's non-NULL fact would be matched by its text
+            // alone, whatever routines a query's calls resolve to: only its
+            // value predicates, which carry them, leave the constraints.
+            if !s.non_null.contains(name) || subject.over_call_tree() {
                 continue;
             }
             out.extend(keys(subject));
@@ -1784,6 +2028,30 @@ impl RelationChecks {
         if !self.expr_clauses.is_empty() {
             let se = self.learn_expressions(k, &s);
             out.exprs.extend(self.expression_facts(alias, k, &se));
+            // What the constraints say of each expression subject's value,
+            // under the forms a query writes it in: qualified by the alias,
+            // or bare. The routines it resolved to travel with each, so a
+            // query's expression must resolve to the same ones.
+            let mut seen: HashSet<(String, Vec<crate::oid::PgProcOid>, ValPred)> = HashSet::new();
+            for (name, subject) in &self.subjects {
+                if !matches!(subject, Subject::Expr(_)) {
+                    continue;
+                }
+                let preds = self.preds_of(name, k, &se);
+                if preds.is_empty() {
+                    continue;
+                }
+                let procs = subject.procs().to_vec();
+                for q in [Some(alias), None] {
+                    let key = super::exprs::key(Some(&subject.node(q)));
+                    for p in &preds {
+                        let entry = (key.clone(), procs.clone(), p.clone());
+                        if seen.insert(entry.clone()) {
+                            out.expr_preds.push(entry);
+                        }
+                    }
+                }
+            }
         }
         for c in &s.null {
             out.nulls.insert(col(c));
@@ -2623,6 +2891,11 @@ fn case_dnf(c: &ast::CaseExpr, positive: bool, cx: &Cx<'_>) -> Option<Vec<Vec<Li
                 Some(one(Lit::Other))
             }
             Some(Some(col)) => {
+                // A call tree's value compares by the built-in `=`
+                // [`StrictNode::StdCompare`] records alone.
+                if cx.expr_name(col) && !cx.trust.trusts(when.location, StrictNode::StdCompare) {
+                    return Some(one(Lit::Other));
+                }
                 let v = cx
                     .subject_type(col)
                     .and_then(|t| super::literal_for(w, t, cx.snapshot));
@@ -2860,6 +3133,14 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                         },
                         _ => return other,
                     };
+                    // A call tree's value compares as an integer or a
+                    // number only under the built-in comparison
+                    // [`StrictNode::StdCompare`] records; another operator
+                    // of the name, or float operands, may compare it
+                    // otherwise.
+                    if cx.expr_name(&c) && !cx.trust.trusts(e.location, StrictNode::StdCompare) {
+                        return other;
+                    }
                     let p = match op.as_str() {
                         "=" => ValPred::In(vec![v]),
                         "<>" => ValPred::NotIn(vec![v]),
@@ -2877,6 +3158,12 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                     else {
                         return other;
                     };
+                    // `IN` is a disjunction of equalities over the same
+                    // value: a call tree's value is read by comparisons
+                    // (`StdCompare`) alone.
+                    if cx.expr_name(&c) {
+                        return other;
+                    }
                     let Some(t) = cx.subject_type(&c) else {
                         return other;
                     };
@@ -2898,6 +3185,11 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                     let Some(c) = scalar(l.as_ref()) else {
                         return other;
                     };
+                    // As `IN`: an array comparison is no plain comparison
+                    // of the value.
+                    if cx.expr_name(&c) {
+                        return other;
+                    }
                     let Some(t) = cx.subject_type(&c) else {
                         return other;
                     };
@@ -2925,6 +3217,11 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                         },
                         _ => return other,
                     };
+                    // An `IS DISTINCT FROM` is no strict comparison of the
+                    // value; only the readings above take a call tree.
+                    if cx.expr_name(&c) {
+                        return other;
+                    }
                     let distinct = (kind == K::AexprDistinct) == positive;
                     if distinct {
                         vec![
@@ -2947,6 +3244,11 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                     else {
                         return other;
                     };
+                    // As a written comparison: between integer or numeric
+                    // operands, by the built-in operator.
+                    if cx.expr_name(&c) && !cx.trust.trusts(e.location, StrictNode::StdCompare) {
+                        return other;
+                    }
                     let (Some(a), Some(b)) = (
                         list.items.first().and_then(|n| lit(n.as_ref(), &c)),
                         list.items.get(1).and_then(|n| lit(n.as_ref(), &c)),
