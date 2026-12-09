@@ -408,9 +408,9 @@ struct Placement {
     suppressed: bool,
 }
 
-/// The placement of a change no reported statement could be found for (the
-/// replay failed, or only an `extra_migrations` file makes it): the first
-/// line of the first new migration.
+/// The placement of a change no reported statement showed (the replay
+/// failed, or no state it reached has the change): the first line of the
+/// first new migration.
 fn fallback_placement(schema: &NewSchema<'_>) -> Placement {
     let file = schema.first_new;
     let sql = &schema.files[file].sql;
@@ -509,6 +509,21 @@ impl MigrationObserver for Replay<'_, '_> {
             return;
         }
         let mut state = catalog.clone();
+        // The `extra_migrations` files that sort after this one have not
+        // been replayed yet, so `catalog` lacks what they create (a role a
+        // deployed query runs as, the grants it relies on). They are applied
+        // to the state checked, so it is the schema as built if the new
+        // migrations stopped at this statement. A file that fails on it
+        // depends on an object a later migration creates: it is left out.
+        for file in &self.schema.files[self.file + 1..] {
+            if file.lint != MigrationLint::None {
+                continue;
+            }
+            let mut with_extra = state.clone();
+            if with_extra.apply_migration(&file.path, &file.sql).is_ok() {
+                state = with_extra;
+            }
+        }
         if (self.schema.prepare)(&mut state).is_err() {
             return;
         }
@@ -4008,6 +4023,90 @@ mod tests {
             )),
             "it no longer runs: column \"secret\" does not exist"
         );
+    }
+
+    #[test]
+    fn a_change_that_shows_after_a_trailing_extra_migration_is_placed_on_its_statement() {
+        // The role the deployed query runs as is created by an
+        // `extra_migrations` file that sorts after the new migration.
+        const TABLE: &str = "CREATE TABLE v (id uuid PRIMARY KEY, message text CONSTRAINT \
+                             v_message CHECK (message IS NULL OR (char_length(message) BETWEEN 1 \
+                             AND 72 AND message !~ '[[:cntrl:]]')));";
+        const ROLES: &str = "CREATE ROLE analysis_c;\nGRANT SELECT, INSERT ON ALL TABLES IN \
+                             SCHEMA public TO analysis_c;";
+        const WIDER: &str = "ALTER TABLE v DROP CONSTRAINT v_message;\n\
+                             ALTER TABLE v ADD CONSTRAINT v_message CHECK (message IS NULL OR \
+                             (char_length(message) BETWEEN 1 AND 72 AND message !~ \
+                             '[[:cntrl:]]' AND message <> 'x'));";
+        let mut old_catalog = PgCatalog::new().unwrap();
+        for (path, sql) in [("0001.sql", TABLE), ("9000.sql", ROLES)] {
+            old_catalog.apply_migration(path, sql).unwrap();
+        }
+        let query = DeployedQuery {
+            sql: "INSERT INTO v (id, message) VALUES ($1, $2)".to_owned(),
+            locations: vec!["src/q.rs:1".to_owned()],
+            roles: vec!["analysis_c".to_owned()],
+            kind: DeployedKind::Query,
+        };
+        let check = |wider: &str| {
+            let files = vec![
+                MigrationFile {
+                    path: "0001.sql".to_owned(),
+                    sql: TABLE.to_owned(),
+                    lint: MigrationLint::SchemaOnly,
+                },
+                MigrationFile {
+                    path: "0002.sql".to_owned(),
+                    sql: wider.to_owned(),
+                    lint: MigrationLint::All,
+                },
+                MigrationFile {
+                    path: "9000.sql".to_owned(),
+                    sql: ROLES.to_owned(),
+                    lint: MigrationLint::None,
+                },
+            ];
+            let mut new_catalog = PgCatalog::new().unwrap();
+            for file in &files {
+                new_catalog.apply_migration(&file.path, &file.sql).unwrap();
+            }
+            deployed_query_breakage(
+                &Deployment {
+                    reference: "origin/main",
+                    catalog: &old_catalog,
+                    queries: std::slice::from_ref(&query),
+                    decoding: Decoding::TypeScript { types: &NO_TYPES },
+                },
+                &NewSchema {
+                    files: &files,
+                    first_new: 1,
+                    use_transaction: true,
+                    catalog: &new_catalog,
+                    prepare: &|_| Ok(()),
+                },
+                &LintOptions::default(),
+            )
+        };
+        // Placed on the statement that adds the conjunct, not on the first
+        // migration: the role the query runs as only exists after the
+        // trailing extra migration, which the replay has to account for.
+        let findings = check(WIDER);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding.file, 1);
+        assert_eq!(
+            &WIDER[finding.finding.span.clone()],
+            "ALTER TABLE v ADD CONSTRAINT v_message CHECK (message IS NULL OR \
+             (char_length(message) BETWEEN 1 AND 72 AND message !~ '[[:cntrl:]]' AND message <> \
+             'x'))"
+        );
+        // An allow comment above it suppresses the finding.
+        let allowed = format!(
+            "ALTER TABLE v DROP CONSTRAINT v_message;\n\
+             -- typedpg-lint: allow(deployed_query_breakage)\n{}",
+            WIDER.split_once('\n').unwrap().1
+        );
+        assert!(check(&allowed).is_empty(), "{:?}", check(&allowed));
     }
 
     #[test]
