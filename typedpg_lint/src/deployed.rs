@@ -3845,6 +3845,116 @@ mod tests {
         }
     }
 
+    /// A CHECK re-created with a range widened is no new restriction: a
+    /// comparison of the same expression with integer constants whose
+    /// interval the old one's contains. Issue #320's case, a text's length
+    /// between bounds.
+    #[test]
+    fn a_check_widened_by_a_range() {
+        const V: &str = "CREATE TABLE v (
+                id uuid PRIMARY KEY,
+                message text CONSTRAINT v_message CHECK (message IS NULL OR
+                    (char_length(message) BETWEEN 1 AND 72 AND message !~ '[[:cntrl:]]'))
+            );";
+        let replace = |check: &str| {
+            format!(
+                "ALTER TABLE v DROP CONSTRAINT v_message;\n\
+                 ALTER TABLE v ADD CONSTRAINT v_message CHECK ({check});"
+            )
+        };
+        let queries = &["INSERT INTO v (id, message) VALUES ($id, $m)"];
+        for widened in [
+            // The issue: a longer message.
+            "message IS NULL OR (char_length(message) BETWEEN 1 AND 4096 \
+             AND message !~ '[[:cntrl:]]')",
+            // A lower lower bound.
+            "message IS NULL OR (char_length(message) BETWEEN 0 AND 72 \
+             AND message !~ '[[:cntrl:]]')",
+            // The same range, written as comparisons.
+            "message IS NULL OR (char_length(message) >= 1 AND char_length(message) <= 4096 \
+             AND message !~ '[[:cntrl:]]')",
+        ] {
+            let findings = check(&[V], &[&replace(widened)], queries);
+            assert!(findings.is_empty(), "{widened}: {:?}", messages(&findings));
+        }
+        // The issue's exact flow: dropped, re-added `NOT VALID`, validated.
+        let flow = "ALTER TABLE v DROP CONSTRAINT v_message;
+            ALTER TABLE v ADD CONSTRAINT v_message CHECK (message IS NULL OR
+                (char_length(message) BETWEEN 1 AND 4096 AND message !~ '[[:cntrl:]]')) NOT VALID;
+            ALTER TABLE v VALIDATE CONSTRAINT v_message;";
+        let findings = check(&[V], &[flow], queries);
+        assert!(findings.is_empty(), "{}", messages(&findings).join("\n"));
+        for narrowed in [
+            // A higher lower bound.
+            "message IS NULL OR (char_length(message) BETWEEN 2 AND 4096 \
+             AND message !~ '[[:cntrl:]]')",
+            // A lower upper bound.
+            "message IS NULL OR (char_length(message) BETWEEN 1 AND 50 \
+             AND message !~ '[[:cntrl:]]')",
+            // 72 itself no longer allowed.
+            "message IS NULL OR (char_length(message) >= 1 AND char_length(message) < 72 \
+             AND message !~ '[[:cntrl:]]')",
+        ] {
+            let findings = check(&[V], &[&replace(narrowed)], queries);
+            assert_eq!(findings.len(), 1, "{narrowed}: {:?}", messages(&findings));
+            assert!(
+                messages(&findings)[0].contains("it may reject the rows the deployed code writes"),
+                "{narrowed}: {:?}",
+                messages(&findings)
+            );
+        }
+    }
+
+    /// A range over a column the check reading takes whole (`n > 0` is its
+    /// bounds), one over an expression it cannot read (`abs(n) < 10`), and
+    /// one over a float, which is no `StrictNode::StdCompare`: an integer
+    /// constant becomes another number as a float.
+    #[test]
+    fn a_check_widened_by_a_comparison_range() {
+        const W: &str = "CREATE TABLE w (
+                id integer PRIMARY KEY,
+                n numeric CONSTRAINT w_n CHECK (n > 0),
+                CONSTRAINT w_abs CHECK (abs(n) < 10),
+                x float8 CONSTRAINT w_x CHECK (x * 1 < 10)
+            );";
+        let replace = |name: &str, check: &str| {
+            format!(
+                "ALTER TABLE w DROP CONSTRAINT {name};\n\
+                 ALTER TABLE w ADD CONSTRAINT {name} CHECK ({check});"
+            )
+        };
+        let n_query = &["UPDATE w SET n = $n WHERE id = $id"];
+        let x_query = &["UPDATE w SET x = $x WHERE id = $id"];
+        // The column's own range: 0 admitted, nothing else changed.
+        let findings = check(&[W], &[&replace("w_n", "n >= 0")], n_query);
+        assert!(findings.is_empty(), "{:?}", messages(&findings));
+        // The same on `n`, over an expression: the reading is not the
+        // column's, so only the range rule implies it.
+        for widened in ["abs(n) <= 10", "abs(n) < 100"] {
+            let findings = check(&[W], &[&replace("w_abs", widened)], n_query);
+            assert!(findings.is_empty(), "{widened}: {:?}", messages(&findings));
+        }
+        // Narrowed: a value the old check allowed fails.
+        assert_eq!(
+            only(&check(&[W], &[&replace("w_n", "n >= 1")], n_query)),
+            "its UPDATE of w writes column n, which CHECK constraint \"w_n\" now limits it to at \
+             least 1 instead of above 0: writing another value fails"
+        );
+        assert_eq!(
+            only(&check(&[W], &[&replace("w_abs", "abs(n) < 5")], n_query)),
+            "its UPDATE of w writes column n, which the new CHECK constraint \"w_abs\" reads: it \
+             may reject the rows the deployed code writes"
+        );
+        // A float comparison is left out of the range rule (its integer
+        // constants may round), so even this widening is not proven and is
+        // still reported.
+        assert_eq!(
+            only(&check(&[W], &[&replace("w_x", "x * 1 < 20")], x_query)),
+            "its UPDATE of w writes column x, which the new CHECK constraint \"w_x\" reads: it \
+             may reject the rows the deployed code writes"
+        );
+    }
+
     /// A value the deployed code doesn't know breaks it as far as what it
     /// decodes the column into narrows: a mapped Rust enum fails to decode
     /// a new label, a Rust `String` takes any; a TypeScript literal union
