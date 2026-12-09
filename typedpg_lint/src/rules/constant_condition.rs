@@ -936,6 +936,113 @@ mod tests {
         }
     }
 
+    /// A CHECK over a call tree — `char_length(message) BETWEEN 1 AND 72`
+    /// — bounds the same expression a query writes: the same calls, over
+    /// the same columns, resolved to the same routines. Its value is still
+    /// NULL when a column it reads is (a CONSTRAINT's arm saying so may
+    /// hold), so only `never true` is proven without the column's NOT NULL.
+    #[test]
+    fn checks_over_expressions_bound_their_values() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE TABLE v (
+                id uuid PRIMARY KEY,
+                message text CHECK (message IS NULL OR char_length(message) BETWEEN 1 AND 72)
+             );
+             CREATE TABLE w (
+                id integer PRIMARY KEY,
+                n numeric CHECK (abs(n) < 10)
+             );
+             CREATE TABLE nv (id integer PRIMARY KEY, message text);
+             ALTER TABLE nv ADD CONSTRAINT nv_message CHECK (
+                message IS NULL OR char_length(message) BETWEEN 1 AND 72) NOT VALID;
+             CREATE FUNCTION slow(text) RETURNS integer LANGUAGE sql STABLE
+                AS 'SELECT char_length($1)';
+             CREATE TABLE sv (
+                id integer PRIMARY KEY,
+                message text CHECK (message IS NULL OR slow(message) BETWEEN 1 AND 72)
+             );",
+        )
+        .unwrap();
+        for (sql, reported, message) in [
+            (
+                "SELECT id FROM v WHERE char_length(message) > 72",
+                "char_length(message) > 72",
+                "`char_length(message)` is always between 1 and 72 where this is evaluated, so \
+                 this condition is never true",
+            ),
+            // Qualified by the entry's alias, the form the query writes.
+            (
+                "SELECT id FROM v AS v WHERE char_length(v.message) > 72",
+                "char_length(v.message) > 72",
+                "",
+            ),
+            (
+                "SELECT id FROM w WHERE abs(n) >= 10",
+                "abs(n) >= 10",
+                "`abs(n)` is always below 10 where this is evaluated, so this condition is never \
+                 true",
+            ),
+        ] {
+            let (text, msg) = one(&db, sql);
+            assert_eq!(text, reported, "{sql}");
+            if !message.is_empty() {
+                assert_eq!(msg, message, "{sql}");
+            }
+        }
+        // Always true only with `message` known non-NULL; otherwise the
+        // comparison is NULL for a NULL message.
+        for sql in [
+            "SELECT id FROM v WHERE char_length(message) <= 100",
+            "SELECT id FROM v WHERE char_length(message) > 50",
+            // A NOT VALID constraint: old rows may break it.
+            "SELECT id FROM nv WHERE char_length(message) > 72",
+            // A STABLE routine: the query may run under other settings.
+            "SELECT id FROM sv WHERE slow(message) > 72",
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
+        }
+        let (text, msg) = one(
+            &db,
+            "SELECT id FROM v WHERE message IS NOT NULL AND char_length(message) <= 100",
+        );
+        assert_eq!(text, "char_length(message) <= 100");
+        assert_eq!(
+            msg,
+            "`char_length(message)` is always between 1 and 72 where this is evaluated, so this \
+             condition is always true"
+        );
+    }
+
+    /// The CHECK's routine is the one the constraint resolved to: a later
+    /// query resolving the name to another function (PG's search path puts
+    /// a user's before `pg_catalog` only when it says so) proves nothing.
+    #[test]
+    fn a_shadowing_function_proves_nothing_of_the_checks_expression() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE FUNCTION public.char_length(text) RETURNS integer LANGUAGE sql IMMUTABLE
+                AS 'SELECT 100';
+             SET search_path = public, pg_catalog;
+             CREATE TABLE v (
+                id integer PRIMARY KEY,
+                message text CHECK (message IS NULL OR char_length(message) BETWEEN 1 AND 72)
+             );",
+        )
+        .unwrap();
+        // The query reads with the application's session path, `pg_catalog`
+        // first: its `char_length` is the built-in, not the one the CHECK
+        // resolved to.
+        for sql in [
+            "SELECT id FROM v WHERE char_length(message) > 72",
+            "SELECT id FROM v WHERE char_length(message) <= 100 AND message IS NOT NULL",
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
+        }
+    }
+
     #[test]
     fn what_earlier_conditions_settle_is_reported() {
         let db = refined();

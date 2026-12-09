@@ -418,6 +418,7 @@ pub(crate) fn capture_correlation<R>(sel: &ast::SelectStmt, f: impl FnOnce() -> 
 pub(crate) fn deposit_correlation(sel: &ast::SelectStmt, mut facts: Facts) {
     let key = NodeKey::of(sel);
     facts.exprs.clear();
+    facts.expr_preds.clear();
     CORRELATION.with(|c| {
         if let Some((k, slot)) = c.borrow_mut().as_mut()
             && *k == key
@@ -459,6 +460,7 @@ pub(crate) fn capture_own<R>(sel: &ast::SelectStmt, f: impl FnOnce() -> R) -> (R
 pub(crate) fn deposit_own(sel: &ast::SelectStmt, mut own: OwnRows) {
     let key = NodeKey::of(sel);
     own.facts.exprs.clear();
+    own.facts.expr_preds.clear();
     OWN_ROWS.with(|c| {
         if let Some((k, slot)) = c.borrow_mut().as_mut()
             && *k == key
@@ -661,13 +663,16 @@ const MAX_ARMS: usize = 32;
 ///   [`exprs::key`] (`j ->> 'k' IS NOT NULL`, `max(b) > 0` in HAVING) —
 ///   only ones that give the same value wherever they are evaluated for
 ///   a row (see [`exprs::reusable`]);
+/// - `expr_preds`: what holds of an expression's value if it is non-NULL,
+///   by [`exprs::key`] and the routines its calls resolved to (see
+///   [`checks::Subject`]): `char_length(message) <= 72` under a CHECK;
 /// - `same`: `(target, source)` pairs of columns, where `target`
 ///   non-NULL means `source` is non-NULL and equal to it under the
 ///   built-in equality (`a.x = b.y`: both ways; an outer join's ON, only
 ///   from the nullable side's column to the preserved one's). What holds
 ///   of `source`'s value holds of `target`'s ([`equivalence_facts`]).
 ///
-/// The last four feed the reasoning with CHECK constraints and
+/// The last five feed the reasoning with CHECK constraints and
 /// COALESCE / GREATEST / LEAST (see [`checks`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
@@ -678,6 +683,7 @@ pub(crate) struct Facts {
     pub equals: HashMap<Col, Literal>,
     pub preds: Vec<(Col, ValPred)>,
     pub exprs: HashSet<String>,
+    pub expr_preds: Vec<(String, Vec<crate::oid::PgProcOid>, ValPred)>,
     pub same: Vec<(Col, Col)>,
 }
 
@@ -690,6 +696,7 @@ impl Facts {
             && self.equals.is_empty()
             && self.preds.is_empty()
             && self.exprs.is_empty()
+            && self.expr_preds.is_empty()
             && self.same.is_empty()
     }
 
@@ -750,6 +757,11 @@ impl Facts {
             }
         }
         self.exprs.extend(other.exprs);
+        for p in other.expr_preds {
+            if !self.expr_preds.contains(&p) {
+                self.expr_preds.push(p);
+            }
+        }
         for e in other.same {
             if !self.same.contains(&e) {
                 self.same.push(e);
@@ -844,6 +856,12 @@ impl Facts {
                 .filter(|e| other.exprs.contains(*e))
                 .cloned()
                 .collect(),
+            expr_preds: self
+                .expr_preds
+                .iter()
+                .filter(|p| other.expr_preds.contains(p))
+                .cloned()
+                .collect(),
             same: self
                 .same
                 .iter()
@@ -928,6 +946,7 @@ impl Facts {
         f.preds = f.preds.iter().map(|(c, p)| (mv(c), p.clone())).collect();
         f.same = f.same.iter().map(|(a, b)| (mv(a), mv(b))).collect();
         f.exprs.clear();
+        f.expr_preds.clear();
         f
     }
 
@@ -953,6 +972,7 @@ impl Facts {
         self.same = self.same.into_iter().map(|(a, b)| (mv(a), mv(b))).collect();
         if !keep_exprs {
             self.exprs.clear();
+            self.expr_preds.clear();
         }
         self
     }

@@ -25,6 +25,85 @@ pub(crate) fn key(n: Option<&ast::Node>) -> String {
     crate::resolve::node_fingerprint(n)
 }
 
+/// The function calls of a *function-call tree*, in tree order (the root
+/// first, then each argument's, depth first), and the relation columns it
+/// reads.
+#[derive(Debug, Clone)]
+pub(crate) struct FunctionTree<'a> {
+    pub calls: Vec<&'a ast::FuncCall>,
+    pub columns: Vec<String>,
+}
+
+/// `n` as a function-call tree over a relation's columns: its root a
+/// plain `FuncCall`, and every argument a column reference, a constant or
+/// another such call. No operator, cast, sublink or aggregate is one, and
+/// no argument is named or variadic — the shape a CHECK constraint's
+/// expression and a query's must share for [`key`] to meet. `None`
+/// otherwise.
+///
+/// Whether each call may be trusted (resolved to an IMMUTABLE routine,
+/// reading a relation's own non-composite columns) is the caller's
+/// business: [`crate::nonnull::checks`] checks it against what the CHECK
+/// resolved to, [`crate::expr`] against what the query does.
+pub(crate) fn function_tree(n: Option<&ast::Node>) -> Option<FunctionTree<'_>> {
+    let root @ ast::Node::FuncCall(_) = n? else {
+        return None;
+    };
+    let mut tree = FunctionTree {
+        calls: Vec::new(),
+        columns: Vec::new(),
+    };
+    if !collect(root, &mut tree) {
+        return None;
+    }
+    Some(tree)
+}
+
+fn collect<'a>(n: &'a ast::Node, tree: &mut FunctionTree<'a>) -> bool {
+    match n {
+        ast::Node::ColumnRef(c) => {
+            if c.fields
+                .iter()
+                .any(|f| matches!(f.as_ref(), Some(ast::Node::AStar(_))))
+            {
+                return false;
+            }
+            let parts = crate::expr::extract_string_fields(&c.fields);
+            let Some(name) = (parts.len() == c.fields.len())
+                .then(|| parts.last().cloned())
+                .flatten()
+            else {
+                return false;
+            };
+            if !tree.columns.contains(&name) {
+                tree.columns.push(name);
+            }
+            true
+        }
+        ast::Node::AConst(_) => true,
+        ast::Node::FuncCall(f) => {
+            // Not an aggregate (`agg_*` / `OVER`), a named or variadic
+            // argument's call, nor `IGNORE NULLS`: the routine call alone.
+            if !f.agg_order.is_empty()
+                || f.agg_filter.is_some()
+                || f.over.is_some()
+                || f.ignore_nulls != 0
+                || f.agg_within_group
+                || f.agg_star
+                || f.agg_distinct
+                || f.func_variadic
+            {
+                return false;
+            }
+            tree.calls.push(f);
+            f.args
+                .iter()
+                .all(|a| a.as_ref().is_some_and(|a| collect(a, tree)))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `n` may carry an expression fact: an expression other than a
 /// bare column, constant or parameter, evaluating the same way each time
 /// for one row of one statement.

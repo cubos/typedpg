@@ -1077,6 +1077,7 @@ impl NullabilityContext {
                 // expression of a NULL-extended row non-NULL.
                 found.rels.clear();
                 found.exprs.clear();
+                found.expr_preds.clear();
             }
             *target = std::mem::take(target).union(found);
         }
@@ -1402,6 +1403,32 @@ impl NullabilityContext {
             || !self.where_facts.exprs.is_empty()
             || !self.derived_where.exprs.is_empty()
             || !self.derived_local.exprs.is_empty()
+            || !self.local_facts.expr_preds.is_empty()
+            || !self.where_facts.expr_preds.is_empty()
+            || !self.derived_where.expr_preds.is_empty()
+            || !self.derived_local.expr_preds.is_empty()
+    }
+
+    /// What the CHECK constraints and the conditions holding here say of the
+    /// expression keyed `key`, whose calls resolved to `procs`, if it is
+    /// non-NULL: its value predicates — from the levels
+    /// [`Self::expr_proven_non_null`] reads.
+    pub fn expr_preds(&self, key: &str, procs: &[crate::oid::PgProcOid]) -> Vec<ValPred> {
+        let mut out = Vec::new();
+        let mut add = |facts: &Facts| {
+            for (k, ps, p) in &facts.expr_preds {
+                if k == key && ps == procs && !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        };
+        add(&self.local_facts);
+        if self.grouping_omitted.is_empty() && !self.where_exprs_off {
+            add(&self.where_facts);
+            add(&self.derived_where);
+            add(&self.derived_local);
+        }
+        out
     }
 
     /// Whether at least one of `cols` is known non-NULL where the value is

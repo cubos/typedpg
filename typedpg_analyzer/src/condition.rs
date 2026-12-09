@@ -631,6 +631,15 @@ fn base_column(
     let Some(ast::Node::ColumnRef(c)) = node else {
         return None;
     };
+    base_column_ref(c, ctx)
+}
+
+/// [`base_column`] for a column reference (a qualified name of one or two
+/// parts, resolved against the query's scope).
+fn base_column_ref(
+    c: &ast::ColumnRef,
+    ctx: crate::expr::Ctx<'_>,
+) -> Option<(crate::oid::PgClassOid, crate::pg_catalog::PgAttribute)> {
     let parts = crate::expr::extract_string_fields(&c.fields);
     if parts.len() != c.fields.len() {
         return None;
@@ -657,13 +666,23 @@ fn column_type(node: Option<&ast::Node>, ctx: crate::expr::Ctx<'_>) -> Option<Pg
 }
 
 /// Whether `node` reads a column of a table with a `NOT VALID` CHECK
-/// constraint, whose old rows may break it.
+/// constraint, whose old rows may break it — as a column reference, or as
+/// any column of an expression over the row.
 fn unreliable_column(node: Option<&ast::Node>, ctx: crate::expr::Ctx<'_>) -> bool {
-    let Some((relid, _)) = base_column(node, ctx) else {
+    let Some(n) = node else {
         return false;
     };
-    ctx.snapshot.pg_constraint.values().any(|c| {
-        c.conrelid == relid && c.contype == crate::pg_catalog::ConType::Check && !c.convalidated
+    let has_not_valid = |relid: crate::oid::PgClassOid| {
+        ctx.snapshot.pg_constraint.values().any(|c| {
+            c.conrelid == relid && c.contype == crate::pg_catalog::ConType::Check && !c.convalidated
+        })
+    };
+    if let Some((relid, _)) = base_column(Some(n), ctx) {
+        return has_not_valid(relid);
+    }
+    n.nodes().any(|(n, _)| {
+        matches!(n, typedpg_pg_query::NodeRef::ColumnRef(c) if base_column_ref(c, ctx)
+            .is_some_and(|(relid, _)| has_not_valid(relid)))
     })
 }
 

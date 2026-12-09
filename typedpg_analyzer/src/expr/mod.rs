@@ -1673,6 +1673,9 @@ fn infer_expr_here(
     {
         t.nullable = false;
     }
+    // What a CHECK constraint bounds the same expression by (a call tree
+    // whose calls resolve to the ones the constraint's did).
+    refine_from_expression_checks(node, &mut t, ctx);
     // A grouped expression some grouping set leaves out is NULL in that
     // set's rows (`GROUP BY ROLLUP (g + 1)`'s total row) — a whole-row
     // reference too (a column's own key is the column's, see
@@ -1692,6 +1695,84 @@ fn infer_expr_here(
         t.nullable = true;
     }
     Ok(t)
+}
+
+/// Refine `t` — an expression the query evaluates here — by what a CHECK
+/// constraint of one of its relations says of the same call tree's value
+/// when non-NULL: the integer range or the `numeric` bounds its comparisons
+/// with constants leave (see [`crate::nonnull::checks`]).
+///
+/// The query's expression must resolve to the same routines the
+/// constraint's resolved to, in the same tree order — the CHECK held under
+/// those, and another function of the name (a shadowing one, a different
+/// overload) may compute anything. That resolution is read from the strict
+/// log of the qual being analyzed: where there is none (a select list read
+/// with no qual), nothing is applied.
+fn refine_from_expression_checks(node: Option<&ast::Node>, t: &mut ExprType, ctx: Ctx<'_>) {
+    use crate::pg_catalog::oid;
+    if !ctx.null_ctx.has_expr_facts() {
+        return;
+    }
+    let base = ctx.snapshot.unwrap_domain(t.type_oid);
+    let integer = matches!(base, oid::INT2 | oid::INT4 | oid::INT8);
+    if !integer && base != oid::NUMERIC {
+        return;
+    }
+    let Some(tree) = crate::nonnull::exprs::function_tree(node) else {
+        return;
+    };
+    let Some(log) = ctx.strict_log else {
+        return;
+    };
+    let mut procs = Vec::with_capacity(tree.calls.len());
+    let mut strict = true;
+    for f in &tree.calls {
+        let Some(proc) = log.called_proc(f.location) else {
+            return;
+        };
+        // The constraint held when the row was written; the query runs
+        // later, under other settings — a routine that may read them is
+        // no proof.
+        let Some(p) = ctx.snapshot.pg_proc.get(&proc) else {
+            return;
+        };
+        if p.provolatile != crate::pg_catalog::ProVolatile::Immutable {
+            return;
+        }
+        strict &= p.proisstrict;
+        procs.push(proc);
+    }
+    // Where every routine is strict, the constraint's proof may have set
+    // a NULL column's expression NULL: the query's coercions must be
+    // strict as well (same routines, so that is all that may differ).
+    if strict
+        && !tree
+            .calls
+            .iter()
+            .all(|f| log.is_strict(f.location, crate::nonnull::StrictNode::Func))
+    {
+        return;
+    }
+    let preds = ctx
+        .null_ctx
+        .expr_preds(&crate::nonnull::exprs::key(node), &procs);
+    if preds.is_empty() {
+        return;
+    }
+    let space = crate::nonnull::checks::Space::of(t.type_oid, t.collation, ctx.snapshot);
+    if integer {
+        if let Some(bounds) = space
+            .bounds(&preds)
+            .filter(|b| *b != crate::refine::IntRange::default())
+        {
+            t.refine.range = Some(match t.refine.range {
+                Some(r) => r.meet(&bounds),
+                None => bounds,
+            });
+        }
+    } else {
+        t.refine = t.refine.clone().with_bounds(space.ord_bounds(&preds));
+    }
 }
 
 /// The grouped expressions some grouping set of an enclosing query level

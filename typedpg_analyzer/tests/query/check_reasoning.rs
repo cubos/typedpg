@@ -548,3 +548,36 @@ fn a_case_branch_whose_when_is_refuted_is_never_the_result() {
     assert!(matches!(&s.columns[2].pg_type, Type::Basic { name, .. } if name == "numeric"));
     assert!(s.columns.iter().all(|c| !c.nullable));
 }
+
+/// A CHECK over a call tree bounds the expression's value without making
+/// it NOT NULL: `char_length(message)` is NULL for a NULL message, and the
+/// constraint says what it is otherwise.
+#[test]
+fn a_check_over_an_expression_keeps_it_nullable() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE v (
+            id integer PRIMARY KEY,
+            message text CHECK (message IS NULL OR char_length(message) BETWEEN 1 AND 72)
+         );",
+    )
+    .unwrap();
+    nullable(&db, "SELECT char_length(message) FROM v");
+    nullable(&db, "SELECT char_length(message) AS n FROM v");
+    // The query's own NOT NULL test does settle it.
+    nn(
+        &db,
+        "SELECT char_length(message) FROM v WHERE char_length(message) IS NOT NULL",
+    );
+    // A constraint saying the expression is non-NULL is no fact a query
+    // gets: it would be matched by the expression's text alone, whatever
+    // routine a query's call resolves to.
+    db.apply_sql(
+        "CREATE TABLE w (
+            id integer PRIMARY KEY,
+            message text CHECK (char_length(message) IS NOT NULL)
+         );",
+    )
+    .unwrap();
+    nullable(&db, "SELECT char_length(message) FROM w");
+}
