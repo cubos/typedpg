@@ -255,6 +255,12 @@ impl Drop for NamedDatabaseLock {
 /// released when the guard drops, or the process dies.
 struct SharedCatalogLock(std::fs::File);
 
+/// How many times [`PgSanityServer::run_migration`] runs a one-statement
+/// migration failing with a serialization failure: with the backoff
+/// doubling from 100ms up to 2s, about 7s of waiting for the other
+/// sessions' transactions to end.
+const MIGRATION_ATTEMPTS: u32 = 8;
+
 impl SharedCatalogLock {
     fn acquire(admin_conn_str: &str) -> SharedCatalogLock {
         use std::hash::{Hash, Hasher};
@@ -472,7 +478,49 @@ impl PgSanityServer {
     ///
     /// A migration that may write a shared catalog runs under
     /// [`SharedCatalogLock`], held until its transaction ends.
+    ///
+    /// A one-statement migration failing with a serialization failure
+    /// (40001) runs again: the failed statement left nothing behind, and the
+    /// failure comes from another test's session on the shared server, never
+    /// from the migration — the analyzer models one session. `REPACK
+    /// (CONCURRENTLY)` raises it when building its logical decoding slot's
+    /// initial snapshot (`SnapBuildInitialSnapshot`, snapbuild.c: "initial
+    /// slot snapshot too large") once more transaction ids than the server
+    /// has processes were assigned since the oldest transaction still open.
     fn run_migration(&mut self, sql: &str) -> Result<(), postgres::Error> {
+        let one_statement = typedpg_pg_query::parse(sql).is_ok_and(|p| p.tree.stmts.len() == 1);
+        let mut backoff = std::time::Duration::from_millis(100);
+        let mut attempts = 1;
+        let pg_result = loop {
+            let pg_result = self.run_migration_once(sql);
+            let retry = one_statement
+                && attempts < MIGRATION_ATTEMPTS
+                && matches!(&pg_result, Err(e)
+                    if e.code() == Some(&postgres::error::SqlState::T_R_SERIALIZATION_FAILURE));
+            if !retry {
+                break pg_result;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
+            attempts += 1;
+        };
+        if pg_result.is_ok() {
+            self.sync_query_search_path();
+        }
+        self.history.push(match &pg_result {
+            Ok(()) => format!("{sql}\n-- (succeeded)"),
+            Err(e) => format!("{sql}\n-- (failed: {})", render_pg_error(e)),
+        });
+        // A type renamed or moved to another schema keeps its OID: the
+        // names cached for the old catalog may be stale.
+        self.type_name_cache.clear();
+        self.soundness.schema_changed();
+        pg_result
+    }
+
+    /// One run of migration `sql` (see [`Self::run_migration`]): sent as one
+    /// simple query, then `COMMIT`, or `ROLLBACK` when it failed.
+    fn run_migration_once(&mut self, sql: &str) -> Result<(), postgres::Error> {
         let lock =
             writes_shared_catalog(sql).then(|| SharedCatalogLock::acquire(&self.admin_conn_str));
         let pg_result = self
@@ -488,17 +536,6 @@ impl PgSanityServer {
             });
         }
         drop(lock);
-        if pg_result.is_ok() {
-            self.sync_query_search_path();
-        }
-        self.history.push(match &pg_result {
-            Ok(()) => format!("{sql}\n-- (succeeded)"),
-            Err(e) => format!("{sql}\n-- (failed: {})", render_pg_error(e)),
-        });
-        // A type renamed or moved to another schema keeps its OID: the
-        // names cached for the old catalog may be stale.
-        self.type_name_cache.clear();
-        self.soundness.schema_changed();
         pg_result
     }
 
