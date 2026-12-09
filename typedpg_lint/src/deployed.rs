@@ -3847,8 +3847,10 @@ mod tests {
 
     /// A CHECK re-created with a range widened is no new restriction: a
     /// comparison of the same expression with integer constants whose
-    /// interval the old one's contains. Issue #320's case, a text's length
-    /// between bounds.
+    /// interval the old one's contains — the old one being a single
+    /// comparison, or an old `AND`'s conjuncts intersected. Issue #320's
+    /// case, a text's length between bounds; a new exclusion (`<>`, `NOT
+    /// BETWEEN`) admits what the old range shares no value with.
     #[test]
     fn a_check_widened_by_a_range() {
         const V: &str = "CREATE TABLE v (
@@ -3856,13 +3858,33 @@ mod tests {
                 message text CONSTRAINT v_message CHECK (message IS NULL OR
                     (char_length(message) BETWEEN 1 AND 72 AND message !~ '[[:cntrl:]]'))
             );";
+        // The same range, deployed as the two comparisons it stands for.
+        const V_CONJUNCTS: &str = "CREATE TABLE v (
+                id uuid PRIMARY KEY,
+                message text CONSTRAINT v_message CHECK (message IS NULL OR
+                    (char_length(message) >= 1 AND char_length(message) <= 72
+                     AND message !~ '[[:cntrl:]]'))
+            );";
+        // A range over an expression the check reading can't take whole
+        // (`abs(n)` is no column), which only the range rule reads.
+        const D: &str = "CREATE TABLE d (
+                id integer PRIMARY KEY,
+                n numeric CONSTRAINT d_abs CHECK (abs(n) BETWEEN 1 AND 72)
+            );";
         let replace = |check: &str| {
             format!(
                 "ALTER TABLE v DROP CONSTRAINT v_message;\n\
                  ALTER TABLE v ADD CONSTRAINT v_message CHECK ({check});"
             )
         };
+        let replace_d = |check: &str| {
+            format!(
+                "ALTER TABLE d DROP CONSTRAINT d_abs;\n\
+                 ALTER TABLE d ADD CONSTRAINT d_abs CHECK ({check});"
+            )
+        };
         let queries = &["INSERT INTO v (id, message) VALUES ($id, $m)"];
+        let update_n = &["UPDATE d SET n = $n WHERE id = $id"];
         for widened in [
             // The issue: a longer message.
             "message IS NULL OR (char_length(message) BETWEEN 1 AND 4096 \
@@ -3872,6 +3894,9 @@ mod tests {
              AND message !~ '[[:cntrl:]]')",
             // The same range, written as comparisons.
             "message IS NULL OR (char_length(message) >= 1 AND char_length(message) <= 4096 \
+             AND message !~ '[[:cntrl:]]')",
+            // The same range, the bounds either way around.
+            "message IS NULL OR (char_length(message) BETWEEN SYMMETRIC 4096 AND 1 \
              AND message !~ '[[:cntrl:]]')",
         ] {
             let findings = check(&[V], &[&replace(widened)], queries);
@@ -3884,6 +3909,27 @@ mod tests {
             ALTER TABLE v VALIDATE CONSTRAINT v_message;";
         let findings = check(&[V], &[flow], queries);
         assert!(findings.is_empty(), "{}", messages(&findings).join("\n"));
+        // Deployed as two comparisons, the old conjuncts' ranges intersect
+        // to [1, 72], which a new `BETWEEN` of a wider range admits.
+        let range =
+            |between: &str| format!("message IS NULL OR ({between} AND message !~ '[[:cntrl:]]')");
+        let findings = check(
+            &[V_CONJUNCTS],
+            &[&replace(&range("char_length(message) BETWEEN 1 AND 4096"))],
+            queries,
+        );
+        assert!(findings.is_empty(), "{:?}", messages(&findings));
+        let findings = check(
+            &[V_CONJUNCTS],
+            &[&replace(&range("char_length(message) BETWEEN 2 AND 4096"))],
+            queries,
+        );
+        assert_eq!(findings.len(), 1, "{:?}", messages(&findings));
+        assert!(
+            messages(&findings)[0].contains("it may reject the rows the deployed code writes"),
+            "{:?}",
+            messages(&findings)
+        );
         for narrowed in [
             // A higher lower bound.
             "message IS NULL OR (char_length(message) BETWEEN 2 AND 4096 \
@@ -3894,6 +3940,9 @@ mod tests {
             // 72 itself no longer allowed.
             "message IS NULL OR (char_length(message) >= 1 AND char_length(message) < 72 \
              AND message !~ '[[:cntrl:]]')",
+            // The bounds either way around, the upper one lower: [1, 50].
+            "message IS NULL OR (char_length(message) BETWEEN SYMMETRIC 50 AND 1 \
+             AND message !~ '[[:cntrl:]]')",
         ] {
             let findings = check(&[V], &[&replace(narrowed)], queries);
             assert_eq!(findings.len(), 1, "{narrowed}: {:?}", messages(&findings));
@@ -3901,6 +3950,28 @@ mod tests {
                 messages(&findings)[0].contains("it may reject the rows the deployed code writes"),
                 "{narrowed}: {:?}",
                 messages(&findings)
+            );
+        }
+        // A new exclusion the old range shares no value with: 1 and 72 lie
+        // outside [0, 0] and [100, 200], not outside the ranges that take
+        // one of them away.
+        for widened in [
+            "abs(n) <> 0",
+            // The same, the constant on the other side.
+            "0 <> abs(n)",
+            "abs(n) NOT BETWEEN 100 AND 200",
+            "abs(n) NOT BETWEEN SYMMETRIC 200 AND 100",
+        ] {
+            let findings = check(&[D], &[&replace_d(widened)], update_n);
+            assert!(findings.is_empty(), "{widened}: {:?}", messages(&findings));
+        }
+        for narrowed in ["abs(n) <> 72", "abs(n) NOT BETWEEN 50 AND 200"] {
+            let findings = check(&[D], &[&replace_d(narrowed)], update_n);
+            assert_eq!(
+                only(&findings),
+                "its UPDATE of d writes column n, which the new CHECK constraint \"d_abs\" reads: \
+                 it may reject the rows the deployed code writes",
+                "{narrowed}"
             );
         }
     }
