@@ -1046,10 +1046,21 @@ impl Bound {
             }
         }
     }
+
+    /// The tighter of two ends of the same side (`lower`: the two are lower
+    /// ends, else upper ones): the one that admits less — a bound further
+    /// in, and at the same value the exclusive one.
+    fn tighter(self, other: Bound, lower: bool) -> Bound {
+        if self.admits(other, lower) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 /// The values of one expression a comparison with integer constants
-/// admits: `e = c` is `[c, c]`, `e >= a AND e <= b` (`e BETWEEN a AND b`)
+/// names: `e = c` is `[c, c]`, `e >= a AND e <= b` (`e BETWEEN a AND b`)
 /// `[a, b]`, `e > c` everything above `c`, and a missing end is unbounded
 /// (see [`comparison_interval`]). Not the values of the expression's type
 /// but of the integers written, so `e > c` is never read as `e >= c + 1`
@@ -1084,24 +1095,56 @@ impl Interval {
         other.is_empty()
             || (self.lower.admits(other.lower, true) && self.upper.admits(other.upper, false))
     }
+
+    /// The values both admit.
+    fn intersect(&self, other: &Interval) -> Interval {
+        Interval {
+            lower: self.lower.tighter(other.lower, true),
+            upper: self.upper.tighter(other.upper, false),
+        }
+    }
+
+    /// Whether they admit no value in common: `e < 5` and `[5, 10]` are
+    /// disjoint (the exclusive end admits nothing of `5`), `e <= 5` and
+    /// `[5, 10]` share `5`. An empty interval is disjoint from every one.
+    fn is_disjoint(&self, other: &Interval) -> bool {
+        self.intersect(other).is_empty()
+    }
 }
 
-/// The expression `n` compares and the [`Interval`] of its values the
+/// The values of one expression a comparison admits: the interval it lies
+/// in, or the interval it lies outside of — `<>` and `NOT BETWEEN` name
+/// the values they reject, not one range of accepted ones (`e <> c` admits
+/// two ranges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Range {
+    /// Every value the interval admits (`[c, c]` for `e = c`).
+    Within(Interval),
+    /// No value the interval admits (`[c, c]` for `e <> c`, `[a, b]` for
+    /// `e NOT BETWEEN a AND b`).
+    Outside(Interval),
+}
+
+/// The expression `n` compares and the [`Range`] of its values the
 /// comparison admits, when `n` is a comparison of one expression with
 /// integer constants: `e = c` is `[c, c]`, `e < c` everything below `c`,
-/// `c < e` the same with the sides swapped (the operator flipped), and
-/// `e BETWEEN a AND b` the range `[a, b]`. `<>` admits two ranges, not
-/// one, and neither `NOT BETWEEN` nor `BETWEEN SYMMETRIC` is an interval.
+/// `c < e` the same with the sides swapped (the operator flipped), `e
+/// BETWEEN a AND b` the range `[a, b]` and `e BETWEEN SYMMETRIC a AND b`
+/// the same between the two either way around; `e <> c` rejects `[c, c]`,
+/// `e NOT BETWEEN a AND b` rejects `[a, b]`, and the `SYMMETRIC` form the
+/// range between the bounds either way around.
 ///
 /// The comparison must be trusted as a
 /// [`crate::nonnull::StrictNode::StdCompare`] at the `A_Expr`'s location:
 /// a built-in ordering comparison of integer or `numeric` operands (see
-/// `note_std_compare`). Its integer literals then compare as written — no
-/// float rounding (`16777217::real` is 16777216, which is why a `float8`
-/// comparison is a `FloatCompare` instead), no conversion of a negative
-/// literal through another type's OID — so the bounds name the values the
-/// comparison applies.
-fn comparison_interval(n: Option<&ast::Node>, side: &Side<'_>) -> Option<(String, Interval)> {
+/// `note_std_compare`; a `BETWEEN SYMMETRIC` rewrites to four comparisons
+/// recorded at the same location, of which all must be trusted). Its
+/// integer literals then compare as written — no float rounding
+/// (`16777217::real` is 16777216, which is why a `float8` comparison is a
+/// `FloatCompare` instead), no conversion of a negative literal through
+/// another type's OID — so the bounds name the values the comparison
+/// applies.
+fn comparison_interval(n: Option<&ast::Node>, side: &Side<'_>) -> Option<(String, Range)> {
     use crate::nonnull::{StrictNode, Trust};
     let Some(ast::Node::AExpr(e)) = n else {
         return None;
@@ -1124,6 +1167,7 @@ fn comparison_interval(n: Option<&ast::Node>, side: &Side<'_>) -> Option<(String
     fn flipped(op: &str) -> Option<&'static str> {
         Some(match op {
             "=" => "=",
+            "<>" | "!=" => "<>",
             "<" => ">",
             "<=" => ">=",
             ">" => "<",
@@ -1131,7 +1175,8 @@ fn comparison_interval(n: Option<&ast::Node>, side: &Side<'_>) -> Option<(String
             _ => return None,
         })
     }
-    let (subject, interval) = match e.kind {
+    let at = |value, inclusive| Bound::At { value, inclusive };
+    let (subject, range) = match e.kind {
         ast::AExprKind::AexprOp => {
             let op = crate::expr::extract_string_fields(&e.name);
             let [op] = op.as_slice() else {
@@ -1154,52 +1199,105 @@ fn comparison_interval(n: Option<&ast::Node>, side: &Side<'_>) -> Option<(String
             } else {
                 op.as_str()
             };
-            let at = |value, inclusive| Bound::At { value, inclusive };
-            let interval = match op {
-                "=" => Interval {
-                    lower: at(constant, true),
-                    upper: at(constant, true),
-                },
-                ">" => Interval {
+            let point = Interval {
+                lower: at(constant, true),
+                upper: at(constant, true),
+            };
+            let range = match op {
+                "=" => Range::Within(point),
+                "<>" => Range::Outside(point),
+                ">" => Range::Within(Interval {
                     lower: at(constant, false),
                     upper: Bound::Unbounded,
-                },
-                ">=" => Interval {
+                }),
+                ">=" => Range::Within(Interval {
                     lower: at(constant, true),
                     upper: Bound::Unbounded,
-                },
-                "<" => Interval {
+                }),
+                "<" => Range::Within(Interval {
                     lower: Bound::Unbounded,
                     upper: at(constant, false),
-                },
-                "<=" => Interval {
+                }),
+                "<=" => Range::Within(Interval {
                     lower: Bound::Unbounded,
                     upper: at(constant, true),
-                },
+                }),
                 _ => return None,
             };
-            (subject, interval)
+            (subject, range)
         }
-        ast::AExprKind::AexprBetween => {
+        ast::AExprKind::AexprBetween
+        | ast::AExprKind::AexprNotBetween
+        | ast::AExprKind::AexprBetweenSym
+        | ast::AExprKind::AexprNotBetweenSym => {
             let Some(ast::Node::List(bounds)) = e.rexpr.as_ref() else {
                 return None;
             };
             let [lower, upper] = bounds.items.as_slice() else {
                 return None;
             };
-            let at = |value| Bound::At {
-                value,
-                inclusive: true,
-            };
+            let (a, b) = (integer(lower.as_ref())?, integer(upper.as_ref())?);
+            // `SYMMETRIC` takes the bounds either way around.
+            let symmetric = matches!(
+                e.kind,
+                ast::AExprKind::AexprBetweenSym | ast::AExprKind::AexprNotBetweenSym
+            );
+            let (lower, upper) = if symmetric && b < a { (b, a) } else { (a, b) };
             let interval = Interval {
-                lower: at(integer(lower.as_ref())?),
-                upper: at(integer(upper.as_ref())?),
+                lower: at(lower, true),
+                upper: at(upper, true),
             };
-            (e.lexpr.as_ref()?, interval)
+            // Without `SYMMETRIC` the bounds as written, a range no value
+            // satisfies when they are the wrong way around.
+            let range = match e.kind {
+                ast::AExprKind::AexprBetween | ast::AExprKind::AexprBetweenSym => {
+                    Range::Within(interval)
+                }
+                _ => Range::Outside(interval),
+            };
+            (e.lexpr.as_ref()?, range)
         }
         _ => return None,
     };
-    Some((node_key("", Some(subject)), interval))
+    Some((node_key("", Some(subject)), range))
+}
+
+/// The operands of `n` read as one `AND`, nested `AND`s flattened: the
+/// parser flattens `a AND b AND c` as it builds it, but a parenthesized
+/// `a AND (b AND c)` stays nested. A node that isn't an `AND` is its own
+/// only operand.
+fn and_operands<'a>(n: Option<&'a ast::Node>, out: &mut Vec<Option<&'a ast::Node>>) {
+    match n {
+        Some(ast::Node::BoolExpr(b)) if b.boolop == ast::BoolExprType::AndExpr => {
+            for arg in &b.args {
+                and_operands(arg.as_ref(), out);
+            }
+        }
+        _ => out.push(n),
+    }
+}
+
+/// The [`Interval`] every value of the expression `key` lies in when `n` is
+/// not FALSE: what one comparison of it admits, or — `n` being an `AND`, at
+/// any depth — the intersection of what every conjunct comparing it admits
+/// (see [`comparison_interval`]). `None` when no conjunct compares it; an
+/// exclusion (`<>`, `NOT BETWEEN`) admits no single interval, so it says
+/// nothing here. An empty intersection is a value that is no value: the
+/// conjuncts cannot all hold of a non-NULL expression, and a NULL one makes
+/// every comparison NULL.
+fn admitted_interval(n: Option<&ast::Node>, side: &Side<'_>, key: &str) -> Option<Interval> {
+    let mut conjuncts = Vec::new();
+    and_operands(n, &mut conjuncts);
+    conjuncts
+        .into_iter()
+        .fold(None, |acc: Option<Interval>, n| {
+            match comparison_interval(n, side) {
+                Some((subject, Range::Within(interval))) if subject == key => {
+                    Some(acc.map_or(interval, |acc| acc.intersect(&interval)))
+                }
+                _ => acc,
+            }
+        })
 }
 
 /// Whether CHECK expression `old` not being FALSE makes `new` not FALSE
@@ -1257,17 +1355,25 @@ fn weakly_implies(
     {
         return true;
     }
-    // Two comparisons of the same expression with integer constants: if
-    // every value the old one admits the new one admits too, a row the old
-    // one lets through the new one does (and a NULL expression makes both
-    // NULL, not FALSE).
-    if let (Some((old_key, old_interval)), Some((new_key, new_interval))) = (
-        comparison_interval(old.0, old.1),
-        comparison_interval(new.0, new.1),
-    ) && old_key == new_key
-        && new_interval.contains(&old_interval)
+    // One expression compared with integer constants on both sides (see
+    // [`comparison_interval`]): what the old side not being FALSE says of
+    // it is one interval — that of one comparison, or of an old `AND`'s
+    // conjuncts intersected (each is not FALSE, and each is TRUE rather
+    // than NULL once the expression isn't NULL, which it has to be for the
+    // new comparison to be TRUE). Every value that interval admits must
+    // then be one the new comparison admits too — or, for an exclusion the
+    // new side names (`<>`, `NOT BETWEEN`), none of them may be one it
+    // rejects.
+    if let Some((new_key, new_range)) = comparison_interval(new.0, new.1)
+        && let Some(old_interval) = admitted_interval(old.0, old.1, &new_key)
     {
-        return true;
+        let implied = match new_range {
+            Range::Within(new_interval) => new_interval.contains(&old_interval),
+            Range::Outside(excluded) => old_interval.is_disjoint(&excluded),
+        };
+        if implied {
+            return true;
+        }
     }
     let (Some(old_case), Some(new_case)) = (case_arms(old.0, old.1), case_arms(new.0, new.1))
     else {
@@ -1643,10 +1749,14 @@ impl PgCatalog {
     /// implication (`predicate_implied_by(…, weak = true)`).
     ///
     /// Proven: an old conjunct equal to it; a constant `true` or NULL; a
-    /// comparison of the same expression with integer constants as an
-    /// [`Interval`] the old one's contains ([`comparison_interval`], whose
-    /// `StdCompare` gate keeps float rounding out); and a `CASE` over one
-    /// column whose `WHEN`s are constants it equals (a
+    /// comparison of the same expression with integer constants whose
+    /// values the old side's [`Interval`] is within — that of one
+    /// comparison or, the old side being an `AND`, of its conjuncts
+    /// intersected, so `x >= 1 AND x <= 72` admits what `x BETWEEN 1 AND
+    /// 4096` does ([`comparison_interval`], whose `StdCompare` gate keeps
+    /// float rounding out) — or, the new comparison excluding a range (`x
+    /// <> c`, `x NOT BETWEEN a AND b`), an old side disjoint from it; and a
+    /// `CASE` over one column whose `WHEN`s are constants it equals (a
     /// simple `CASE col WHEN 'a' THEN …`, or a searched one of `WHEN col =
     /// 'a'`), compared value by value with an old `CASE` over the same
     /// column: for each value either names, and for the values neither
@@ -1963,6 +2073,26 @@ impl PgCatalog {
 mod tests {
     use super::*;
 
+    /// The [`Interval`] between two ends, each a value and whether it
+    /// admits it (`None`: unbounded).
+    fn interval(lower: Option<(i64, bool)>, upper: Option<(i64, bool)>) -> Interval {
+        Interval {
+            lower: lower.map_or(Bound::Unbounded, |(value, inclusive)| Bound::At {
+                value,
+                inclusive,
+            }),
+            upper: upper.map_or(Bound::Unbounded, |(value, inclusive)| Bound::At {
+                value,
+                inclusive,
+            }),
+        }
+    }
+
+    /// `[a, b]`, both ends inclusive.
+    fn between(a: i64, b: i64) -> Interval {
+        interval(Some((a, true)), Some((b, true)))
+    }
+
     #[test]
     fn datetimes_in_words() {
         // Day counts and microseconds as PostgreSQL 19 computes them
@@ -1988,17 +2118,6 @@ mod tests {
     /// the new one, bounds included only where the new one includes them.
     #[test]
     fn ranges_contain_one_another() {
-        let interval = |lower: Option<(i64, bool)>, upper: Option<(i64, bool)>| Interval {
-            lower: lower.map_or(Bound::Unbounded, |(value, inclusive)| Bound::At {
-                value,
-                inclusive,
-            }),
-            upper: upper.map_or(Bound::Unbounded, |(value, inclusive)| Bound::At {
-                value,
-                inclusive,
-            }),
-        };
-        let between = |a, b| interval(Some((a, true)), Some((b, true)));
         // A wider range, or one below, contains it.
         assert!(between(1, 4096).contains(&between(1, 72)));
         assert!(between(0, 72).contains(&between(1, 72)));
@@ -2024,5 +2143,116 @@ mod tests {
         // `=` is one value.
         assert!(between(1, 4096).contains(&between(7, 7)));
         assert!(!between(8, 4096).contains(&between(7, 7)));
+    }
+
+    /// [`Interval::intersect`]: the tighter end on each side, an exclusive
+    /// one beating an inclusive one at the same value — what an old `AND`'s
+    /// conjuncts leave (`x >= 1 AND x <= 72` intersects to `[1, 72]`).
+    #[test]
+    fn ranges_intersect() {
+        assert_eq!(between(1, 72).intersect(&between(0, 4096)), between(1, 72));
+        assert_eq!(between(0, 4096).intersect(&between(1, 72)), between(1, 72));
+        assert_eq!(
+            interval(Some((1, false)), None).intersect(&between(1, 72)),
+            interval(Some((1, false)), Some((72, true)))
+        );
+        // An exclusive end beats an inclusive one at the same value, on
+        // either side.
+        assert_eq!(
+            interval(None, Some((72, false))).intersect(&between(1, 72)),
+            interval(Some((1, true)), Some((72, false)))
+        );
+        assert_eq!(
+            between(1, 72).intersect(&interval(None, Some((72, false)))),
+            interval(Some((1, true)), Some((72, false)))
+        );
+        assert_eq!(
+            interval(Some((1, false)), None).intersect(&interval(Some((1, true)), None)),
+            interval(Some((1, false)), None)
+        );
+        // One side unbounded: the other's end.
+        assert_eq!(
+            interval(None, None).intersect(&between(1, 72)),
+            between(1, 72)
+        );
+        // No value both admit.
+        assert!(between(1, 5).intersect(&between(10, 20)).is_empty());
+        assert_eq!(between(1, 5).intersect(&between(5, 10)), between(5, 5));
+        assert!(
+            interval(None, Some((5, false)))
+                .intersect(&between(5, 10))
+                .is_empty()
+        );
+        // An empty range intersects to nothing.
+        assert!(between(1, 72).intersect(&between(2, 1)).is_empty());
+        assert!(between(2, 1).intersect(&between(1, 72)).is_empty());
+        assert!(
+            between(5, 5)
+                .intersect(&interval(Some((5, false)), Some((5, true))))
+                .is_empty()
+        );
+    }
+
+    /// [`Interval::is_disjoint`]: a new exclusion (`x <> c`, `x NOT BETWEEN
+    /// a AND b`) is implied by an old range sharing no value with it, ends
+    /// included only where the exclusion includes them.
+    #[test]
+    fn ranges_are_disjoint() {
+        // `x < 5` admits nothing `[5, 10]` excludes; `x <= 5` admits 5.
+        assert!(interval(None, Some((5, false))).is_disjoint(&between(5, 10)));
+        assert!(!interval(None, Some((5, true))).is_disjoint(&between(5, 10)));
+        // `x > 10` likewise; `x >= 10` shares 10.
+        assert!(interval(Some((10, false)), None).is_disjoint(&between(5, 10)));
+        assert!(!interval(Some((10, true)), None).is_disjoint(&between(5, 10)));
+        // Inside the exclusion, on either side of it.
+        assert!(!between(7, 7).is_disjoint(&between(5, 10)));
+        assert!(!between(1, 5).is_disjoint(&between(5, 10)));
+        assert!(between(1, 5).is_disjoint(&between(6, 10)));
+        assert!(between(11, 72).is_disjoint(&between(5, 10)));
+        // An empty range is disjoint from anything: an old `x BETWEEN 2 AND
+        // 1` (no value) implies any exclusion, and an exclusion `x NOT
+        // BETWEEN 2 AND 1` (nothing excluded) is implied by any range.
+        assert!(between(2, 1).is_disjoint(&between(5, 10)));
+        assert!(between(1, 72).is_disjoint(&between(2, 1)));
+    }
+
+    /// `BETWEEN SYMMETRIC` resolves four synthetic comparisons at its own
+    /// location and is read only when all of them were recorded as a
+    /// [`crate::nonnull::StrictNode::StdCompare`] — what justifies taking
+    /// its integer bounds as admitting the values between them either way
+    /// around.
+    #[test]
+    fn between_symmetric_is_a_trusted_std_compare() {
+        use crate::nonnull::{StrictNode, Trust};
+        let mut catalog = PgCatalog::new().unwrap();
+        catalog
+            .apply_migration(
+                "0001.sql",
+                "CREATE TABLE t (
+                    n numeric CONSTRAINT t_n CHECK (n BETWEEN SYMMETRIC 4096 AND 1)
+                );",
+            )
+            .unwrap();
+        let def = catalog
+            .pg_constraint
+            .values()
+            .find(|c| c.conname == "t_n")
+            .and_then(|c| catalog.check_defs.get(&c.oid))
+            .expect("the constraint");
+        let crate::ddl::tables::check_inherit::StoredExpr::Written(expr) = &def.expr else {
+            panic!("a written expression");
+        };
+        let trust = def.trusted.as_ref().expect("resolved");
+        let mut locations = Vec::new();
+        for (node, _) in expr.iter().flat_map(ast::Node::nodes) {
+            if let typedpg_pg_query::NodeRef::AExpr(e) = node
+                && e.kind == ast::AExprKind::AexprBetweenSym
+            {
+                locations.push(e.location);
+            }
+        }
+        assert_eq!(locations.len(), 1, "{locations:?}");
+        assert!(locations[0] >= 0);
+        assert!(trust.trusts(locations[0], StrictNode::StdCompare));
     }
 }
