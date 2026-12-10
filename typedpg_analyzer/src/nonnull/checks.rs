@@ -101,6 +101,7 @@ impl ClauseSet {
             let cx = Cx {
                 is_composite: &is_composite,
                 column_type: &column_type,
+                name_of: None,
                 snapshot,
                 trust: def.trusted.as_ref().unwrap_or(&untrusted),
                 subjects: &subjects,
@@ -247,6 +248,7 @@ impl ClauseSet {
         let cx = Cx {
             is_composite: &is_composite,
             column_type: &column_type,
+            name_of: None,
             snapshot,
             trust,
             subjects: &subjects,
@@ -381,6 +383,7 @@ impl ClauseSet {
             let cx = Cx {
                 is_composite: &old_is_composite,
                 column_type: &old_column_type,
+                name_of: None,
                 snapshot: old_snapshot,
                 trust: def.trusted.as_ref().unwrap_or(&untrusted),
                 subjects: &subjects,
@@ -405,6 +408,7 @@ impl ClauseSet {
         let cx = Cx {
             is_composite: &new_is_composite,
             column_type: &new_column_type,
+            name_of: None,
             snapshot: new_snapshot,
             trust: new_trust,
             subjects: &subjects,
@@ -530,6 +534,7 @@ pub(crate) fn allowed_values(
     let cx = Cx {
         is_composite: &is_composite,
         column_type: &column_type,
+        name_of: None,
         snapshot,
         trust,
         subjects: &subjects,
@@ -621,6 +626,7 @@ pub(crate) fn read_conjunct(
     let cx = Cx {
         is_composite: &is_composite,
         column_type: &column_type,
+        name_of: None,
         snapshot,
         trust,
         subjects: &subjects,

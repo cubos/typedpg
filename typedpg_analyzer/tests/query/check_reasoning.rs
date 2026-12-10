@@ -801,3 +801,122 @@ fn an_aggregate_in_a_having_keeps_no_clause() {
         "SELECT b FROM qtn GROUP BY b, x HAVING max(x) < 0 OR b IS NOT NULL",
     );
 }
+
+// ── Joint clauses: a WHERE conjunct over several entries ─────────────────────
+
+fn joint_setup() -> PgCatalog {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE t (id int PRIMARY KEY, x int CHECK (x > 0));
+         CREATE TABLE t0 (id int PRIMARY KEY, x int);
+         CREATE TABLE u (id int PRIMARY KEY, b int);
+         CREATE TABLE v (id int PRIMARY KEY, y int CHECK (y > 0), c int);
+         CREATE TABLE w (id int PRIMARY KEY, z int);",
+    )
+    .unwrap();
+    db
+}
+
+/// A WHERE conjunct reading two entries is read over both at once, each
+/// column named by its entry: `t.x < 0` is refuted by `t`'s CHECK, leaving
+/// `u.b IS NOT NULL` as the only way the WHERE is true.
+#[test]
+fn a_joint_clause_lets_one_checks_refute_anothers_alternative() {
+    let db = joint_setup();
+    nn(
+        &db,
+        "SELECT u.b FROM t JOIN u ON t.id = u.id WHERE t.x < 0 OR u.b IS NOT NULL",
+    );
+    // Without the CHECK the first arm stays possible.
+    nullable(
+        &db,
+        "SELECT u.b FROM t0 JOIN u ON t0.id = u.id WHERE t0.x < 0 OR u.b IS NOT NULL",
+    );
+    // `x < 5` overlaps the CHECK's `x > 0`: both arms stay possible.
+    nullable(
+        &db,
+        "SELECT u.b FROM t JOIN u ON t.id = u.id WHERE t.x < 5 OR u.b IS NOT NULL",
+    );
+}
+
+/// Only an entry that is always there breaks its constraints: a LEFT join's
+/// NULL-extended side contributes none. Preserved, `t`'s CHECK refutes the
+/// first arm; NULL-extended, it does not — and the analyzer doesn't know
+/// `t.x` is NULL for those rows (only that it may be), so the arm stays
+/// possible and `u.b` is left nullable. Sound, if weaker than the truth.
+#[test]
+fn a_left_joins_null_extended_entry_keeps_no_constraints() {
+    let db = joint_setup();
+    nn(
+        &db,
+        "SELECT u.b FROM t LEFT JOIN u ON t.id = u.id WHERE t.x < 0 OR u.b IS NOT NULL",
+    );
+    nullable(
+        &db,
+        "SELECT u.b FROM u LEFT JOIN t ON t.id = u.id WHERE t.x < 0 OR u.b IS NOT NULL",
+    );
+}
+
+/// Two joint clauses sharing `v` link all three entries; an entry with no
+/// constraints of its own (`w`) still has its columns proven by them.
+#[test]
+fn joint_clauses_chain_through_a_shared_entry() {
+    let db = joint_setup();
+    nn(
+        &db,
+        "SELECT w.z FROM t JOIN v ON t.id = v.id JOIN w ON v.id = w.id \
+         WHERE (t.x < 0 OR v.c IS NOT NULL) AND (v.y < 0 OR w.z IS NOT NULL)",
+    );
+    // `w` has no CHECK constraints: the clause alone proves its column.
+    nn(
+        &db,
+        "SELECT w.z FROM t JOIN w ON t.id = w.id WHERE t.x < 0 OR w.z IS NOT NULL",
+    );
+    // An entry that does have them keeps its column as well.
+    nn(
+        &db,
+        "SELECT v.c FROM t JOIN v ON t.id = v.id WHERE t.x < 0 OR v.c IS NOT NULL",
+    );
+}
+
+/// Joint clauses are knowledge of the WHERE alone: an ON, a HAVING and a
+/// WHEN read them (they hold where the condition is TRUE) but keep them
+/// nowhere ([`Facts::joint_clauses`]).
+#[test]
+fn a_joint_clause_outside_the_where_proves_nothing() {
+    let db = joint_setup();
+    nullable(
+        &db,
+        "SELECT u.b FROM t JOIN u ON t.id = u.id AND (t.x < 0 OR u.b IS NOT NULL)",
+    );
+    nullable(
+        &db,
+        "SELECT u.b FROM t JOIN u ON t.id = u.id GROUP BY u.b, t.x \
+         HAVING t.x < 0 OR u.b IS NOT NULL",
+    );
+    nullable(
+        &db,
+        "SELECT CASE WHEN t.x < 0 OR u.b IS NOT NULL THEN u.b ELSE 0 END \
+         FROM t JOIN u ON t.id = u.id",
+    );
+}
+
+/// The refuted arm leaves the other's comparison as the only way the WHERE
+/// is true, so `u.b`'s value is known and a select-list comparison of it is
+/// decided (what the lint's `constant_condition` reports).
+#[test]
+fn a_joint_clause_decides_a_select_list_comparison() {
+    let db = joint_setup();
+    let s = db
+        .analyze(
+            "SELECT u.b = 5 AS c FROM t JOIN u ON t.id = u.id \
+             WHERE t.x < 0 OR u.b = 5",
+        )
+        .unwrap();
+    let values: Option<Vec<&str>> = s.columns[0]
+        .refinement
+        .values
+        .as_ref()
+        .map(|vs| vs.iter().map(String::as_str).collect());
+    assert_eq!(values, Some(vec!["true"]));
+}

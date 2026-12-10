@@ -257,6 +257,47 @@ impl ClauseSet {
         }
     }
 
+    /// This clause set with its opaque atoms ([`Lit::Atom`]) made the row
+    /// `row`'s own: an atom's key is its expression's text, which names no
+    /// entry, so two entries' constraints writing the same text would
+    /// otherwise share one truth value although they are about different
+    /// rows (see `NullabilityContext::derive_joint`).
+    pub(crate) fn with_row_atoms(mut self, row: &str) -> ClauseSet {
+        let tag = |cl: &mut Clause| {
+            for arm in &mut cl.arms {
+                for l in arm.iter_mut() {
+                    if let Lit::Atom { key, .. } = l {
+                        *key = format!("{key}\u{4}{row}");
+                    }
+                }
+            }
+        };
+        self.clauses.iter_mut().for_each(tag);
+        self.expr_clauses.iter_mut().for_each(tag);
+        self.derived = DeriveMemo::default();
+        self
+    }
+
+    /// This clause set with `other`'s clauses, spaces and subjects added.
+    /// Their names are qualified (`alias\u{4}column`, see
+    /// `crate::nonnull::joint_name`), so they can't collide. The copy starts
+    /// without [`DeriveMemo`].
+    pub(crate) fn merge(mut self, other: ClauseSet) -> ClauseSet {
+        self.clauses.extend(other.clauses);
+        self.expr_clauses.extend(other.expr_clauses);
+        self.spaces.extend(other.spaces);
+        self.subjects.extend(other.subjects);
+        self.typeof_of.extend(other.typeof_of);
+        self.derived = DeriveMemo::default();
+        self
+    }
+
+    /// How many clauses [`Self::solve`] reads (the constraints' and the
+    /// expression subjects').
+    pub(crate) fn clause_count(&self) -> usize {
+        self.clauses.len() + self.expr_clauses.len()
+    }
+
     /// This clause set with `extra` — clauses a qual TRUE for the row reads
     /// of its columns (see `crate::nonnull::qual_clauses`) — added to what
     /// the constraints say.
@@ -756,6 +797,76 @@ impl ClauseSet {
         facts
     }
 
+    /// What the constraints prove of a row whose columns are named by joint
+    /// clause names (`alias\u{4}column`, see `crate::nonnull::joint_name`):
+    /// only column facts, mapped back to `(alias, column)` — never
+    /// expression facts or entry-is-there facts. A name that is no
+    /// column's (an expression subject, an atom) is left out.
+    pub(crate) fn derive_qualified(&self, k: &Knowledge<'_>) -> Facts {
+        let s = self.solve(k, None);
+        let mut out = Facts::default();
+        if s.contradiction {
+            return out;
+        }
+        let mut non_null = s.non_null.clone();
+        // A column non-NULL whichever value the split column holds.
+        for (c, cands) in self.splits(k, &s) {
+            let mut common: Option<HashSet<String>> = None;
+            for x in &cands {
+                let case = self.solve(k, Some((&c, x)));
+                if case.contradiction {
+                    continue;
+                }
+                common = Some(match common {
+                    None => case.non_null,
+                    Some(prev) => prev.intersection(&case.non_null).cloned().collect(),
+                });
+            }
+            non_null.extend(common.unwrap_or_default());
+        }
+        let col = |n: &String| -> Option<Col> {
+            crate::nonnull::joint_split(n).map(|(a, c)| (a.to_owned(), c.to_owned()))
+        };
+        for n in &non_null {
+            if let Some(c) = col(n) {
+                out.columns.insert(c);
+            }
+        }
+        for n in &s.null {
+            if let Some(c) = col(n) {
+                out.nulls.insert(c);
+            }
+        }
+        for (n, ps) in &s.preds {
+            let Some(c) = col(n) else { continue };
+            for p in ps {
+                if !out.preds.contains(&(c.clone(), p.clone())) {
+                    out.preds.push((c.clone(), p.clone()));
+                }
+            }
+        }
+        for d in &s.disjunctions {
+            // A set with a name that is no column's says nothing of what the
+            // rest are: left out.
+            let Some(cols): Option<BTreeSet<Col>> = d.iter().map(col).collect() else {
+                continue;
+            };
+            match cols.len() {
+                0 => {}
+                1 => {
+                    out.columns
+                        .insert(cols.into_iter().next().expect("one column"));
+                }
+                _ => {
+                    if !out.disjunctions.contains(&cols) {
+                        out.disjunctions.push(cols);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn derive_uncached(&self, alias: &str, k: &Knowledge<'_>) -> Facts {
         let col = |c: &str| -> Col { (alias.to_owned(), c.to_owned()) };
         let s = self.solve(k, None);
@@ -1080,5 +1191,27 @@ mod tests {
         // to be.
         let contradiction = [atom("e", Truth::False), atom("e", Truth::NotFalse)];
         assert!(checks.arm_refuted(&contradiction, &k, &s));
+    }
+
+    /// Two entries' constraints writing the same opaque text are about
+    /// different rows: merged for a joint solve, they stay apart. Untagged,
+    /// one's `x > y` TRUE and the other's FALSE would contradict.
+    #[test]
+    fn row_atoms_keep_two_entries_apart() {
+        let with = |truth: Truth| ClauseSet {
+            clauses: vec![Clause {
+                arms: vec![vec![atom("x > y", truth)]],
+            }],
+            ..none()
+        };
+        let merged = with(Truth::True)
+            .with_row_atoms("t")
+            .merge(with(Truth::False).with_row_atoms("v"));
+        assert!(!merged.contradicts(&unknowing()));
+        // The same row's do meet.
+        let same = with(Truth::True)
+            .with_row_atoms("t")
+            .merge(with(Truth::False).with_row_atoms("t"));
+        assert!(same.contradicts(&unknowing()));
     }
 }

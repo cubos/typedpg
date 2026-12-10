@@ -664,6 +664,9 @@ impl NullabilityContext {
         facts
             .clauses
             .retain(|(a, _)| !self.aliased.keys().any(|k| &k.0 == a));
+        // A joint clause likewise; and what it proves is only read where
+        // WHERE's own facts are (`derive`), never translated elsewhere.
+        facts.joint_clauses.clear();
         let mut facts = self.translated_aliases(facts);
         if self.origins.is_empty() {
             return facts;
@@ -799,8 +802,13 @@ impl NullabilityContext {
     }
 
     /// Add what the WHERE clause proves non-NULL.
-    pub fn add_where_facts(&mut self, facts: Facts) {
-        let facts = self.translated(facts);
+    pub fn add_where_facts(&mut self, mut facts: Facts) {
+        // A joint clause holds past this WHERE and nowhere else (see
+        // [`Facts::joint_clauses`]): `translated` drops it, as it does for
+        // every other level's facts, so it is kept around it.
+        let joint_clauses = std::mem::take(&mut facts.joint_clauses);
+        let mut facts = self.translated(facts);
+        facts.joint_clauses = joint_clauses;
         self.forced_rels.extend(facts.rels.iter().cloned());
         self.where_facts = std::mem::take(&mut self.where_facts).union(facts);
         self.recompute();
@@ -1040,6 +1048,115 @@ impl NullabilityContext {
             .with_clauses(self.entry_clauses(&entry.alias, Level::Local))
     }
 
+    /// What the joint clauses of the WHERE (see
+    /// [`crate::nonnull::Facts::joint_clauses`]) prove of the entries they
+    /// link, at `level`: each connected group of entries is solved as one
+    /// clause set — its members' CHECK constraints renamed to
+    /// `alias\u{4}column` ([`crate::nonnull::joint_name`]) and the group's
+    /// clauses added — so a constraint of one entry refutes an alternative
+    /// of another's. An entry on the nullable side of an outer join brings
+    /// no constraints, as in the per-entry solve (a NULL-extended row
+    /// breaks none); its columns are still known to the clauses, as they may
+    /// be there. So does an entry with no [`EntryChecks`]. Only column facts
+    /// come out ([`ClauseSet::derive_qualified`]).
+    fn derive_joint(&self, level: Level) -> Facts {
+        let joints = &self.where_facts.joint_clauses;
+        if joints.is_empty() || !matches!(level, Level::Where | Level::Local) {
+            return Facts::default();
+        }
+        let mut found = Facts::default();
+        for (aliases, clauses) in joint_groups(joints) {
+            // Past the reading's size, the per-entry facts stand alone.
+            if aliases.len() > MAX_JOINT_ALIASES {
+                continue;
+            }
+            let entries: Vec<&EntryChecks> = aliases
+                .iter()
+                .filter_map(|alias| self.checks.iter().find(|e| &e.alias == alias))
+                .filter(|entry| !self.alias_is_nullable(&entry.alias))
+                .collect();
+            let total = clauses.len()
+                + entries
+                    .iter()
+                    .map(|entry| entry.checks.clause_count())
+                    .sum::<usize>();
+            if total > MAX_JOINT_CLAUSES {
+                continue;
+            }
+            let mut set: Option<RelationChecks> = None;
+            for entry in &entries {
+                let renamed = entry
+                    .checks
+                    .with_clauses(self.entry_clauses(&entry.alias, level))
+                    .into_owned()
+                    .renamed(|c| Some(crate::nonnull::joint_name(&entry.alias, c)))
+                    // Its atoms are about its own row: not another entry's
+                    // of the same text.
+                    .with_row_atoms(&entry.alias);
+                set = Some(match set {
+                    None => renamed,
+                    Some(previous) => previous.merge(renamed),
+                });
+            }
+            let Some(set) = set else {
+                continue;
+            };
+            // Normalized against the merged spaces and split into the column
+            // ones and those about an expression subject, as the entry's own
+            // constraints are (see [`ClauseSet::with_clauses`]).
+            let set = set.with_clauses(clauses).into_owned();
+            let level_of = |name: &str| -> Option<Level> {
+                let (alias, column) = crate::nonnull::joint_split(name)?;
+                let key = (alias.to_owned(), column.to_owned());
+                let row_value = level != Level::Local
+                    || !self.grouping_omitted.contains(&key)
+                    || self.local_facts.columns.contains(&key)
+                    || self.derived_local.columns.contains(&key);
+                Some(if row_value { level } else { Level::Where })
+            };
+            let non_null = |name: &str| -> bool {
+                let Some((alias, column)) = crate::nonnull::joint_split(name) else {
+                    return false;
+                };
+                let Some(at) = level_of(name) else {
+                    return false;
+                };
+                let base = self
+                    .checks
+                    .iter()
+                    .find(|e| e.alias == alias)
+                    .is_some_and(|e| e.base_not_null.get(column) == Some(&true));
+                !self.nullable_at(at, alias, column, base)
+            };
+            let null = |name: &str| -> bool {
+                let Some((alias, column)) = crate::nonnull::joint_split(name) else {
+                    return false;
+                };
+                level_of(name)
+                    .is_some_and(|at| self.null_at(at, &(alias.to_owned(), column.to_owned())))
+            };
+            let equals = |name: &str| -> Option<Literal> {
+                let (alias, column) = crate::nonnull::joint_split(name)?;
+                self.equals_at(level_of(name)?, &(alias.to_owned(), column.to_owned()))
+            };
+            let preds = |name: &str| -> Vec<ValPred> {
+                let Some((alias, column)) = crate::nonnull::joint_split(name) else {
+                    return Vec::new();
+                };
+                level_of(name).map_or_else(Vec::new, |at| {
+                    self.preds_at(at, &(alias.to_owned(), column.to_owned()))
+                })
+            };
+            found = found.union(set.derive_qualified(&Knowledge {
+                non_null: &non_null,
+                null: &null,
+                equals: &equals,
+                preds: &preds,
+            }));
+        }
+        found
+    }
+
     /// What the CHECK constraints and the disjunctions prove at each
     /// level, given everything else. Returns whether anything new was
     /// found.
@@ -1098,6 +1215,9 @@ impl NullabilityContext {
                     .with_clauses(self.entry_clauses(&entry.alias, level));
                 found = found.union(checks.derive(&entry.alias, &k));
             }
+            // The WHERE's clauses over several entries, solved together
+            // with their constraints.
+            found = found.union(self.derive_joint(level));
             // An entry always there brings what holds wherever its row is.
             if level == Level::Where {
                 for (alias, f) in &self.entry_facts {
@@ -1141,6 +1261,7 @@ impl NullabilityContext {
                 found.exprs.clear();
                 found.expr_preds.clear();
                 found.clauses.clear();
+                found.joint_clauses.clear();
             }
             *target = std::mem::take(target).union(found);
         }
@@ -1297,6 +1418,16 @@ impl NullabilityContext {
         }
         let mut preds = self.preds_at(Level::Local, c);
         for m in self.class_at(Level::Local, c) {
+            // What the WHERE's clauses over several entries proved of it,
+            // solved with their constraints (`derive_joint`): an entry
+            // with no constraints of its own gets its values only there.
+            // Each holds of the value if non-NULL, so one a grouping set
+            // nulled out as read is no exception.
+            for (pc, p) in &self.derived_local.preds {
+                if *pc == m && !preds.contains(p) {
+                    preds.push(p.clone());
+                }
+            }
             if let Some(entry) = self.checks.iter().find(|e| e.alias == m.0)
                 && !entry.checks.contradict_alone(&entry.base_not_null)
                 && let Some(more) = self
@@ -1692,6 +1823,50 @@ fn side_with_inner(side: &HashSet<String>, aliased: &HashMap<Col, (Col, bool)>) 
         }
     }
     out
+}
+
+/// The most entries one group of joint clauses is solved over. A group is a
+/// connected set of joined entries: beyond a handful the merged constraint
+/// set only grows, and the solver is quadratic in its clauses.
+const MAX_JOINT_ALIASES: usize = 8;
+
+/// The most clauses — the entries' own and the joint ones — one group's
+/// solver reads. At 256 the fixpoint's passes stay cheap (a few tens of
+/// thousands of literal checks), while a group of 8 entries would need 32
+/// clauses each to reach it.
+const MAX_JOINT_CLAUSES: usize = 256;
+
+/// The joint clauses grouped by the entries they link: one group per
+/// connected set of aliases, with the clauses naming any of them. A clause
+/// that names no column (only atoms) links nothing and is left out.
+fn joint_groups(joints: &[Clause]) -> Vec<(Vec<String>, Vec<Clause>)> {
+    let mut groups: Vec<(BTreeSet<String>, Vec<Clause>)> = Vec::new();
+    for clause in joints {
+        let mut aliases = crate::nonnull::joint_aliases(clause);
+        if aliases.is_empty() {
+            continue;
+        }
+        let mut clauses = vec![clause.clone()];
+        let mut i = 0;
+        while i < groups.len() {
+            if groups[i].0.intersection(&aliases).next().is_some() {
+                let (set, joined) = groups.remove(i);
+                aliases.extend(set);
+                for c in joined {
+                    if !clauses.contains(&c) {
+                        clauses.push(c);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        groups.push((aliases, clauses));
+    }
+    groups
+        .into_iter()
+        .map(|(aliases, clauses)| (aliases.into_iter().collect(), clauses))
+        .collect()
 }
 
 /// Collect all table aliases from a scope source list.

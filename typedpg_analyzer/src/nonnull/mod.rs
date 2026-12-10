@@ -425,6 +425,7 @@ pub(crate) fn deposit_correlation(sel: &ast::SelectStmt, mut facts: Facts) {
     facts.exprs.clear();
     facts.expr_preds.clear();
     facts.clauses.clear();
+    facts.joint_clauses.clear();
     CORRELATION.with(|c| {
         if let Some((k, slot)) = c.borrow_mut().as_mut()
             && *k == key
@@ -470,6 +471,7 @@ pub(crate) fn deposit_own(sel: &ast::SelectStmt, mut own: OwnRows) {
     // The caller moves the facts to another entry (`Facts::moved`), which
     // drops a clause rather than rename its columns: none would be read.
     own.facts.clauses.clear();
+    own.facts.joint_clauses.clear();
     OWN_ROWS.with(|c| {
         if let Some((k, slot)) = c.borrow_mut().as_mut()
             && *k == key
@@ -684,7 +686,14 @@ const MAX_ARMS: usize = 32;
 ///   one FROM entry's columns ([`qual_clauses`]) — or, in a CASE branch
 ///   after it, the ways a WHEN that is not TRUE can be so
 ///   ([`qual_clauses_not_true`]): each a `(alias, clause)` the entry's
-///   CHECK reasoning is solved with, as knowledge of its row.
+///   CHECK reasoning is solved with, as knowledge of its row;
+/// - `joint_clauses`: the ways a WHERE conjunct over *several* FROM
+///   entries' columns can be TRUE ([`qual_clauses`]), each a clause whose
+///   literals name columns by [`joint_name`] (`alias\u{4}column`). Solved
+///   over the entries it links at once, so one entry's CHECK refutes an
+///   alternative of another's. They hold past WHERE alone: only
+///   [`crate::nullability::NullabilityContext::add_where_facts`] keeps
+///   them.
 ///
 /// The last six feed the reasoning with CHECK constraints and
 /// COALESCE / GREATEST / LEAST (see [`checks`]).
@@ -700,6 +709,43 @@ pub(crate) struct Facts {
     pub expr_preds: Vec<(String, Vec<crate::oid::PgProcOid>, ValPred)>,
     pub same: Vec<(Col, Col)>,
     pub clauses: Vec<(String, Clause)>,
+    pub joint_clauses: Vec<Clause>,
+}
+
+/// The separator between a FROM entry's alias and a column in a joint
+/// clause's literal names (`alias\u{4}column`, see [`Facts::joint_clauses`]):
+/// no identifier contains a control character, and it differs from the
+/// `\u{1}` hidden-column, `\u{2}` subject and `\u{3}` atom prefixes.
+pub(crate) const JOINT_SEP: char = '\u{4}';
+
+/// The literal name [`qual_clauses`] gives column `column` of FROM entry
+/// `alias` when it reads a conjunct over several entries.
+pub(crate) fn joint_name(alias: &str, column: &str) -> String {
+    let mut out = String::with_capacity(alias.len() + column.len() + 1);
+    out.push_str(alias);
+    out.push(JOINT_SEP);
+    out.push_str(column);
+    out
+}
+
+/// The `(alias, column)` a joint clause's literal name gives; `None` for a
+/// name that is no column's (a hidden column, an expression subject or an
+/// atom).
+pub(crate) fn joint_split(name: &str) -> Option<(&str, &str)> {
+    if matches!(name.chars().next(), Some('\u{1}' | '\u{2}' | '\u{3}')) {
+        return None;
+    }
+    let (alias, column) = name.split_once(JOINT_SEP)?;
+    (!alias.is_empty() && !column.is_empty()).then_some((alias, column))
+}
+
+/// The FROM entry aliases a joint clause names (the ones its column
+/// literals decode to).
+pub(crate) fn joint_aliases(clause: &Clause) -> BTreeSet<String> {
+    clause
+        .names()
+        .filter_map(|n| joint_split(n).map(|(a, _)| a.to_owned()))
+        .collect()
 }
 
 impl Facts {
@@ -714,6 +760,7 @@ impl Facts {
             && self.expr_preds.is_empty()
             && self.same.is_empty()
             && self.clauses.is_empty()
+            && self.joint_clauses.is_empty()
     }
 
     fn pred(col: Col, pred: ValPred) -> Facts {
@@ -727,6 +774,15 @@ impl Facts {
         for c in clauses {
             if !self.clauses.contains(&c) {
                 self.clauses.push(c);
+            }
+        }
+    }
+
+    /// Add the joint clauses ([`qual_clauses`]) not already kept.
+    pub(crate) fn add_joint_clauses(&mut self, clauses: impl IntoIterator<Item = Clause>) {
+        for c in clauses {
+            if !self.joint_clauses.contains(&c) {
+                self.joint_clauses.push(c);
             }
         }
     }
@@ -818,6 +874,11 @@ impl Facts {
         for c in other.clauses {
             if !self.clauses.contains(&c) {
                 self.clauses.push(c);
+            }
+        }
+        for c in other.joint_clauses {
+            if !self.joint_clauses.contains(&c) {
+                self.joint_clauses.push(c);
             }
         }
         self
@@ -929,6 +990,12 @@ impl Facts {
                 .filter(|c| other.clauses.contains(c))
                 .cloned()
                 .collect(),
+            joint_clauses: self
+                .joint_clauses
+                .iter()
+                .filter(|c| other.joint_clauses.contains(c))
+                .cloned()
+                .collect(),
         };
         // `kind = 'a' OR kind = 'b'`: one of the constants either side
         // allows.
@@ -1010,6 +1077,7 @@ impl Facts {
         f.expr_preds.clear();
         // The clauses would have to be renamed with the entry: dropped.
         f.clauses.clear();
+        f.joint_clauses.clear();
         f
     }
 
@@ -1036,6 +1104,8 @@ impl Facts {
         // A clause speaks of its entry's columns by name: renaming the
         // entry would need the same there, so those about it are dropped.
         self.clauses.retain(|(a, _)| a != from);
+        // A joint clause named every entry it reads: dropped whole.
+        self.joint_clauses.clear();
         if !keep_exprs {
             self.exprs.clear();
             self.expr_preds.clear();
@@ -1054,6 +1124,10 @@ impl Facts {
         self.same
             .retain(|((a, _), (b, _))| aliases.contains(a) && aliases.contains(b));
         self.clauses.retain(|(a, _)| aliases.contains(a));
+        // A joint clause speaks of every entry it names: kept only when all
+        // of them are.
+        self.joint_clauses
+            .retain(|c| joint_aliases(c).iter().all(|a| aliases.contains(a)));
         self
     }
 }
@@ -1110,51 +1184,64 @@ pub(crate) fn nonnullable(
     // A qual TRUE for every row past it is also knowledge of that row for
     // the CHECK reasoning of each FROM entry it reads the columns of.
     if top_level {
-        facts.add_clauses(qual_clauses(node, scope, log, snapshot));
+        let (clauses, joint) = qual_clauses(node, scope, log, snapshot);
+        facts.add_clauses(clauses);
+        facts.add_joint_clauses(joint);
     }
     facts
 }
 
 /// The clauses a qual that is TRUE for every row past it (`node`) proves of
 /// each FROM entry's row (see [`Facts::clauses`]): its top-level conjuncts
-/// read over one entry's columns.
+/// read over one entry's columns — and, over several (see
+/// [`Facts::joint_clauses`]), read together.
 ///
 /// Only a conjunct whose every column reference resolves to a column of one
 /// entry of this level's own FROM — a source that scans a relation, so that
-/// the names are the ones its CHECK constraints are read over — is read
-/// ([`one_relation_source`]), and not one calling a routine whose value is
-/// not the row's (an aggregate or window function, [`non_row_call`]). A
-/// conjunct reading several entries, a sublink, an outer level's column or
-/// anything the reading can't place is left out: the flat facts still cover
-/// it. The entry is TRUE there, so it is read exactly ([`logic::Cx::exact`]):
-/// the arms are the ways for it to be so. An empty arm list is FALSE — no
-/// row of the entry is one the qual passes.
+/// the names are the ones its CHECK constraints are read over — is read as
+/// that entry's ([`relation_sources`]), and not one calling a routine whose
+/// value is not the row's (an aggregate or window function,
+/// [`non_row_call`]). A conjunct reading several such entries is read over
+/// all of them, each column named `alias\u{4}column` ([`joint_name`]); a
+/// sublink, an outer level's column or anything the reading can't place is
+/// left out: the flat facts still cover it. The qual is TRUE there, so it is
+/// read exactly ([`logic::Cx::exact`]): the arms are the ways for it to be
+/// so. An empty arm list is FALSE — no row is one the qual passes.
 fn qual_clauses(
     node: Option<&ast::Node>,
     scope: &Scope,
     log: &StrictLog,
     snapshot: &PgCatalog,
-) -> Vec<(String, Clause)> {
+) -> (Vec<(String, Clause)>, Vec<Clause>) {
     let Some(node) = node else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    // The conjuncts that speak of one relation entry, before reading any:
+    // The conjuncts and the relation entries they read, before reading any:
     // most quals have none, and nothing of the log's words is needed then.
-    let mut targets: Vec<(&ast::Node, &crate::scope::TableSource)> = Vec::new();
-    for conjunct in logic::conjuncts(Some(node)) {
-        let Some(conjunct) = conjunct else {
+    let mut single: Vec<(&ast::Node, &crate::scope::TableSource)> = Vec::new();
+    let mut joint: Vec<(&ast::Node, Vec<&crate::scope::TableSource>)> = Vec::new();
+    for conjunct in logic::conjuncts(Some(node)).into_iter().flatten() {
+        let Some(sources) = relation_sources(conjunct, scope) else {
             continue;
         };
-        if let Some(source) = one_relation_source(conjunct, scope) {
-            targets.push((conjunct, source));
+        match sources.as_slice() {
+            [] => {}
+            [source] => single.push((conjunct, source)),
+            // Only a disjunctive conjunct is worth reading over several
+            // entries: one entry's constraints may refute an alternative
+            // and leave another's. Anything else over several entries (a
+            // join's `t.id = u.id`) reads to opaque atoms, which tie no
+            // entry to another, or to what the flat facts already say.
+            _ if disjunctive(conjunct) => joint.push((conjunct, sources)),
+            _ => {}
         }
     }
-    if targets.is_empty() {
-        return Vec::new();
+    if single.is_empty() && joint.is_empty() {
+        return (Vec::new(), Vec::new());
     }
     let trust = log.trusted();
     let mut out: Vec<(String, Clause)> = Vec::new();
-    for (conjunct, source) in targets {
+    for (conjunct, source) in single {
         if non_row_call(conjunct, &trust, snapshot) {
             continue;
         }
@@ -1175,7 +1262,27 @@ fn qual_clauses(
             }
         }
     }
-    out
+    let mut out_joint: Vec<Clause> = Vec::new();
+    for (conjunct, sources) in joint {
+        if non_row_call(conjunct, &trust, snapshot) {
+            continue;
+        }
+        let Some(clauses) = joint_cx(&sources, scope, &trust, snapshot, |cx| {
+            logic::cnf(Some(conjunct), cx)
+        }) else {
+            continue;
+        };
+        for arms in clauses {
+            if arms.is_empty()
+                || arms
+                    .iter()
+                    .any(|arm| arm.iter().any(|l| !matches!(l, logic::Lit::Other)))
+            {
+                out_joint.push(logic::Clause { arms });
+            }
+        }
+    }
+    (out, out_joint)
 }
 
 /// The clauses a qual that is *not* TRUE for the row (`node`, a CASE's WHEN
@@ -1284,6 +1391,7 @@ fn one_entry_cx<R>(
     let cx = logic::Cx {
         is_composite: &is_composite,
         column_type: &column_type,
+        name_of: None,
         snapshot,
         trust,
         subjects: &subjects,
@@ -1308,41 +1416,131 @@ fn one_relation_source<'s>(
     n: &ast::Node,
     scope: &'s Scope,
 ) -> Option<&'s crate::scope::TableSource> {
-    let mut found: Option<&crate::scope::TableSource> = None;
+    match relation_sources(n, scope)?.as_slice() {
+        [source] => Some(*source),
+        _ => None,
+    }
+}
+
+/// Whether `n` holds in more than one way: an `OR`, a `NOT` (of an `AND`,
+/// or of anything — it negates what it reads), a `CASE`, or an
+/// `IS [NOT] TRUE / FALSE / UNKNOWN` test of one.
+fn disjunctive(n: &ast::Node) -> bool {
+    match n {
+        ast::Node::BoolExpr(b) => b.boolop != ast::BoolExprType::AndExpr,
+        ast::Node::CaseExpr(_) | ast::Node::BooleanTest(_) => true,
+        _ => false,
+    }
+}
+
+/// The FROM entries of this level every column reference of `n` names a
+/// column of, when each scans a relation (see `one_relation_source`);
+/// `None` when one doesn't resolve, names a whole row, a system column or
+/// another level's, or `n` has a sublink. Empty when `n` reads no column.
+fn relation_sources<'s>(
+    n: &ast::Node,
+    scope: &'s Scope,
+) -> Option<Vec<&'s crate::scope::TableSource>> {
+    let mut found: Vec<&crate::scope::TableSource> = Vec::new();
     for (node, _) in n.nodes() {
+        if matches!(node, typedpg_pg_query::NodeRef::SubLink(_)) {
+            return None;
+        }
         let typedpg_pg_query::NodeRef::ColumnRef(c) = node else {
-            if matches!(node, typedpg_pg_query::NodeRef::SubLink(_)) {
-                return None;
-            }
             continue;
         };
-        if c.fields
-            .iter()
-            .any(|f| matches!(f.as_ref(), Some(ast::Node::AStar(_))))
+        let (source, _) = own_column(c, scope)?;
+        // A plain scan of a relation's rows: not a whole-row copy another
+        // name reaches (a rule's OLD / NEW), nor one that may be absent.
+        if !(matches!(source.kind, crate::scope::SourceKind::Relation)
+            && source.relid.is_some()
+            && !source.table_only
+            && !source.null_row)
         {
             return None;
         }
-        let parts = crate::expr::extract_string_fields(&c.fields);
-        let Some(Ok(col)) = scope.resolve_column_names(&parts, None) else {
-            return None;
-        };
-        let source = scope
-            .sources
-            .iter()
-            .find(|s| s.columns.iter().any(|c| std::ptr::eq(c, col)))?;
-        match found {
-            Some(seen) if !std::ptr::eq(seen, source) => return None,
-            _ => found = Some(source),
+        if !found.iter().any(|s| std::ptr::eq(*s, source)) {
+            found.push(source);
         }
     }
-    found.filter(|s| {
-        // A plain scan of a relation's rows: not a whole-row copy another
-        // name reaches (a rule's OLD / NEW), nor one that may be absent.
-        matches!(s.kind, crate::scope::SourceKind::Relation)
-            && s.relid.is_some()
-            && !s.table_only
-            && !s.null_row
-    })
+    Some(found)
+}
+
+/// The own-level FROM entry column `c` names, with its name in the entry —
+/// `None` for a whole row, a system column, or anything else.
+fn own_column<'s>(
+    c: &ast::ColumnRef,
+    scope: &'s Scope,
+) -> Option<(&'s crate::scope::TableSource, String)> {
+    if c.fields
+        .iter()
+        .any(|f| matches!(f.as_ref(), Some(ast::Node::AStar(_))))
+    {
+        return None;
+    }
+    let parts = crate::expr::extract_string_fields(&c.fields);
+    let Ok(col) = scope.resolve_column_names(&parts, None)? else {
+        return None;
+    };
+    let source = scope
+        .sources
+        .iter()
+        .find(|s| s.columns.iter().any(|c| std::ptr::eq(c, col)))?;
+    Some((source, col.name.clone()))
+}
+
+/// `read`, run with the context a conjunct over the columns of `sources`
+/// is read in: each column named `alias\u{4}column` ([`joint_name`], see
+/// [`logic::Cx::name_of`]), its type and composite-ness from the relation
+/// it scans. `None` when one of the entries doesn't scan a relation.
+fn joint_cx<R>(
+    sources: &[&crate::scope::TableSource],
+    scope: &Scope,
+    trust: &TrustedNodes,
+    snapshot: &PgCatalog,
+    read: impl FnOnce(&logic::Cx<'_>) -> R,
+) -> Option<R> {
+    let entries: Vec<(&str, &[crate::pg_catalog::PgAttribute])> = sources
+        .iter()
+        .map(|s| Some((s.alias.as_str(), snapshot.attributes_of(s.relid?))))
+        .collect::<Option<_>>()?;
+    let is_composite = |name: &str| {
+        joint_attribute(&entries, name)
+            .is_none_or(|a| crate::coerce::is_complex(a.atttypid, snapshot))
+    };
+    let column_type = |name: &str| joint_attribute(&entries, name).map(|a| a.atttypid);
+    // Every column reference of the conjunct resolves to one of its
+    // entries (see `relation_sources`): the reading names it so.
+    let name_of = |c: &ast::ColumnRef| -> Option<String> {
+        let (source, column) = own_column(c, scope)?;
+        sources
+            .iter()
+            .any(|s| std::ptr::eq(*s, source))
+            .then(|| joint_name(&source.alias, &column))
+    };
+    let subjects = RefCell::new(HashMap::new());
+    let cx = logic::Cx {
+        is_composite: &is_composite,
+        column_type: &column_type,
+        name_of: Some(&name_of),
+        snapshot,
+        trust,
+        subjects: &subjects,
+        env: None,
+        depth: 0,
+        exact: true,
+    };
+    Some(read(&cx))
+}
+
+/// The relation attribute a joint reading's name (`alias\u{4}column`) gives.
+fn joint_attribute<'a>(
+    entries: &[(&str, &'a [crate::pg_catalog::PgAttribute])],
+    name: &str,
+) -> Option<&'a crate::pg_catalog::PgAttribute> {
+    let (alias, column) = joint_split(name)?;
+    let (_, attrs) = entries.iter().find(|(a, _)| *a == alias)?;
+    attrs.iter().find(|a| a.attname == column)
 }
 
 /// For the lint's `redundant_null_check`: record, for each `IS [NOT] NULL`

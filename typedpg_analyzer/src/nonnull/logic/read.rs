@@ -12,12 +12,21 @@ use crate::pg_catalog::PgCatalog;
 
 use super::lit::{Lit, Truth};
 
+/// Names a column reference for the literals (see [`Cx::name_of`]).
+pub(in crate::nonnull) type ColumnNamer<'a> = dyn Fn(&ast::ColumnRef) -> Option<String> + 'a;
+
 /// What reading a constraint needs to know of the relation's columns, and
 /// what its operators and functions resolved to when it was created.
 #[derive(Clone, Copy)]
 pub(in crate::nonnull) struct Cx<'a> {
     pub(in crate::nonnull) is_composite: &'a dyn Fn(&str) -> bool,
     pub(in crate::nonnull) column_type: &'a dyn Fn(&str) -> Option<PgTypeOid>,
+    /// How a column reference is named in the literals (see
+    /// [`Cx::column_name`]): when present, a reading over several FROM
+    /// entries names each column `alias\u{4}column` (see
+    /// `crate::nonnull::joint_name`); absent, a column is its last field —
+    /// a CHECK's own name, or a qual over a single entry.
+    pub(in crate::nonnull) name_of: Option<&'a ColumnNamer<'a>>,
     pub(in crate::nonnull) snapshot: &'a PgCatalog,
     pub(in crate::nonnull) trust: &'a TrustedNodes,
     /// The expression subjects read so far, by name (see [`Subject`]).
@@ -41,6 +50,19 @@ impl Cx<'_> {
         Cx {
             exact: false,
             ..*self
+        }
+    }
+
+    /// The column `n` names, when it is a column reference: see
+    /// [`Cx::name_of`] (the last field when there is no hook, as
+    /// [`column_name`] reads it).
+    fn column_name(&self, n: Option<&ast::Node>) -> Option<String> {
+        let Some(ast::Node::ColumnRef(c)) = n else {
+            return None;
+        };
+        match self.name_of {
+            Some(name_of) => name_of(c),
+            None => column_ref_name(c),
         }
     }
 }
@@ -253,7 +275,7 @@ impl Cx<'_> {
         let n = n?;
         let subject = match n {
             ast::Node::ColumnRef(_) => {
-                let c = column_name(Some(n))?;
+                let c = self.column_name(Some(n))?;
                 match self.env {
                     // A body's names are its parameters.
                     Some(env) => env.get(&c).cloned(),
@@ -392,11 +414,10 @@ impl Cx<'_> {
     /// describe the same way.
     fn reads_known_columns(&self, n: &ast::Node) -> bool {
         ast::Node::nodes(n).all(|(node, _)| match node {
-            typedpg_pg_query::NodeRef::ColumnRef(c) => {
-                crate::expr::extract_string_fields(&c.fields)
-                    .last()
-                    .is_some_and(|name| (self.column_type)(name).is_some())
-            }
+            typedpg_pg_query::NodeRef::ColumnRef(c) => match self.name_of {
+                Some(name_of) => name_of(c).is_some_and(|name| (self.column_type)(&name).is_some()),
+                None => column_ref_name(c).is_some_and(|name| (self.column_type)(&name).is_some()),
+            },
             _ => true,
         })
     }
@@ -579,6 +600,7 @@ fn inline_cnf(f: &ast::FuncCall, cx: &Cx<'_>) -> Option<Vec<Vec<Vec<Lit>>>> {
     let sub = Cx {
         is_composite: cx.is_composite,
         column_type: cx.column_type,
+        name_of: None,
         snapshot,
         trust: &trust,
         subjects: cx.subjects,
@@ -803,7 +825,8 @@ fn is_condition(n: &ast::Node, cx: &Cx<'_>) -> bool {
                 _ => false,
             }
         }
-        ast::Node::ColumnRef(_) => column_name(Some(n))
+        ast::Node::ColumnRef(_) => cx
+            .column_name(Some(n))
             .and_then(|c| (cx.column_type)(&c))
             .is_some_and(|t| cx.snapshot.unwrap_domain(t) == crate::pg_catalog::oid::BOOL),
         _ => false,
@@ -884,9 +907,14 @@ fn case_dnf(c: &ast::CaseExpr, positive: bool, cx: &Cx<'_>) -> Option<Vec<Vec<Li
 
 /// A column a constraint names (bare, or qualified by its table).
 pub(in crate::nonnull) fn column_name(n: Option<&ast::Node>) -> Option<String> {
-    let Some(ast::Node::ColumnRef(c)) = n else {
-        return None;
-    };
+    match n {
+        Some(ast::Node::ColumnRef(c)) => column_ref_name(c),
+        _ => None,
+    }
+}
+
+/// [`column_name`] of a reference: its last field, unless it is a whole row.
+fn column_ref_name(c: &ast::ColumnRef) -> Option<String> {
     if c.fields
         .iter()
         .any(|f| matches!(f.as_ref(), Some(ast::Node::AStar(_))))
@@ -991,7 +1019,7 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
     let other = opaque(n, positive, cx);
     match n {
         // A boolean column used as a condition: `done` is `done = true`.
-        Some(ast::Node::ColumnRef(_)) => match column_name(n) {
+        Some(ast::Node::ColumnRef(_)) => match cx.column_name(n) {
             Some(c) => val(c, ValPred::In(vec![Literal::boolean(true)])),
             None => other,
         },
@@ -1031,7 +1059,7 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
             use ast::AExprKind as K;
             if let Some((args, lo, hi)) = crate::nonnull::null_count_bounds(e, cx.trust) {
                 let cols: Option<BTreeSet<String>> =
-                    args.iter().map(|a| column_name(a.as_ref())).collect();
+                    args.iter().map(|a| cx.column_name(a.as_ref())).collect();
                 let Some(cols) = cols.filter(|c| !c.is_empty()) else {
                     return other;
                 };
@@ -1310,6 +1338,7 @@ mod tests {
         let cx = Cx {
             is_composite: &is_composite,
             column_type: &column_type,
+            name_of: None,
             snapshot: &catalog,
             trust: &volatile_trust,
             subjects: &subjects,
@@ -1384,6 +1413,7 @@ mod tests {
             let cx = Cx {
                 is_composite: &is_composite,
                 column_type: &column_type,
+                name_of: None,
                 snapshot: &catalog,
                 trust,
                 subjects: &subjects,
