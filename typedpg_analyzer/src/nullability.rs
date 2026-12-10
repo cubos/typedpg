@@ -813,9 +813,11 @@ impl NullabilityContext {
     /// row's grouping set nulls out.
     pub fn add_local_facts(&mut self, mut facts: Facts) {
         // These hold where a value is read, which after grouping may not be
-        // the row's value: the clauses of a qual are read over the row's
-        // columns, so none is kept. (Later: the ones over a group's own.)
-        facts.clauses.clear();
+        // the row's value: a clause mentioning a column a grouping set
+        // nulls out is no knowledge of the row's constraints (see
+        // [`Self::entry_clauses`]). The ones over a group's own values
+        // stay — HAVING's, a WHEN's.
+        facts.drop_ungrouped_clauses(&self.grouping_omitted);
         let read: HashSet<Col> = self.translated_aliases(facts.clone()).columns;
         let mut facts = self.translated(facts);
         if !self.grouping_omitted.is_empty() {
@@ -854,10 +856,10 @@ impl NullabilityContext {
 
     /// This context with `facts` holding too, if they say anything.
     pub fn with_local_facts(&self, mut facts: Facts) -> Option<NullabilityContext> {
-        // Read where a value is read, not of the row (see
-        // [`Self::add_local_facts`]): no clause is kept, and one alone says
-        // nothing here.
-        facts.clauses.clear();
+        // Held where a value is read, not of every row of the level (see
+        // [`Self::add_local_facts`]): a clause is kept only over values the
+        // grouping sets don't null out.
+        facts.drop_ungrouped_clauses(&self.grouping_omitted);
         if facts.is_empty() {
             return None;
         }
@@ -1002,8 +1004,9 @@ impl NullabilityContext {
 
     /// The clauses of the facts that hold at `level` about FROM entry
     /// `alias` (see [`crate::nonnull::Facts::clauses`]): what its ON says —
-    /// TRUE whenever its row is there — and, past that level, what the
-    /// WHERE proves of every row.
+    /// TRUE whenever its row is there — what the WHERE proves of every row,
+    /// and, where a value is read, what the level's own quals (a HAVING, a
+    /// CASE branch's WHENs, a FILTER) prove of it.
     fn entry_clauses(&self, alias: &str, level: Level) -> Vec<Clause> {
         let mut sources: Vec<&Facts> = vec![&self.matched_facts];
         sources.extend(
@@ -1014,6 +1017,9 @@ impl NullabilityContext {
         );
         if level != Level::Matched {
             sources.push(&self.where_facts);
+        }
+        if level == Level::Local {
+            sources.push(&self.local_facts);
         }
         let mut out: Vec<Clause> = Vec::new();
         for f in sources {

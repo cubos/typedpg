@@ -1129,6 +1129,25 @@ mod tests {
         );
     }
 
+    /// A HAVING's top-level `OR` is read the same way where the select list
+    /// is read: the CHECK refutes `b IS NULL`, so `b = 5` holds, which
+    /// decides the select list's `b = 7`.
+    #[test]
+    fn an_or_in_a_having_settles_a_select_list_condition() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql("CREATE TABLE t (id int PRIMARY KEY, b int NOT NULL CHECK (b > 0), c int);")
+            .unwrap();
+        let sql = "SELECT CASE WHEN b = 7 OR c > 0 THEN 1 ELSE 2 END FROM t \
+                   GROUP BY b, c HAVING (b IS NULL AND c IS NOT NULL) OR b = 5";
+        let (text, msg) = one(&db, sql);
+        assert_eq!(text, "b = 7", "{sql}");
+        assert!(msg.ends_with("never true"), "{sql}: {msg}");
+        assert!(
+            msg.contains("`b` is always 5 where this is evaluated"),
+            "{sql}: {msg}"
+        );
+    }
+
     #[test]
     fn what_may_vary_or_others_own_is_not_reported() {
         let db = refined();

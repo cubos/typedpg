@@ -886,6 +886,17 @@ pub(crate) fn infer_case(
                 &log,
                 snapshot,
             ));
+            // Not taken, the whole WHEN is not TRUE: the ways it can be so,
+            // for the CHECK reasoning of the entry its columns name. (Read
+            // as one expression: `NOT (A AND B)` is not a conjunction of
+            // each side's not being TRUE. A simple CASE's `test = value`
+            // when is no such reading here.)
+            not_taken.add_clauses(crate::nonnull::qual_clauses_not_true(
+                cond.as_ref(),
+                ctx.scope,
+                &log,
+                snapshot,
+            ));
             if crate::pg_catalog::collecting_column_ref_bindings() {
                 crate::pg_catalog::note_case_when_passed(
                     when.location,

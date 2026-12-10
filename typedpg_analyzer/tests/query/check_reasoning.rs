@@ -588,6 +588,7 @@ fn qual_setup() -> PgCatalog {
     let mut db = PgCatalog::new().unwrap();
     db.apply_sql(
         "CREATE TABLE qt (id int PRIMARY KEY, x int CHECK (x > 0), a int, b int);
+         CREATE TABLE qtn (id int PRIMARY KEY, x int NOT NULL CHECK (x > 0), a int, b int);
          CREATE TABLE qt0 (id int PRIMARY KEY, x int, a int, b int);
          CREATE TABLE qu (id int PRIMARY KEY, y int);",
     )
@@ -710,18 +711,93 @@ fn an_or_over_two_entries_proves_nothing() {
     );
 }
 
-/// HAVING and a CASE's WHEN read a value after grouping or as one branch's:
-/// the clause is not kept, so neither proves anything new yet.
+/// A CASE's WHEN is read where its THEN is: `(x < 0 AND a IS NOT NULL) OR
+/// b IS NOT NULL` being TRUE, the CHECK refutes the first arm, so `b` is
+/// non-NULL in the THEN. A missing ELSE is the CASE's NULL, so the result
+/// stays nullable there.
 #[test]
-fn having_and_case_when_keep_no_clause_yet() {
+fn an_or_in_a_case_when_refutes_a_check_alternative() {
     let db = qual_setup();
-    nullable(
+    nn(
         &db,
-        "SELECT t.b FROM qt t GROUP BY t.id, t.b, t.x, t.a
-         HAVING (t.id < 0 AND t.a IS NOT NULL) OR t.b IS NOT NULL",
+        "SELECT CASE WHEN (x < 0 AND a IS NOT NULL) OR b IS NOT NULL THEN b ELSE 0 END FROM qt",
     );
     nullable(
         &db,
-        "SELECT CASE WHEN (x < 0 AND a IS NOT NULL) OR b IS NOT NULL THEN b ELSE 0 END FROM qt",
+        "SELECT CASE WHEN (x < 0 AND a IS NOT NULL) OR b IS NOT NULL THEN b END FROM qt",
+    );
+    // No CHECK refutes the arm: `b` may be NULL in the THEN.
+    nullable(
+        &db,
+        "SELECT CASE WHEN (x < 0 AND a IS NOT NULL) OR b IS NOT NULL THEN b ELSE 0 END FROM qt0",
+    );
+}
+
+/// A WHEN taken is TRUE, the ones before it not TRUE: their whole condition
+/// read negatively — `b IS NULL AND x > 0` not TRUE means `b` is non-NULL,
+/// or `x` isn't `> 0` (NULL or `<= 0`, which the CHECK refutes) — so the
+/// ELSE's `b` is non-NULL.
+#[test]
+fn a_case_else_after_a_when_not_taken_refutes_a_check_alternative() {
+    let db = qual_setup();
+    nn(
+        &db,
+        "SELECT CASE WHEN b IS NULL AND x > 0 THEN 0 ELSE b END FROM qtn",
+    );
+    // The CHECK alone leaves `x` NULL, where the WHEN is not TRUE.
+    nullable(
+        &db,
+        "SELECT CASE WHEN b IS NULL AND x > 0 THEN 0 ELSE b END FROM qt",
+    );
+    // Without the CHECK, `x > 0` not TRUE is possible: `b` may be NULL.
+    nullable(
+        &db,
+        "SELECT CASE WHEN b IS NULL AND x > 0 THEN 0 ELSE b END FROM qt0",
+    );
+}
+
+/// A HAVING is read where its columns are: its OR's `x < 0` arm is refuted
+/// by the CHECK, so the other says `b` is non-NULL.
+#[test]
+fn an_or_in_a_having_refutes_a_check_alternative() {
+    let db = qual_setup();
+    nn(
+        &db,
+        "SELECT b FROM qt GROUP BY b, x HAVING (x < 0) OR b IS NOT NULL",
+    );
+    // The constraint is what refutes the arm.
+    nullable(
+        &db,
+        "SELECT b FROM qt0 GROUP BY b, x HAVING (x < 0) OR b IS NOT NULL",
+    );
+}
+
+/// Under grouping sets, a column some set nulls out is read as NULL there:
+/// the clause mentioning it says nothing of the row the CHECKs describe, so
+/// it is dropped (`x` is omitted from `()`).
+#[test]
+fn grouping_sets_drop_a_having_clause() {
+    let db = qual_setup();
+    nullable(
+        &db,
+        "SELECT b FROM qtn GROUP BY GROUPING SETS ((b, x), ())
+         HAVING (x < 0) OR b IS NOT NULL",
+    );
+    // The set holding both columns keeps the reasoning.
+    nn(
+        &db,
+        "SELECT b FROM qtn GROUP BY GROUPING SETS ((b, x))
+         HAVING (x < 0) OR b IS NOT NULL",
+    );
+}
+
+/// An aggregate's value is not the row's: `max(x) < 0` says nothing of `x`,
+/// so it is no clause the CHECKs reason with.
+#[test]
+fn an_aggregate_in_a_having_keeps_no_clause() {
+    let db = qual_setup();
+    nullable(
+        &db,
+        "SELECT b FROM qtn GROUP BY b, x HAVING max(x) < 0 OR b IS NOT NULL",
     );
 }

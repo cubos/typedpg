@@ -329,6 +329,11 @@ impl Cx<'_> {
             if p.provolatile != crate::pg_catalog::ProVolatile::Immutable {
                 return None;
             }
+            // An aggregate or window function's value is not a function of
+            // this row's columns alone (`max(x) < 0` is no `x < 0`).
+            if p.prokind != crate::pg_catalog::ProKind::Function {
+                return None;
+            }
             // A parameter left to its DEFAULT runs that expression too,
             // and nothing says it is immutable.
             if f.args.len() != p.proargtypes.len() {
@@ -1321,5 +1326,75 @@ mod tests {
             opaque(Some(&stable), true, &cx).as_slice(),
             [arm] if matches!(arm.as_slice(), [Lit::Atom { .. }])
         ));
+    }
+
+    /// An aggregate or window call's value is not a function of this row's
+    /// columns alone: no expression subject is formed over one, whether the
+    /// calls are those a CHECK constraint resolved to when it was created
+    /// ([`crate::nonnull::TrustedNodes`]) or those a query's typing recorded
+    /// ([`crate::nonnull::StrictLog`]) — `max(x) < 0` is no `x < 0`.
+    #[test]
+    fn an_aggregate_call_is_no_expression_subject() {
+        let mut catalog = PgCatalog::new().unwrap();
+        catalog
+            .apply_migration("0001.sql", "CREATE TABLE t (n integer);")
+            .unwrap();
+        let relid = catalog
+            .pg_class
+            .values()
+            .find(|c| c.relname == "t")
+            .map(|c| c.oid)
+            .expect("the table");
+        let aggregate = catalog
+            .pg_proc
+            .values()
+            .find(|p| {
+                p.proname == "max"
+                    && p.prokind == crate::pg_catalog::ProKind::Aggregate
+                    && p.proargtypes.len() == 1
+            })
+            .expect("max")
+            .oid;
+        let attrs = catalog.attributes_of(relid);
+        let is_composite = |name: &str| {
+            attrs
+                .iter()
+                .find(|a| a.attname == name)
+                .is_none_or(|a| crate::coerce::is_complex(a.atttypid, &catalog))
+        };
+        let column_type = |name: &str| attrs.iter().find(|a| a.attname == name).map(|a| a.atttypid);
+        let call = ast::Node::FuncCall(NodeBox::new(ast::FuncCall {
+            funcname: vec![string_node("max")],
+            args: vec![Some(ast::Node::ColumnRef(NodeBox::new(ast::ColumnRef {
+                fields: vec![string_node("n")],
+                location: -1,
+            })))],
+            location: 7,
+            ..Default::default()
+        }));
+        let checked = crate::nonnull::TrustedNodes {
+            calls: HashMap::from([(7, aggregate)]),
+            ..Default::default()
+        };
+        let log = crate::nonnull::StrictLog::default();
+        log.note_call(7, aggregate);
+        let queried = log.trusted();
+        for trust in [&checked, &queried] {
+            let subjects = std::cell::RefCell::new(HashMap::new());
+            let cx = Cx {
+                is_composite: &is_composite,
+                column_type: &column_type,
+                snapshot: &catalog,
+                trust,
+                subjects: &subjects,
+                env: None,
+                depth: 0,
+                exact: false,
+            };
+            assert!(
+                cx.expr_subject(&call).is_none(),
+                "a subject over an aggregate"
+            );
+        }
     }
 }
