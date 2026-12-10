@@ -183,6 +183,11 @@ impl Num {
 
 impl Ord for Num {
     fn cmp(&self, other: &Num) -> Ordering {
+        // At one scale (two integers, say) the digits are in the values'
+        // order.
+        if self.scale == other.scale {
+            return self.mantissa.cmp(&other.mantissa);
+        }
         self.parts().cmp(&other.parts())
     }
 }
@@ -398,6 +403,27 @@ impl OrdRange {
             kind: OrdKind::Numeric,
             lo: at(r.lo),
             hi: at(r.hi),
+        }
+    }
+
+    /// The integers within it, a range of integers (see
+    /// [`OrdRange::of_ints`]): a bound that is no integer is dropped.
+    pub(crate) fn ints(self) -> crate::refine::IntRange {
+        let at = |b: Option<OrdBound>, d: i128| {
+            let b = b?;
+            let v = match b.point {
+                OrdPoint::Finite(n) => n.to_integer()?,
+                _ => return None,
+            };
+            if b.inclusive {
+                Some(v)
+            } else {
+                v.checked_add(d)
+            }
+        };
+        crate::refine::IntRange {
+            lo: at(self.lo, 1),
+            hi: at(self.hi, -1),
         }
     }
 }

@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use crate::nonnull::{CmpOp, LitKind, Literal, ValPred};
 use crate::oid::PgTypeOid;
 use crate::pg_catalog::PgCatalog;
+use crate::refine::IntRange;
+use crate::refine_bounds::{Num, OrdBound, OrdKind, OrdPoint, OrdRange};
 
 /// How the values of a column compare with constants: what makes two
 /// constants the same value, or different ones.
@@ -21,10 +23,9 @@ pub(crate) struct Space {
     /// An integer type (not numeric): its values are integers only.
     integral: bool,
     /// Bounds every non-NULL value is known to lie within (a refinement's
-    /// range or bounds, see [`Space::with_refinement`]): `(value,
-    /// inclusive)`.
-    known_lo: Option<(Value, bool)>,
-    known_hi: Option<(Value, bool)>,
+    /// range or bounds, see [`Space::with_refinement`]), in the space's
+    /// order (see [`Space::order`]).
+    known: Option<OrdRange>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,17 +44,16 @@ enum SpaceKind {
     /// type's total order (see [`crate::refine_bounds`]: numeric's NaN
     /// above every number and its infinities, a date's infinities at the
     /// ends) by the constants its input function reads exactly.
-    Ord(crate::refine_bounds::OrdKind),
+    Ord(OrdKind),
 }
 
-/// A constant's value, in its space (a space's ordered values are all of
-/// one variant, so the derived order is theirs).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// A constant's value, in its space (ordered, see [`Space::ordered`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
     Int(i128),
     Bool(bool),
     Str(String),
-    Ord(crate::refine_bounds::OrdPoint),
+    Ord(OrdPoint),
 }
 
 /// `preds` with the ORs of conditions ([`ValPred::AnyOf`]) last: each of
@@ -64,50 +64,6 @@ fn or_last(preds: &[ValPred]) -> impl Iterator<Item = &ValPred> {
         .iter()
         .filter(move |p| !or(p))
         .chain(preds.iter().filter(or))
-}
-
-/// An interval of an ordered space: its lower and upper bounds, each
-/// `(value, inclusive)` (`None`: unbounded).
-#[derive(Debug, Clone)]
-struct Interval(Option<(Value, bool)>, Option<(Value, bool)>);
-
-impl Interval {
-    /// Bounded below by `b` too.
-    fn raise(&mut self, b: (Value, bool)) {
-        self.0 = Some(match self.0.take() {
-            Some(l) if l.0 > b.0 || (l.0 == b.0 && !l.1) => l,
-            _ => b,
-        });
-    }
-
-    /// Bounded above by `b` too.
-    fn lower(&mut self, b: (Value, bool)) {
-        self.1 = Some(match self.1.take() {
-            Some(h) if h.0 < b.0 || (h.0 == b.0 && !h.1) => h,
-            _ => b,
-        });
-    }
-
-    /// The smallest interval holding both.
-    fn hull(self, other: Interval) -> Interval {
-        let lo = match (self.0, other.0) {
-            (Some(a), Some(b)) => Some(if a.0 < b.0 || (a.0 == b.0 && a.1) {
-                a
-            } else {
-                b
-            }),
-            _ => None,
-        };
-        let hi = match (self.1, other.1) {
-            (Some(a), Some(b)) => Some(if a.0 > b.0 || (a.0 == b.0 && a.1) {
-                a
-            } else {
-                b
-            }),
-            _ => None,
-        };
-        Interval(lo, hi)
-    }
 }
 
 impl Space {
@@ -127,7 +83,7 @@ impl Space {
                 ..Space::default()
             };
         }
-        if let Some(kind) = crate::refine_bounds::OrdKind::of(base, snapshot) {
+        if let Some(kind) = OrdKind::of(base, snapshot) {
             return Space {
                 kind: SpaceKind::Ord(kind),
                 ..Space::default()
@@ -209,21 +165,11 @@ impl Space {
     /// within its range or bounds.
     pub(crate) fn with_refinement(self, r: &crate::refine::Refinement) -> Space {
         let mut s = self.with_values(r.enumerated().as_ref());
-        match s.kind {
-            SpaceKind::Int => {
-                if let Some(range) = r.int_bounds() {
-                    s.known_lo = range.lo.map(|v| (Value::Int(v), true));
-                    s.known_hi = range.hi.map(|v| (Value::Int(v), true));
-                }
-            }
-            SpaceKind::Ord(kind) => {
-                if let Some(b) = r.bounds.filter(|b| b.kind == kind) {
-                    s.known_lo = b.lo.map(|b| (Value::Ord(b.point), b.inclusive));
-                    s.known_hi = b.hi.map(|b| (Value::Ord(b.point), b.inclusive));
-                }
-            }
-            _ => {}
-        }
+        s.known = match s.kind {
+            SpaceKind::Int => r.int_bounds().map(|range| OrdRange::of_ints(&range)),
+            SpaceKind::Ord(kind) => r.bounds.filter(|b| b.kind == kind),
+            _ => None,
+        };
         s
     }
 
@@ -255,7 +201,6 @@ impl Space {
     }
 
     fn value(&self, l: &Literal) -> Option<Value> {
-        use crate::refine_bounds::{Num, OrdKind, OrdPoint};
         match (self.kind, l.kind) {
             (SpaceKind::Int, LitKind::Integer) => l.text.parse().ok().map(Value::Int),
             (SpaceKind::Int, LitKind::String) => {
@@ -306,19 +251,40 @@ impl Space {
         }
     }
 
-    fn int(&self, l: &Literal) -> Option<i128> {
-        match self.value(l)? {
-            Value::Int(i) if self.kind == SpaceKind::Int => Some(i),
+    /// The order of an integer or ordered space, as [`OrdRange`]s count
+    /// it: an integer is the `numeric` number (see [`OrdRange::of_ints`]).
+    fn order(&self) -> Option<OrdKind> {
+        match self.kind {
+            SpaceKind::Int => Some(OrdKind::Numeric),
+            SpaceKind::Ord(kind) => Some(kind),
             _ => None,
         }
     }
 
-    /// `l`'s value in the space's order (of an integer or ordered space).
-    fn ordered(&self, l: &Literal) -> Option<Value> {
+    /// `l`'s point in the space's order (see [`Space::order`]).
+    fn ordered(&self, l: &Literal) -> Option<OrdPoint> {
         match (self.kind, self.value(l)?) {
-            (SpaceKind::Int, v @ Value::Int(_)) | (SpaceKind::Ord(_), v @ Value::Ord(_)) => Some(v),
+            (SpaceKind::Int, Value::Int(i)) => Some(OrdPoint::Finite(Num::int(i))),
+            (SpaceKind::Ord(_), Value::Ord(p)) => Some(p),
             _ => None,
         }
+    }
+
+    /// The values `op v` leaves, in the space's order.
+    fn cmp_range(&self, op: CmpOp, v: OrdPoint) -> Option<OrdRange> {
+        let bound = Some(OrdBound {
+            point: v,
+            inclusive: matches!(op, CmpOp::Ge | CmpOp::Le),
+        });
+        let (lo, hi) = match op {
+            CmpOp::Gt | CmpOp::Ge => (bound, None),
+            CmpOp::Lt | CmpOp::Le => (None, bound),
+        };
+        Some(OrdRange {
+            kind: self.order()?,
+            lo,
+            hi,
+        })
     }
 
     /// Whether a non-NULL value `x` surely lies outside the known bounds.
@@ -326,13 +292,7 @@ impl Space {
         let Some(x) = self.ordered(x) else {
             return false;
         };
-        self.known_lo
-            .as_ref()
-            .is_some_and(|(lo, inc)| x < *lo || (x == *lo && !inc))
-            || self
-                .known_hi
-                .as_ref()
-                .is_some_and(|(hi, inc)| x > *hi || (x == *hi && !inc))
+        self.known.is_some_and(|k| !k.contains(x))
     }
 
     /// Whether a non-NULL value `x` surely fails `p`.
@@ -360,7 +320,7 @@ impl Space {
         let mut cands = self.domain.clone();
         // An integer between two near bounds is one of the few between.
         if cands.is_none()
-            && let Some(crate::refine::IntRange {
+            && let Some(IntRange {
                 lo: Some(lo),
                 hi: Some(hi),
             }) = self.bounds(preds)
@@ -413,93 +373,37 @@ impl Space {
 
     /// The bounds the ordering comparisons and value lists among `preds`
     /// leave a non-NULL integer column (`None` for a space of another kind).
-    pub(crate) fn bounds(&self, preds: &[ValPred]) -> Option<crate::refine::IntRange> {
+    pub(crate) fn bounds(&self, preds: &[ValPred]) -> Option<IntRange> {
         if self.kind != SpaceKind::Int || !self.integral {
             return None;
         }
-        let mut r = crate::refine::IntRange::default();
-        for p in or_last(preds) {
-            let b = match p {
-                ValPred::Cmp(op, v) => {
-                    let Some(v) = self.int(v) else { continue };
-                    match op {
-                        CmpOp::Gt => crate::refine::IntRange::at_least(v + 1),
-                        CmpOp::Ge => crate::refine::IntRange::at_least(v),
-                        CmpOp::Lt => crate::refine::IntRange {
-                            lo: None,
-                            hi: Some(v - 1),
-                        },
-                        CmpOp::Le => crate::refine::IntRange {
-                            lo: None,
-                            hi: Some(v),
-                        },
-                    }
-                }
-                ValPred::In(vs) => {
-                    let ints: Option<Vec<i128>> = vs.iter().map(|v| self.int(v)).collect();
-                    let Some(ints) = ints else { continue };
-                    crate::refine::IntRange {
-                        lo: ints.iter().min().copied(),
-                        hi: ints.iter().max().copied(),
-                    }
-                }
-                ValPred::NotIn(_) => continue,
-                // The hull of what each arm leaves of the bounds so far.
-                ValPred::AnyOf(arms) => {
-                    let empty = |r: &crate::refine::IntRange| matches!(r, crate::refine::IntRange { lo: Some(l), hi: Some(h) } if l > h);
-                    let mut live = arms
-                        .iter()
-                        .filter_map(|arm| self.bounds(arm))
-                        .map(|b| b.meet(&r))
-                        .filter(|r| !empty(r));
-                    let Some(first) = live.next() else {
-                        // No arm can hold: no row is there to bound.
-                        continue;
-                    };
-                    live.fold(first, |a, b| a.hull(&b))
-                }
-            };
-            r = r.meet(&b);
-        }
-        Some(r)
+        self.range(preds).map(OrdRange::ints)
     }
 
     /// The bounds the ordering comparisons and value lists among `preds`
     /// leave a non-NULL `numeric`, `date`, `timestamp` or `timestamptz`
     /// column, in the type's order (`None` for a space of another kind).
-    pub(crate) fn ord_bounds(&self, preds: &[ValPred]) -> Option<crate::refine_bounds::OrdRange> {
-        use crate::refine_bounds::{OrdBound, OrdRange};
-        let SpaceKind::Ord(kind) = self.kind else {
+    pub(crate) fn ord_bounds(&self, preds: &[ValPred]) -> Option<OrdRange> {
+        let SpaceKind::Ord(_) = self.kind else {
             return None;
         };
-        let point = |l: &Literal| match self.ordered(l) {
-            Some(Value::Ord(p)) => Some(p),
-            _ => None,
-        };
+        self.range(preds)
+    }
+
+    /// The bounds the ordering comparisons and value lists among `preds`
+    /// leave a non-NULL column of an integer or ordered space, in its
+    /// order (an integer space's [closed](Space::closed)).
+    fn range(&self, preds: &[ValPred]) -> Option<OrdRange> {
+        let kind = self.order()?;
         let mut r = OrdRange::unbounded(kind);
         for p in or_last(preds) {
             let b = match p {
                 ValPred::Cmp(op, v) => {
-                    let Some(v) = point(v) else { continue };
-                    let bound = Some(OrdBound {
-                        point: v,
-                        inclusive: matches!(op, CmpOp::Ge | CmpOp::Le),
-                    });
-                    match op {
-                        CmpOp::Gt | CmpOp::Ge => OrdRange {
-                            kind,
-                            lo: bound,
-                            hi: None,
-                        },
-                        CmpOp::Lt | CmpOp::Le => OrdRange {
-                            kind,
-                            lo: None,
-                            hi: bound,
-                        },
-                    }
+                    let Some(v) = self.ordered(v) else { continue };
+                    self.closed(self.cmp_range(*op, v)?)
                 }
                 ValPred::In(vs) => {
-                    let points: Option<Vec<_>> = vs.iter().map(point).collect();
+                    let points: Option<Vec<_>> = vs.iter().map(|v| self.ordered(v)).collect();
                     let Some(mut ranges) =
                         points.map(|ps| ps.into_iter().map(|p| OrdRange::exactly(kind, p)))
                     else {
@@ -516,7 +420,7 @@ impl Space {
                 ValPred::AnyOf(arms) => {
                     let mut live = arms
                         .iter()
-                        .filter_map(|arm| self.ord_bounds(arm))
+                        .filter_map(|arm| self.range(arm))
                         .map(|b| b.meet(&r))
                         .filter(|r| !r.is_empty());
                     let Some(first) = live.next() else {
@@ -534,32 +438,26 @@ impl Space {
         Some(r)
     }
 
-    /// The interval the ordering comparisons among `preds` (and `extra`)
-    /// leave a non-NULL column, within its known bounds: whether it is
-    /// surely empty.
+    /// The interval the ordering comparisons among `preds` leave a
+    /// non-NULL column, within its known bounds: whether it is surely
+    /// empty.
     fn interval_empty<'p>(&self, preds: impl IntoIterator<Item = &'p ValPred>) -> bool {
-        if !matches!(self.kind, SpaceKind::Int | SpaceKind::Ord(_)) {
-            return false;
-        }
-        self.interval(preds).is_none()
+        self.order().is_some() && self.interval(preds).is_none()
     }
 
     /// The interval the ordering comparisons among `preds` leave a
-    /// non-NULL column of an ordered space, within its known bounds, as
-    /// its `(lower, upper)` bounds; `None` when it is surely empty. An OR
-    /// of conditions ([`ValPred::AnyOf`]) leaves the hull of what each of
-    /// its arms leaves of that interval.
-    fn interval<'p>(&self, preds: impl IntoIterator<Item = &'p ValPred>) -> Option<Interval> {
-        let mut acc = Interval(self.known_lo.clone(), self.known_hi.clone());
+    /// non-NULL column of an integer or ordered space, within its known
+    /// bounds; `None` when it is surely empty. An OR of conditions
+    /// ([`ValPred::AnyOf`]) leaves the hull of what each of its arms leaves
+    /// of that interval.
+    fn interval<'p>(&self, preds: impl IntoIterator<Item = &'p ValPred>) -> Option<OrdRange> {
+        let mut acc = self.known.unwrap_or(OrdRange::unbounded(self.order()?));
         let mut ors: Vec<&Vec<Vec<ValPred>>> = Vec::new();
         for p in preds {
             match p {
                 ValPred::Cmp(op, v) => {
                     let Some(v) = self.ordered(v) else { continue };
-                    match op {
-                        CmpOp::Gt | CmpOp::Ge => acc.raise((v, *op == CmpOp::Ge)),
-                        CmpOp::Lt | CmpOp::Le => acc.lower((v, *op == CmpOp::Le)),
-                    }
+                    acc = acc.meet(&self.cmp_range(*op, v)?);
                 }
                 ValPred::AnyOf(arms) => ors.push(arms),
                 ValPred::In(_) | ValPred::NotIn(_) => {}
@@ -567,23 +465,17 @@ impl Space {
         }
         let mut acc = self.normalized(acc)?;
         for arms in ors {
-            let mut hull: Option<Interval> = None;
+            let mut hull: Option<OrdRange> = None;
             for arm in arms {
-                let Some(mut i) = self.interval(arm) else {
+                let Some(i) = self.interval(arm) else {
                     continue;
                 };
-                if let Some(l) = acc.0.clone() {
-                    i.raise(l);
-                }
-                if let Some(h) = acc.1.clone() {
-                    i.lower(h);
-                }
-                let Some(i) = self.normalized(i) else {
+                let Some(i) = self.normalized(i.meet(&acc)) else {
                     continue;
                 };
                 hull = Some(match hull {
                     None => i,
-                    Some(h) => h.hull(i),
+                    Some(h) => h.hull(&i)?,
                 });
             }
             // No arm can hold.
@@ -592,21 +484,34 @@ impl Space {
         Some(acc)
     }
 
-    /// `i` with an integer space's open bounds closed (no value lies
-    /// strictly between two consecutive integers); `None` when empty.
-    fn normalized(&self, Interval(mut lo, mut hi): Interval) -> Option<Interval> {
+    /// `r` with an integer space's open bounds closed: no value lies
+    /// strictly between two consecutive integers, so `x > 1` is `x >= 2`
+    /// (a bound with no integer past it is dropped).
+    fn closed(&self, mut r: OrdRange) -> OrdRange {
         if self.integral {
-            let step = |b: Option<(Value, bool)>, d: i128| match b {
-                Some((Value::Int(v), false)) => v.checked_add(d).map(|v| (Value::Int(v), true)),
+            let step = |b: Option<OrdBound>, d: i128| match b {
+                Some(OrdBound {
+                    point: OrdPoint::Finite(n),
+                    inclusive: false,
+                }) => n
+                    .to_integer()
+                    .and_then(|v| v.checked_add(d))
+                    .map(|v| OrdBound {
+                        point: OrdPoint::Finite(Num::int(v)),
+                        inclusive: true,
+                    }),
                 b => b,
             };
-            lo = step(lo, 1);
-            hi = step(hi, -1);
+            r.lo = step(r.lo, 1);
+            r.hi = step(r.hi, -1);
         }
-        match (&lo, &hi) {
-            (Some(l), Some(h)) if l.0 > h.0 || (l.0 == h.0 && !(l.1 && h.1)) => None,
-            _ => Some(Interval(lo, hi)),
-        }
+        r
+    }
+
+    /// `r` [closed](Space::closed); `None` when it is empty.
+    fn normalized(&self, r: OrdRange) -> Option<OrdRange> {
+        let r = self.closed(r);
+        (!r.is_empty()).then_some(r)
     }
 
     /// Whether `preds` (what holds of a non-NULL column) can't all hold.
