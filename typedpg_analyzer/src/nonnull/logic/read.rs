@@ -15,6 +15,18 @@ use super::lit::{Lit, Truth};
 /// Names a column reference for the literals (see [`Cx::name_of`]).
 pub(in crate::nonnull) type ColumnNamer<'a> = dyn Fn(&ast::ColumnRef) -> Option<String> + 'a;
 
+/// An opaque atom of a stored expression, kept to be evaluated where the
+/// columns it reads are known to hold a few values (see
+/// [`super::solver::ClauseSet::ground_atoms`]): the leaf, what its calls
+/// resolved to, and the name each column reference of it has in the
+/// literals.
+#[derive(Debug, Clone)]
+pub(in crate::nonnull) struct Ground {
+    pub(in crate::nonnull) node: ast::Node,
+    pub(in crate::nonnull) trust: TrustedNodes,
+    pub(in crate::nonnull) refs: Vec<(Vec<String>, String)>,
+}
+
 /// What reading a constraint needs to know of the relation's columns, and
 /// what its operators and functions resolved to when it was created.
 #[derive(Clone, Copy)]
@@ -27,6 +39,10 @@ pub(in crate::nonnull) struct Cx<'a> {
     /// `crate::nonnull::joint_name`); absent, a column is its last field —
     /// a CHECK's own name, or a qual over a single entry.
     pub(in crate::nonnull) name_of: Option<&'a ColumnNamer<'a>>,
+    /// Where the opaque atoms read are kept with what evaluating them takes
+    /// (see [`Ground`]): a stored expression's reading only, whose calls
+    /// `trust` says the routines of.
+    pub(in crate::nonnull) grounds: Option<&'a std::cell::RefCell<HashMap<String, Ground>>>,
     pub(in crate::nonnull) snapshot: &'a PgCatalog,
     pub(in crate::nonnull) trust: &'a TrustedNodes,
     /// The expression subjects read so far, by name (see [`Subject`]).
@@ -381,7 +397,43 @@ impl Cx<'_> {
         if (self.column_type)(&subject.name()).is_some() {
             return None;
         }
+        // Its value can be computed once its columns hold known values.
+        self.keep_ground(subject.name(), n);
         Some(subject)
+    }
+
+    /// Keep `n` — an opaque atom's leaf (keyed by the atom's key) or an
+    /// expression subject (by its name) — to be evaluated (see [`Ground`]):
+    /// a stored expression's reading only, over the relation's own columns.
+    fn keep_ground(&self, key: String, n: &ast::Node) {
+        let Some(grounds) = self.grounds else {
+            return;
+        };
+        if self.env.is_some() || self.name_of.is_some() || grounds.borrow().contains_key(&key) {
+            return;
+        }
+        let refs: Option<Vec<(Vec<String>, String)>> = ast::Node::nodes(n)
+            .filter_map(|(node, _)| match node {
+                typedpg_pg_query::NodeRef::ColumnRef(c) => Some(c),
+                _ => None,
+            })
+            .map(|c| {
+                let fields = crate::expr::extract_string_fields(&c.fields);
+                (fields.len() == c.fields.len())
+                    .then(|| column_ref_name(c).map(|name| (fields, name)))
+                    .flatten()
+            })
+            .collect();
+        if let Some(refs) = refs {
+            grounds.borrow_mut().insert(
+                key,
+                Ground {
+                    node: n.clone(),
+                    trust: self.trust.clone(),
+                    refs,
+                },
+            );
+        }
     }
 
     /// Whether the subject named `name` is an expression (see
@@ -601,6 +653,7 @@ fn inline_cnf(f: &ast::FuncCall, cx: &Cx<'_>) -> Option<Vec<Vec<Vec<Lit>>>> {
         is_composite: cx.is_composite,
         column_type: cx.column_type,
         name_of: None,
+        grounds: None,
         snapshot,
         trust: &trust,
         subjects: cx.subjects,
@@ -669,13 +722,14 @@ fn atom_lit(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Option<Lit> {
         (false, true) => Truth::NotFalse,
         (false, false) => Truth::NotTrue,
     };
-    Some(Lit::Atom {
-        key: format!(
-            "\u{3}atom:{}:{procs:?}",
-            crate::nonnull::exprs::key(Some(n))
-        ),
-        truth,
-    })
+    let key = format!(
+        "\u{3}atom:{}:{procs:?}",
+        crate::nonnull::exprs::key(Some(n))
+    );
+    // A stored expression's leaf over the relation's own columns may be
+    // evaluated once they are known.
+    cx.keep_ground(key.clone(), n);
+    Some(Lit::Atom { key, truth })
 }
 
 /// The arms a reading of the boolean leaf `n` found, each also saying — when
@@ -1339,6 +1393,7 @@ mod tests {
             is_composite: &is_composite,
             column_type: &column_type,
             name_of: None,
+            grounds: None,
             snapshot: &catalog,
             trust: &volatile_trust,
             subjects: &subjects,
@@ -1414,6 +1469,7 @@ mod tests {
                 is_composite: &is_composite,
                 column_type: &column_type,
                 name_of: None,
+                grounds: None,
                 snapshot: &catalog,
                 trust,
                 subjects: &subjects,

@@ -917,10 +917,6 @@ pub enum PartOutcome {
     Unknown,
 }
 
-/// The most combinations of the constants a row may hold that
-/// [`PgCatalog::check_part_outcome`] evaluates a conjunct over.
-const MAX_COMBINATIONS: usize = 64;
-
 /// What a data-modifying statement of a query writes (see
 /// [`crate::QueryView::writes`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -1241,7 +1237,7 @@ impl PgCatalog {
                         .into_iter()
                         .map(|c| (c.clone(), c))
                         .collect();
-                    return self.evaluate_conjunct(relid, n, trust, &read, row);
+                    return self.evaluate_conjunct(relid, attrs, n, trust, &read, row);
                 }
             }
         }
@@ -1256,7 +1252,18 @@ impl PgCatalog {
                         // domainAddCheckConstraint reads `VALUE` as a
                         // column of this name.
                         let read = [("value".to_owned(), column.to_owned())];
-                        return self.evaluate_conjunct(relid, n, trust, &read, row);
+                        let value = crate::pg_catalog::PgAttribute {
+                            attname: "value".to_owned(),
+                            ..attr.clone()
+                        };
+                        return self.evaluate_conjunct(
+                            relid,
+                            std::slice::from_ref(&value),
+                            n,
+                            trust,
+                            &read,
+                            row,
+                        );
                     }
                 }
             }
@@ -1335,91 +1342,88 @@ impl PgCatalog {
             })
     }
 
-    /// [`Self::check_part_outcome`] of conjunct `n`, whose column
-    /// references `read` maps to the columns of `relid` they read.
+    /// [`Self::check_part_outcome`] of conjunct `n`, read over the columns
+    /// `attrs` — those of `relid`, or a domain's `VALUE` — whose column
+    /// references `read` maps to the columns of `relid` they read: what
+    /// the constraint engine proves of it over a row each column of which
+    /// holds one of the values the statement writes into it
+    /// ([`Self::written_constants`]; NULL among them when it may be NULL).
+    /// FALSE for every such row: `Fails`; TRUE or NULL for every one:
+    /// `Passes`. Its opaque leaves (`length(name) > 1`, `lo <= hi`) are
+    /// evaluated over the values (see `nonnull::logic::ClauseSet`), at
+    /// most 64 combinations of them.
     fn evaluate_conjunct(
         &self,
         relid: crate::oid::PgClassOid,
+        attrs: &[crate::pg_catalog::PgAttribute],
         n: Option<&ast::Node>,
         trust: &crate::nonnull::TrustedNodes,
         read: &[(String, String)],
         row: &std::collections::HashMap<String, &WrittenValue>,
     ) -> PartOutcome {
-        use crate::nonnull::subst::{Eval, Val};
-        // The constants each column read may hold.
-        let mut choices: Vec<(&str, Vec<Val>)> = Vec::new();
+        use crate::nonnull::subst::Val;
+        use crate::nonnull::{LitKind, Literal, ValPred};
+        // The values each column read may hold, by the name `n` reads it by.
+        let mut written: std::collections::HashMap<&str, Vec<Val>> =
+            std::collections::HashMap::new();
         for (name, column) in read {
             let Some(attr) = self
                 .attributes_of(relid)
                 .iter()
                 .find(|a| a.attnum > 0 && &a.attname == column)
             else {
-                return PartOutcome::Unknown;
+                continue;
             };
-            let Some(vals) = row
+            if let Some(vals) = row
                 .get(column)
                 .and_then(|v| self.written_constants(v, attr))
-            else {
-                return PartOutcome::Unknown;
-            };
-            choices.push((name, vals));
-        }
-        if choices.is_empty()
-            || choices
-                .iter()
-                .try_fold(1usize, |n, (_, vals)| n.checked_mul(vals.len()))
-                .is_none_or(|n| n > MAX_COMBINATIONS)
-        {
-            return PartOutcome::Unknown;
-        }
-        let (mut passes, mut fails) = (0usize, 0usize);
-        let mut total = 0usize;
-        let mut index = vec![0usize; choices.len()];
-        loop {
-            let column = |node: &ast::Node| -> Val {
-                let ast::Node::ColumnRef(c) = node else {
-                    return Val::Unknown;
-                };
-                let names = crate::expr::extract_string_fields(&c.fields);
-                let Some(name) = names.last() else {
-                    return Val::Unknown;
-                };
-                choices
-                    .iter()
-                    .zip(&index)
-                    .find(|((n, _), _)| n == name)
-                    .map_or(Val::Unknown, |((_, vals), &i)| vals[i].clone())
-            };
-            match (Eval {
-                column: &column,
-                trust,
-                snapshot: self,
-            })
-            .eval(n)
             {
-                Val::Bool(true) | Val::Null => passes += 1,
-                Val::Bool(false) => fails += 1,
-                _ => return PartOutcome::Unknown,
-            }
-            total += 1;
-            // The next combination.
-            let mut k = 0;
-            while k < index.len() {
-                index[k] += 1;
-                if index[k] < choices[k].1.len() {
-                    break;
-                }
-                index[k] = 0;
-                k += 1;
-            }
-            if k == index.len() {
-                break;
+                written.insert(name, vals);
             }
         }
-        if passes == total {
-            PartOutcome::Passes
-        } else if fails == total {
+        let literal = |v: &Val| match v {
+            Val::Int(i) => Some(Literal {
+                text: i.to_string(),
+                kind: LitKind::Integer,
+            }),
+            Val::Bool(b) => Some(Literal::boolean(*b)),
+            Val::Text(t) => Some(Literal {
+                text: t.clone(),
+                kind: LitKind::String,
+            }),
+            _ => None,
+        };
+        let values = |c: &str| -> Vec<Literal> {
+            written
+                .get(c)
+                .map(|vals| vals.iter().filter_map(literal).collect())
+                .unwrap_or_default()
+        };
+        let non_null = |c: &str| {
+            written
+                .get(c)
+                .is_some_and(|vals| !vals.contains(&Val::Null))
+        };
+        let null = |c: &str| written.get(c).is_some_and(|vals| vals == &[Val::Null]);
+        let equals = |c: &str| match values(c).as_slice() {
+            [one] if non_null(c) => Some(one.clone()),
+            _ => None,
+        };
+        let preds = |c: &str| match values(c) {
+            vs if vs.is_empty() => Vec::new(),
+            vs => vec![ValPred::In(vs)],
+        };
+        let k = crate::nonnull::checks::Knowledge {
+            non_null: &non_null,
+            null: &null,
+            equals: &equals,
+            preds: &preds,
+        };
+        use crate::nonnull::checks::RelationChecks;
+        if RelationChecks::surely_false_over(self, attrs, n, trust, &k) {
             PartOutcome::Fails
+        } else if RelationChecks::surely_not_false(self, attrs, n, trust, &k) {
+            PartOutcome::Passes
         } else {
             PartOutcome::Unknown
         }

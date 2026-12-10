@@ -110,6 +110,7 @@ impl ClauseSet {
                 is_composite: &is_composite,
                 column_type: &column_type,
                 name_of: None,
+                grounds: None,
                 snapshot,
                 trust: def.trusted.as_ref().unwrap_or(&untrusted),
                 subjects: &subjects,
@@ -226,6 +227,36 @@ impl ClauseSet {
         )
     }
 
+    /// Whether `expr`, as [`Self::surely_false`] reads it, is surely not
+    /// FALSE — TRUE or NULL — for the row `k` describes: a CHECK it is a
+    /// conjunct of passes the row. Its FALSE reading (`NOT expr` TRUE) is
+    /// refuted.
+    pub(crate) fn surely_not_false(
+        snapshot: &PgCatalog,
+        attrs: &[crate::pg_catalog::PgAttribute],
+        expr: Option<&ast::Node>,
+        trust: &TrustedNodes,
+        k: &Knowledge<'_>,
+    ) -> bool {
+        let negated = ast::Node::BoolExpr(typedpg_pg_query::NodeBox::new(ast::BoolExpr {
+            boolop: ast::BoolExprType::NotExpr,
+            args: vec![expr.cloned()],
+            location: -1,
+        }));
+        Self::refuted_expr(snapshot, attrs, Some(&negated), trust, k, true)
+    }
+
+    /// [`Self::surely_false`] over the columns `attrs` (a domain's `VALUE`).
+    pub(crate) fn surely_false_over(
+        snapshot: &PgCatalog,
+        attrs: &[crate::pg_catalog::PgAttribute],
+        expr: Option<&ast::Node>,
+        trust: &TrustedNodes,
+        k: &Knowledge<'_>,
+    ) -> bool {
+        Self::refuted_expr(snapshot, attrs, expr, trust, k, false)
+    }
+
     /// Whether a domain's CHECK `expr` — over `VALUE`, of type
     /// `value_type` under `collation`, its operators and functions as
     /// `trust` says they resolved — is surely FALSE for the non-NULL
@@ -292,10 +323,12 @@ impl ClauseSet {
         };
         let column_type = |name: &str| attrs.iter().find(|a| a.attname == name).map(|a| a.atttypid);
         let subjects = std::cell::RefCell::new(HashMap::new());
+        let grounds = std::cell::RefCell::new(HashMap::new());
         let cx = Cx {
             is_composite: &is_composite,
             column_type: &column_type,
             name_of: None,
+            grounds: Some(&grounds),
             snapshot,
             trust,
             subjects: &subjects,
@@ -319,13 +352,18 @@ impl ClauseSet {
         if clauses.is_empty() {
             return false;
         }
-        let checks = Self::assemble(
+        // Every clause is solved, those about an expression subject too
+        // (`length(name) > 1`): the question is whether any row can be
+        // the one `k` describes, not what holds of expressions.
+        let checks = Self::assembled(
             snapshot,
             attrs,
             &column_type,
             clauses,
             subjects.into_inner(),
-        );
+            false,
+        )
+        .with_grounds(grounds.into_inner());
         // A row no value can be (an enum column given no label of it) is
         // rejected before any constraint is evaluated.
         let nothing = RelationChecks {
@@ -333,7 +371,9 @@ impl ClauseSet {
             derived: DeriveMemo::default(),
             ..checks.clone()
         };
-        !nothing.contradicts(k) && checks.contradicts(k)
+        // Its opaque leaves are evaluated where the columns they read hold
+        // a few known values (`length(name) > 1` of a written 'a').
+        !nothing.contradicts(k) && checks.contradicts_in(k, snapshot)
     }
 
     /// Whether `new_expr` — a conjunct of an enforced CHECK constraint of
@@ -431,6 +471,7 @@ impl ClauseSet {
                 is_composite: &old_is_composite,
                 column_type: &old_column_type,
                 name_of: None,
+                grounds: None,
                 snapshot: old_snapshot,
                 trust: def.trusted.as_ref().unwrap_or(&untrusted),
                 subjects: &subjects,
@@ -456,6 +497,7 @@ impl ClauseSet {
             is_composite: &new_is_composite,
             column_type: &new_column_type,
             name_of: None,
+            grounds: None,
             snapshot: new_snapshot,
             trust: new_trust,
             subjects: &subjects,
@@ -582,6 +624,7 @@ pub(crate) fn allowed_values(
         is_composite: &is_composite,
         column_type: &column_type,
         name_of: None,
+        grounds: None,
         snapshot,
         trust,
         subjects: &subjects,
@@ -674,6 +717,7 @@ pub(crate) fn read_conjunct(
         is_composite: &is_composite,
         column_type: &column_type,
         name_of: None,
+        grounds: None,
         snapshot,
         trust,
         subjects: &subjects,

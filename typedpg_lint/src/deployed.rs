@@ -3836,7 +3836,11 @@ mod tests {
             "CASE type WHEN 'a' THEN content IS NOT NULL OR result IS NULL \
              WHEN 'b' THEN content IS NULL AND result IS NOT NULL END",
         ] {
-            let findings = check(&[EVENTS], &[&replace(narrowed)], queries);
+            // Rows of any values: the constant row above passes each of
+            // these (its `'a'` branch holds), which the analyzer proves.
+            let any_row = &["INSERT INTO ev (id, type, content, result) \
+                             VALUES ($id, $type, $content, $result)"];
+            let findings = check(&[EVENTS], &[&replace(narrowed)], any_row);
             assert_eq!(findings.len(), 1, "{narrowed}: {:?}", messages(&findings));
             assert!(
                 messages(&findings)[0].contains("it may reject the rows the deployed code writes"),
@@ -4976,6 +4980,11 @@ mod tests {
             )
         };
         let lo_hi = "ALTER TABLE p ADD CONSTRAINT p_lo_hi CHECK (lo <= hi);";
+        let violates = |check: &str| {
+            format!(
+                "it no longer runs: new row for relation \"p\" violates check constraint \"{check}\""
+            )
+        };
         // Every row is evaluated with the constants it holds — each VALUES
         // row on its own; a NULL passes a CHECK; a CASE of constants is
         // evaluated for each.
@@ -4992,14 +5001,16 @@ mod tests {
             assert!(findings.is_empty(), "{sql}: {findings:?}");
         }
         for (sql, text) in [
+            // Every execution of an INSERT of these constants fails: the
+            // analysis itself rejects it, as PostgreSQL does each time.
             (
                 "INSERT INTO p (id, lo, hi) VALUES (1, 3, 2)",
-                rejects("its INSERT into p writes columns lo, hi", "p_lo_hi"),
+                violates("p_lo_hi"),
             ),
             // One row that fails fails the statement.
             (
                 "INSERT INTO p (id, lo, hi) VALUES (1, 1, 2), (2, 5, 4)",
-                rejects("its INSERT into p writes columns lo, hi", "p_lo_hi"),
+                violates("p_lo_hi"),
             ),
             (
                 "UPDATE p SET lo = 3, hi = 2 WHERE id = $id",
@@ -5047,9 +5058,7 @@ mod tests {
             (
                 name,
                 "INSERT INTO p (id, name) VALUES (1, 'a')",
-                "its INSERT into p writes column name with a value the new CHECK constraint \
-                 \"p_name\" rejects: writing it fails"
-                    .to_owned(),
+                violates("p_name"),
             ),
             (
                 code,
@@ -5083,8 +5092,7 @@ mod tests {
                 &[new],
                 &["INSERT INTO d VALUES (1, 'ab')"]
             )),
-            "its INSERT into d writes column c with a value the new CHECK constraint \
-             \"code3_length\" of domain \"code3\" rejects: writing it fails"
+            "it no longer runs: value for domain code3 violates check constraint \"code3_length\""
         );
 
         // A BEFORE ROW trigger may change the row before it is checked.
