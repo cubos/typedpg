@@ -429,17 +429,54 @@ fn parse_sql_literal_preserving_linebreaks(lit: &LitStr) -> String {
     out
 }
 
+thread_local! {
+    /// The last config read, with its `Cargo.toml`'s stamp: every `sql!` of
+    /// a crate reads the same one, and parsing it again at each one costs
+    /// about a millisecond in an unoptimized macro (a second over a thousand
+    /// queries).
+    static LAST_CONFIG: RefCell<Option<(crate::file_stamp::Stamp, Rc<typedpg_core::config::Config>)>> =
+        const { RefCell::new(None) };
+}
+
 /// The project's `[package.metadata.typedpg]` config.
-pub(crate) fn load_config() -> Result<typedpg_core::config::Config, syn::Error> {
+pub(crate) fn load_config() -> Result<Rc<typedpg_core::config::Config>, syn::Error> {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| {
         syn::Error::new(
             Span::call_site(),
             "CARGO_MANIFEST_DIR not set — are you running inside cargo build?",
         )
     })?;
-    let cargo_toml_path = Path::new(&manifest_dir).join("Cargo.toml");
-    typedpg_core::config::Config::from_cargo_toml(&cargo_toml_path)
-        .map_err(|e| syn::Error::new(Span::call_site(), format!("failed to load config: {e}")))
+    config_at(&Path::new(&manifest_dir).join("Cargo.toml"))
+}
+
+/// The config of the `Cargo.toml` at `cargo_toml_path`, the last one read
+/// while the file's stamp does not change.
+fn config_at(cargo_toml_path: &Path) -> Result<Rc<typedpg_core::config::Config>, syn::Error> {
+    // Without a stamp the file cannot be read either: `from_cargo_toml`
+    // reports why.
+    let stamp = crate::file_stamp::Stamp::of(cargo_toml_path).ok();
+    if let Some(stamp) = &stamp {
+        let cached = LAST_CONFIG.with(|last| {
+            last.borrow()
+                .as_ref()
+                .filter(|(s, _)| s == stamp)
+                .map(|(_, config)| Rc::clone(config))
+        });
+        if let Some(config) = cached {
+            return Ok(config);
+        }
+    }
+    let read_at = std::time::SystemTime::now();
+    let config = Rc::new(
+        typedpg_core::config::Config::from_cargo_toml(cargo_toml_path).map_err(|e| {
+            syn::Error::new(Span::call_site(), format!("failed to load config: {e}"))
+        })?,
+    );
+    let keep = stamp.filter(|s| crate::file_stamp::settled(std::slice::from_ref(s), read_at));
+    LAST_CONFIG.with(|last| {
+        *last.borrow_mut() = keep.map(|s| (s, Rc::clone(&config)));
+    });
+    Ok(config)
 }
 
 /// The catalog a database's migrations build, and what to tell the user
@@ -864,6 +901,48 @@ mod catalog_tests {
         };
         let other = get_or_build_pg_catalog(&[a.path()], "share-a", true, no_simplify).unwrap();
         assert!(!Rc::ptr_eq(&first_a, &other));
+    }
+
+    /// Every `sql!` reads the same `Cargo.toml`: it is parsed again only
+    /// when it changes.
+    #[test]
+    fn the_config_is_read_again_when_cargo_toml_changes() {
+        use crate::file_stamp::test_support::write_at;
+        use std::time::{Duration, SystemTime};
+        let manifest = |table: &str| {
+            format!(
+                "[package]\nname = \"x\"\n[package.metadata.typedpg.migrations]\ntable = \"{table}\"\n"
+            )
+        };
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Cargo.toml");
+        write_at(&path, &manifest("public.aa"), long_ago);
+        let first = super::config_at(&path).unwrap();
+        assert!(Rc::ptr_eq(&first, &super::config_at(&path).unwrap()));
+
+        // Same length, new content, a later modification time.
+        write_at(
+            &path,
+            &manifest("public.bb"),
+            long_ago + Duration::from_secs(1),
+        );
+        let second = super::config_at(&path).unwrap();
+        assert_eq!(second.migrations.table, "public.bb");
+
+        // Written just now: read every time, since it may change again
+        // within the same timestamp tick.
+        let now = SystemTime::now();
+        write_at(&path, &manifest("public.cc"), now);
+        assert_eq!(
+            super::config_at(&path).unwrap().migrations.table,
+            "public.cc"
+        );
+        write_at(&path, &manifest("public.dd"), now);
+        assert_eq!(
+            super::config_at(&path).unwrap().migrations.table,
+            "public.dd"
+        );
     }
 
     /// The macro reads the migrations at expansion time, so Cargo must
