@@ -72,10 +72,12 @@ which values the outer query sees.
 - Every row would produce the same output:
   - the select list reads no column and calls nothing volatile:
     `SELECT 1 AS one FROM posts LIMIT 1`, `now()`, but not `random()`;
-  - over tables and joins of them, it outputs only columns `WHERE` fixes to
-    a parameter or constant: `SELECT status FROM posts WHERE status =
-    $status LIMIT 1`, also with `JOIN users u ON …`. A join multiplies rows,
-    never changes those values.
+  - it outputs only columns fixed to one value: by `WHERE` to a parameter
+    or constant (`SELECT status FROM posts WHERE status = $status LIMIT
+    1`), by an `IN` of one value or a range of one integer, by a CHECK
+    constraint, or by equality with a column fixed so (`JOIN users u ON
+    u.id = p.user_id WHERE u.id = $id`). A join multiplies rows, never
+    changes those values.
     Not for types whose equal values can print differently (`numeric`,
     floats, `interval`, `char(n)`) or under a nondeterministic collation.
 

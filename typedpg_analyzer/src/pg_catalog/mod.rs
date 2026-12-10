@@ -1935,6 +1935,7 @@ impl PgCatalog {
             case_when_passed: lint_facts.case_when_passed,
             count_arg_nullable: lint_facts.count_arg_nullable,
             null_test_settled: lint_facts.null_test_settled,
+            column_ref_single_value: lint_facts.column_ref_single_value,
             writes: lint_facts.writes,
             relation_uses: lint_facts.relation_uses,
             delete_bases: lint_facts.delete_bases,
@@ -3263,6 +3264,7 @@ struct LintFacts {
     case_when_passed: HashMap<i32, bool>,
     count_arg_nullable: HashMap<i32, bool>,
     null_test_settled: HashMap<i32, bool>,
+    column_ref_single_value: HashMap<i32, bool>,
     writes: Vec<crate::condition::WriteStatement>,
     /// The indexes in `writes` of the statements being analyzed, innermost
     /// last.
@@ -3529,6 +3531,25 @@ pub(crate) fn note_case_when_passed(location: i32, passed: bool) {
     LINT_FACTS.with(|facts| {
         if let Some(facts) = facts.borrow_mut().as_mut() {
             *facts.case_when_passed.entry(location).or_insert(false) |= passed;
+        }
+    });
+}
+
+/// Record whether the column reference at `location` holds one value,
+/// the same as output, in every row it is read for (see
+/// [`QueryView::column_ref_single_value`]). AND-merged with a fact already
+/// recorded there; nothing is recorded during the select-list replay
+/// ([`replaying_targets`]), which reads it before the `WHERE`'s facts.
+pub(crate) fn note_column_ref_single_value(location: i32, single: bool) {
+    if location < 0 || replaying_targets() {
+        return;
+    }
+    LINT_FACTS.with(|facts| {
+        if let Some(facts) = facts.borrow_mut().as_mut() {
+            *facts
+                .column_ref_single_value
+                .entry(location)
+                .or_insert(true) &= single;
         }
     });
 }
@@ -3892,6 +3913,9 @@ pub struct QueryView {
     /// Whether the other `AND` arguments of its condition settle each
     /// `IS [NOT] NULL` test, by the test's location in [`Self::sql`].
     null_test_settled: HashMap<i32, bool>,
+    /// Whether each column reference holds one value, printed the same,
+    /// in every row it is read for, by its location in [`Self::sql`].
+    column_ref_single_value: HashMap<i32, bool>,
     /// The data-modifying statements, in the order they were analyzed.
     writes: Vec<crate::condition::WriteStatement>,
     /// The relations whose rows the query reads or writes, with the command.
@@ -3913,6 +3937,21 @@ impl QueryView {
     /// when the test is not such an argument.
     pub fn null_test_settled(&self, location: i32) -> Option<bool> {
         self.null_test_settled.get(&location).copied()
+    }
+
+    /// Whether the column reference at `location` (a byte offset in
+    /// [`Self::sql`]: the `ColumnRef`'s location) holds the same value in
+    /// every row it is read for — in the select list, every row its level
+    /// returns — and equal values of its type print the same: it is
+    /// non-NULL there and the analysis knows it is one value for the
+    /// execution (equal to a constant or a parameter in the `WHERE`, an
+    /// `IN` of one value, a CHECK constraint fixing it, a column equal to
+    /// one of those), and its type's equality is identity on its output
+    /// (`numeric` `1.0 = 1.00`, `float8` `-0 = 0`, `interval`, `bpchar`,
+    /// a nondeterministic collation are not). `None` when the reference
+    /// was not analyzed as a column.
+    pub fn column_ref_single_value(&self, location: i32) -> Option<bool> {
+        self.column_ref_single_value.get(&location).copied()
     }
 
     /// The query's data-modifying statements — its INSERTs (`ON CONFLICT DO

@@ -243,6 +243,17 @@ impl Space {
         self.candidates(preds)
     }
 
+    /// Whether a non-NULL value satisfying every one of `preds` can only be
+    /// one value (or none: no row has one): its candidates
+    /// ([`Space::candidates`]) are all the same value.
+    pub(crate) fn single_value(&self, preds: &[ValPred]) -> bool {
+        self.candidates(preds)
+            .is_some_and(|cs| match cs.split_first() {
+                None => true,
+                Some((first, rest)) => rest.iter().all(|x| x == first || self.same(x, first)),
+            })
+    }
+
     fn value(&self, l: &Literal) -> Option<Value> {
         use crate::refine_bounds::{Num, OrdKind, OrdPoint};
         match (self.kind, l.kind) {

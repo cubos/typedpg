@@ -2225,6 +2225,35 @@ fn note_std_compare(
         && ((ordering && numeric(l) && numeric(r))
             || (equality && l == oid::BOOL && r == oid::BOOL));
     ctx.note_strict(location, crate::nonnull::StrictNode::StdCompare, std);
+    // Each operand as the operator compares it, converted without losing
+    // what tells values apart (see `StrictNode::ExactEquality`).
+    let int = |t: PgTypeOid| [oid::INT2, oid::INT4, oid::INT8].contains(&t);
+    let string = |t: PgTypeOid| [oid::TEXT, oid::VARCHAR].contains(&t);
+    let lossless = |from: &Option<ExprType>, to: PgTypeOid| {
+        from.as_ref().is_some_and(|from| {
+            let (f, d) = (
+                snapshot.unwrap_domain(from.type_oid),
+                snapshot.unwrap_domain(to),
+            );
+            f == oid::UNKNOWN
+                || f == d
+                || (int(f) && int(d))
+                || (string(f) && string(d))
+                || snapshot
+                    .pg_type
+                    .get(&d)
+                    .is_some_and(|t| t.typtype == crate::pg_catalog::TypType::Pseudo)
+        })
+    };
+    ctx.note_strict(
+        location,
+        crate::nonnull::StrictNode::ExactEquality,
+        builtin
+            && op_name == "="
+            && op.result_type_oid == oid::BOOL
+            && lossless(left, l)
+            && lossless(right, r),
+    );
     let float = |t: PgTypeOid| [oid::FLOAT4, oid::FLOAT8].contains(&t);
     ctx.note_strict(
         location,
