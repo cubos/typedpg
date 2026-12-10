@@ -21,6 +21,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) mod checks;
 pub(crate) mod exprs;
+mod logic;
 pub(crate) mod plan_strict;
 pub(crate) mod subst;
 
@@ -665,7 +666,7 @@ const MAX_ARMS: usize = 32;
 ///   a row (see [`exprs::reusable`]);
 /// - `expr_preds`: what holds of an expression's value if it is non-NULL,
 ///   by [`exprs::key`] and the routines its calls resolved to (see
-///   [`checks::Subject`]): `char_length(message) <= 72` under a CHECK;
+///   [`logic::read::Subject`]): `char_length(message) <= 72` under a CHECK;
 /// - `same`: `(target, source)` pairs of columns, where `target`
 ///   non-NULL means `source` is non-NULL and equal to it under the
 ///   built-in equality (`a.x = b.y`: both ways; an outer join's ON, only
