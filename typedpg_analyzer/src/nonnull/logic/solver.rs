@@ -1,5 +1,6 @@
 //! The solver: what a clause set proves of the row a query describes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::nonnull::{Col, Facts, Literal, ValPred};
@@ -253,6 +254,82 @@ impl ClauseSet {
                 .map(|s| (s.name(), s))
                 .collect(),
             derived: DeriveMemo::default(),
+        }
+    }
+
+    /// This clause set with `extra` — clauses a qual TRUE for the row reads
+    /// of its columns (see `crate::nonnull::qual_clauses`) — added to what
+    /// the constraints say.
+    ///
+    /// A literal about an expression subject ([`Subject`]) this set doesn't
+    /// know stays as it is only when the set already reads that subject
+    /// (some constraint names it, so its [`Space`] and meaning are here);
+    /// otherwise nothing of it is known here, and it becomes [`Lit::Other`]
+    /// — a weaker clause. A clause left with no other literal is dropped.
+    /// The clauses are normalized against this set's spaces and split like
+    /// the constraints' own: one about an expression subject is read for the
+    /// facts about expressions, after the columns', and proves no column.
+    /// The copy starts without [`DeriveMemo`]: what was derived before was
+    /// derived without `extra`.
+    pub(crate) fn with_clauses(
+        &self,
+        extra: impl IntoIterator<Item = Clause>,
+    ) -> Cow<'_, ClauseSet> {
+        let mut added: Vec<Clause> = Vec::new();
+        for clause in extra {
+            let clause = self.known_subjects(clause).normalized(&self.spaces);
+            // No arm: FALSE, a row no constraint allows. Otherwise only a
+            // clause saying something of a column or a known subject is
+            // knowledge; the rest proves nothing.
+            if !clause.arms.is_empty()
+                && !clause
+                    .arms
+                    .iter()
+                    .any(|arm| arm.iter().any(|l| !matches!(l, Lit::Other)))
+            {
+                continue;
+            }
+            if !added.contains(&clause) {
+                added.push(clause);
+            }
+        }
+        if added.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut set = self.clone();
+        let (expr, columns): (Vec<Clause>, Vec<Clause>) = added
+            .into_iter()
+            .partition(|c| c.names().any(|n| set.subjects.contains_key(n)));
+        set.clauses.extend(columns);
+        set.expr_clauses.extend(expr);
+        set.derived = DeriveMemo::default();
+        Cow::Owned(set)
+    }
+
+    /// `clause` with every literal about an expression subject this set
+    /// doesn't know replaced by [`Lit::Other`].
+    fn known_subjects(&self, clause: Clause) -> Clause {
+        // Subject names start with a character no column name has (see
+        // `Subject::name`): a plain column name is the entry's own, and
+        // this set knows it (its space is here).
+        let unknown = |l: &Lit| -> bool {
+            let foreign = |c: &String| c.starts_with('\u{2}') && !self.subjects.contains_key(c);
+            match l {
+                Lit::NotNull(c) | Lit::IsNull(c) | Lit::Val(c, _) => foreign(c),
+                Lit::SomeNonNull(cs) | Lit::AllNonNull(cs) => cs.iter().any(foreign),
+                Lit::Atom { .. } | Lit::Other => false,
+            }
+        };
+        Clause {
+            arms: clause
+                .arms
+                .into_iter()
+                .map(|arm| {
+                    arm.into_iter()
+                        .map(|l| if unknown(&l) { Lit::Other } else { l })
+                        .collect()
+                })
+                .collect(),
         }
     }
 

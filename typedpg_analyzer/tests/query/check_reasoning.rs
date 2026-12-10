@@ -581,3 +581,147 @@ fn a_check_over_an_expression_keeps_it_nullable() {
     .unwrap();
     nullable(&db, "SELECT char_length(message) FROM w");
 }
+
+// ── A qual's OR structure as knowledge of the row ────────────────────────────
+
+fn qual_setup() -> PgCatalog {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE qt (id int PRIMARY KEY, x int CHECK (x > 0), a int, b int);
+         CREATE TABLE qt0 (id int PRIMARY KEY, x int, a int, b int);
+         CREATE TABLE qu (id int PRIMARY KEY, y int);",
+    )
+    .unwrap();
+    db
+}
+
+/// `WHERE (x < 0 AND a IS NOT NULL) OR b IS NOT NULL` is read as the two
+/// ways it can be TRUE: the CHECK refutes the first (`x > 0`), so `b` is
+/// non-NULL. Without the CHECK, or with an arm the CHECK leaves possible,
+/// nothing is.
+#[test]
+fn an_or_in_the_where_refutes_a_check_alternative() {
+    let db = qual_setup();
+    nn(
+        &db,
+        "SELECT b FROM qt WHERE (x < 0 AND a IS NOT NULL) OR b IS NOT NULL",
+    );
+    // `x > 5` overlaps the CHECK's `x > 0`: both ways stay possible.
+    nullable(
+        &db,
+        "SELECT b FROM qt WHERE (x > 5 AND a IS NOT NULL) OR b IS NOT NULL",
+    );
+    // The constraint is what refutes the arm.
+    nullable(
+        &db,
+        "SELECT b FROM qt0 WHERE (x < 0 AND a IS NOT NULL) OR b IS NOT NULL",
+    );
+    nullable(
+        &db,
+        "SELECT a FROM qt WHERE (x < 0 AND a IS NOT NULL) OR b IS NOT NULL",
+    );
+    // Read exactly: an arm that is TRUE says its comparisons are TRUE, so
+    // they are non-NULL (`x > 5` left is the only way past the CHECK).
+    let mut db = qual_setup();
+    db.apply_sql("CREATE TABLE qt2 (id int PRIMARY KEY, x int, y int CHECK (y < 0), c int);")
+        .unwrap();
+    nn(
+        &db,
+        "SELECT x FROM qt2 WHERE (y > 0 AND c IS NOT NULL) OR x > 5",
+    );
+    nullable(
+        &db,
+        "SELECT x FROM qt2 WHERE (y < 0 AND c IS NOT NULL) OR x > 5",
+    );
+}
+
+/// The same in an ON: an inner join's ON holds for every joined row, a
+/// LEFT join's only where the nullable side's row is there — a null-extended
+/// one keeps its columns NULL.
+#[test]
+fn an_or_in_an_on_refutes_a_check_alternative_when_the_row_is_there() {
+    let db = qual_setup();
+    nn(
+        &db,
+        "SELECT t.b FROM qu JOIN qt t ON (t.x < 0 AND t.a IS NOT NULL) OR t.b IS NOT NULL",
+    );
+    nullable(
+        &db,
+        "SELECT t.b FROM qu LEFT JOIN qt t ON (t.x < 0 AND t.a IS NOT NULL) OR t.b IS NOT NULL",
+    );
+    // An ON says nothing of the preserved side's rows: they stay without a
+    // match. (The CHECK refutes the first arm, so the second one would prove
+    // `t.a` non-NULL had the ON held of every row.)
+    nullable(
+        &db,
+        "SELECT t.a FROM qt t LEFT JOIN qu u ON (t.x < 0 AND t.b IS NOT NULL) OR t.a IS NOT NULL",
+    );
+}
+
+/// A view's rows are its base table's: the constraints read over the plain
+/// columns it exposes hold of the view's row too.
+#[test]
+fn an_or_in_the_where_refutes_a_views_check() {
+    let mut db = qual_setup();
+    db.apply_sql("CREATE VIEW qv AS SELECT id, x, a, b FROM qt;")
+        .unwrap();
+    nn(
+        &db,
+        "SELECT b FROM qv WHERE (x < 0 AND a IS NOT NULL) OR b IS NOT NULL",
+    );
+    // An alias list renames the columns the CHECK constraints are written
+    // over: nothing is known of them.
+    nullable(
+        &db,
+        "SELECT s FROM qt AS z(i, q, r, s) WHERE (q < 0 AND r IS NOT NULL) OR s IS NOT NULL",
+    );
+}
+
+/// A conjunct about a JSON expression the constraints already speak of is
+/// read as that expression is: no column of the entry is proved through it,
+/// and the clause is kept with the constraints' own — not weakened.
+#[test]
+fn an_or_over_a_json_expression_proves_no_column() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE jt (id int PRIMARY KEY, payload jsonb,
+             CHECK (jsonb_typeof(payload) = 'object'), b int);",
+    )
+    .unwrap();
+    nullable(
+        &db,
+        "SELECT b FROM jt
+         WHERE (jsonb_typeof(payload) = 'array' AND id > 0) OR b IS NOT NULL",
+    );
+}
+
+/// A conjunct reading the columns of two entries is no one entry's clause:
+/// nothing is refuted.
+#[test]
+fn an_or_over_two_entries_proves_nothing() {
+    let db = qual_setup();
+    nullable(
+        &db,
+        "SELECT t.b FROM qu u, qt t WHERE t.x < u.y OR t.b IS NOT NULL",
+    );
+    nullable(
+        &db,
+        "SELECT t.b FROM qu u, qt t WHERE (t.x < u.y AND t.a IS NOT NULL) OR t.b IS NOT NULL",
+    );
+}
+
+/// HAVING and a CASE's WHEN read a value after grouping or as one branch's:
+/// the clause is not kept, so neither proves anything new yet.
+#[test]
+fn having_and_case_when_keep_no_clause_yet() {
+    let db = qual_setup();
+    nullable(
+        &db,
+        "SELECT t.b FROM qt t GROUP BY t.id, t.b, t.x, t.a
+         HAVING (t.id < 0 AND t.a IS NOT NULL) OR t.b IS NOT NULL",
+    );
+    nullable(
+        &db,
+        "SELECT CASE WHEN (x < 0 AND a IS NOT NULL) OR b IS NOT NULL THEN b ELSE 0 END FROM qt",
+    );
+}

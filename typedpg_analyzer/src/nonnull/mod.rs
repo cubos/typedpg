@@ -25,6 +25,8 @@ mod logic;
 pub(crate) mod plan_strict;
 pub(crate) mod subst;
 
+use logic::Clause;
+
 use typedpg_pg_query::NodeBox;
 use typedpg_pg_query::ast;
 
@@ -415,11 +417,14 @@ pub(crate) fn capture_correlation<R>(sel: &ast::SelectStmt, f: impl FnOnce() -> 
 
 /// Deposit what `sel`'s WHERE proves of the enclosing levels, if `sel` is
 /// the subquery being captured (see [`capture_correlation`]). Expression
-/// facts stay behind: they may speak of `sel`'s own columns.
+/// facts stay behind: they may speak of `sel`'s own columns. So do the
+/// clauses: they are over the entries of `sel`'s own FROM, named as there
+/// (an alias of the enclosing level may be another entry of the same name).
 pub(crate) fn deposit_correlation(sel: &ast::SelectStmt, mut facts: Facts) {
     let key = NodeKey::of(sel);
     facts.exprs.clear();
     facts.expr_preds.clear();
+    facts.clauses.clear();
     CORRELATION.with(|c| {
         if let Some((k, slot)) = c.borrow_mut().as_mut()
             && *k == key
@@ -462,6 +467,9 @@ pub(crate) fn deposit_own(sel: &ast::SelectStmt, mut own: OwnRows) {
     let key = NodeKey::of(sel);
     own.facts.exprs.clear();
     own.facts.expr_preds.clear();
+    // The caller moves the facts to another entry (`Facts::moved`), which
+    // drops a clause rather than rename its columns: none would be read.
+    own.facts.clauses.clear();
     OWN_ROWS.with(|c| {
         if let Some((k, slot)) = c.borrow_mut().as_mut()
             && *k == key
@@ -671,9 +679,12 @@ const MAX_ARMS: usize = 32;
 ///   non-NULL means `source` is non-NULL and equal to it under the
 ///   built-in equality (`a.x = b.y`: both ways; an outer join's ON, only
 ///   from the nullable side's column to the preserved one's). What holds
-///   of `source`'s value holds of `target`'s ([`equivalence_facts`]).
+///   of `source`'s value holds of `target`'s ([`equivalence_facts`]);
+/// - `clauses`: the ways a qual that is TRUE for the row can be so, over
+///   one FROM entry's columns ([`qual_clauses`]): each a `(alias, clause)`
+///   the entry's CHECK reasoning is solved with, as knowledge of its row.
 ///
-/// The last five feed the reasoning with CHECK constraints and
+/// The last six feed the reasoning with CHECK constraints and
 /// COALESCE / GREATEST / LEAST (see [`checks`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
@@ -686,6 +697,7 @@ pub(crate) struct Facts {
     pub exprs: HashSet<String>,
     pub expr_preds: Vec<(String, Vec<crate::oid::PgProcOid>, ValPred)>,
     pub same: Vec<(Col, Col)>,
+    pub clauses: Vec<(String, Clause)>,
 }
 
 impl Facts {
@@ -699,6 +711,7 @@ impl Facts {
             && self.exprs.is_empty()
             && self.expr_preds.is_empty()
             && self.same.is_empty()
+            && self.clauses.is_empty()
     }
 
     fn pred(col: Col, pred: ValPred) -> Facts {
@@ -766,6 +779,11 @@ impl Facts {
         for e in other.same {
             if !self.same.contains(&e) {
                 self.same.push(e);
+            }
+        }
+        for c in other.clauses {
+            if !self.clauses.contains(&c) {
+                self.clauses.push(c);
             }
         }
         self
@@ -869,6 +887,14 @@ impl Facts {
                 .filter(|e| other.same.contains(e))
                 .cloned()
                 .collect(),
+            // One side or the other holds: a clause both prove holds
+            // whichever it was.
+            clauses: self
+                .clauses
+                .iter()
+                .filter(|c| other.clauses.contains(c))
+                .cloned()
+                .collect(),
         };
         // `kind = 'a' OR kind = 'b'`: one of the constants either side
         // allows.
@@ -948,6 +974,8 @@ impl Facts {
         f.same = f.same.iter().map(|(a, b)| (mv(a), mv(b))).collect();
         f.exprs.clear();
         f.expr_preds.clear();
+        // The clauses would have to be renamed with the entry: dropped.
+        f.clauses.clear();
         f
     }
 
@@ -971,6 +999,9 @@ impl Facts {
         self.equals = self.equals.into_iter().map(|(c, l)| (mv(c), l)).collect();
         self.preds = self.preds.into_iter().map(|(c, p)| (mv(c), p)).collect();
         self.same = self.same.into_iter().map(|(a, b)| (mv(a), mv(b))).collect();
+        // A clause speaks of its entry's columns by name: renaming the
+        // entry would need the same there, so those about it are dropped.
+        self.clauses.retain(|(a, _)| a != from);
         if !keep_exprs {
             self.exprs.clear();
             self.expr_preds.clear();
@@ -988,6 +1019,7 @@ impl Facts {
         self.preds.retain(|((a, _), _)| aliases.contains(a));
         self.same
             .retain(|((a, _), (b, _))| aliases.contains(a) && aliases.contains(b));
+        self.clauses.retain(|(a, _)| aliases.contains(a));
         self
     }
 }
@@ -1041,7 +1073,146 @@ pub(crate) fn nonnullable(
             matches!(v, subst::Val::Null | subst::Val::Bool(false))
         }));
     }
+    // A qual TRUE for every row past it is also knowledge of that row for
+    // the CHECK reasoning of each FROM entry it reads the columns of.
+    if top_level {
+        for c in qual_clauses(node, scope, log, snapshot) {
+            if !facts.clauses.contains(&c) {
+                facts.clauses.push(c);
+            }
+        }
+    }
     facts
+}
+
+/// The clauses a qual that is TRUE for every row past it (`node`) proves of
+/// each FROM entry's row (see [`Facts::clauses`]): its top-level conjuncts
+/// read over one entry's columns.
+///
+/// Only a conjunct whose every column reference resolves to a column of one
+/// entry of this level's own FROM — a source that scans a relation, so that
+/// the names are the ones its CHECK constraints are read over — is read
+/// ([`one_relation_source`]). A conjunct reading several entries, a
+/// sublink, an outer level's column or anything the reading can't place is
+/// left out: the flat facts still cover it. The entry is TRUE there, so it
+/// is read exactly ([`logic::Cx::exact`]): the arms are the ways for it to
+/// be so. An empty arm list is FALSE — no row of the entry is one the qual
+/// passes.
+fn qual_clauses(
+    node: Option<&ast::Node>,
+    scope: &Scope,
+    log: &StrictLog,
+    snapshot: &PgCatalog,
+) -> Vec<(String, Clause)> {
+    let Some(node) = node else {
+        return Vec::new();
+    };
+    // The conjuncts that speak of one relation entry, before reading any:
+    // most quals have none, and nothing of the log's words is needed then.
+    let mut targets: Vec<(&ast::Node, &crate::scope::TableSource)> = Vec::new();
+    for conjunct in logic::conjuncts(Some(node)) {
+        let Some(conjunct) = conjunct else {
+            continue;
+        };
+        if let Some(source) = one_relation_source(conjunct, scope) {
+            targets.push((conjunct, source));
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let trust = log.trusted();
+    let mut out: Vec<(String, Clause)> = Vec::new();
+    for (conjunct, source) in targets {
+        let Some(relid) = source.relid else {
+            continue;
+        };
+        let attrs = snapshot.attributes_of(relid);
+        // What `checks::RelationChecks` reads the relation's constraints
+        // with: a column it doesn't know is a composite one (no comparison
+        // of it is read).
+        let is_composite = |name: &str| {
+            attrs
+                .iter()
+                .find(|a| a.attname == name)
+                .is_none_or(|a| crate::coerce::is_complex(a.atttypid, snapshot))
+        };
+        let column_type = |name: &str| attrs.iter().find(|a| a.attname == name).map(|a| a.atttypid);
+        let subjects = RefCell::new(HashMap::new());
+        let cx = logic::Cx {
+            is_composite: &is_composite,
+            column_type: &column_type,
+            snapshot,
+            trust: &trust,
+            subjects: &subjects,
+            env: None,
+            depth: 0,
+            exact: true,
+        };
+        for arms in logic::cnf(Some(conjunct), &cx) {
+            // No arm: FALSE, which no row of the entry is. Otherwise a
+            // clause of nothing but `Lit::Other` proves nothing.
+            if arms.is_empty()
+                || arms
+                    .iter()
+                    .any(|arm| arm.iter().any(|l| !matches!(l, logic::Lit::Other)))
+            {
+                out.push((source.alias.clone(), logic::Clause { arms }));
+            }
+        }
+    }
+    out
+}
+
+/// The one FROM entry of this level every column reference of `n` names a
+/// column of, when it scans a relation.
+///
+/// A reference that doesn't resolve, resolves to a whole row or to a system
+/// column, or names another level's entry says `n` is not one entry's — as
+/// does a sublink, whose columns belong to its own level. The scan's own
+/// columns are the names the reference gives it, which is what the entry's
+/// CHECK constraints are read over (an entry an alias list renamed its
+/// columns of registers no constraints, so no clause about it is ever
+/// read).
+fn one_relation_source<'s>(
+    n: &ast::Node,
+    scope: &'s Scope,
+) -> Option<&'s crate::scope::TableSource> {
+    let mut found: Option<&crate::scope::TableSource> = None;
+    for (node, _) in n.nodes() {
+        let typedpg_pg_query::NodeRef::ColumnRef(c) = node else {
+            if matches!(node, typedpg_pg_query::NodeRef::SubLink(_)) {
+                return None;
+            }
+            continue;
+        };
+        if c.fields
+            .iter()
+            .any(|f| matches!(f.as_ref(), Some(ast::Node::AStar(_))))
+        {
+            return None;
+        }
+        let parts = crate::expr::extract_string_fields(&c.fields);
+        let Some(Ok(col)) = scope.resolve_column_names(&parts, None) else {
+            return None;
+        };
+        let source = scope
+            .sources
+            .iter()
+            .find(|s| s.columns.iter().any(|c| std::ptr::eq(c, col)))?;
+        match found {
+            Some(seen) if !std::ptr::eq(seen, source) => return None,
+            _ => found = Some(source),
+        }
+    }
+    found.filter(|s| {
+        // A plain scan of a relation's rows: not a whole-row copy another
+        // name reaches (a rule's OLD / NEW), nor one that may be absent.
+        matches!(s.kind, crate::scope::SourceKind::Relation)
+            && s.relid.is_some()
+            && !s.table_only
+            && !s.null_row
+    })
 }
 
 /// For the lint's `redundant_null_check`: record, for each `IS [NOT] NULL`
@@ -1581,6 +1752,9 @@ pub(crate) fn nonnullable_unless_true(
             *v == subst::Val::Bool(true)
         }));
     }
+    // These facts hold where the node is *not* TRUE (a CASE branch after
+    // it): a clause is read as a qual's ways to be TRUE, so none is kept.
+    facts.clauses.clear();
     facts
 }
 
@@ -1641,6 +1815,9 @@ pub(crate) fn nonnullable_unless_false(
             *v == subst::Val::Bool(false)
         }));
     }
+    // These facts hold where the node is *not* FALSE: a clause is read as a
+    // qual's ways to be TRUE, so none is kept.
+    facts.clauses.clear();
     facts
 }
 

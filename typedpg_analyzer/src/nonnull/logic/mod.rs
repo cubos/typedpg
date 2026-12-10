@@ -46,6 +46,7 @@ mod space;
 pub(crate) use self::solver::{ClauseSet, Knowledge};
 pub(crate) use self::space::Space;
 
-pub(in crate::nonnull) use self::lit::{Clause, Lit};
+pub(crate) use self::lit::Clause;
+pub(in crate::nonnull) use self::lit::Lit;
 pub(in crate::nonnull) use self::read::{Cx, cnf, column_name, conjuncts, dnf};
 pub(in crate::nonnull) use self::solver::DeriveMemo;

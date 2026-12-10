@@ -88,8 +88,8 @@ impl TruthSet {
 }
 
 /// A conjunct of a constraint: an OR of AND-arms.
-#[derive(Debug, Clone)]
-pub(in crate::nonnull) struct Clause {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Clause {
     pub(in crate::nonnull) arms: Vec<Vec<Lit>>,
 }
 

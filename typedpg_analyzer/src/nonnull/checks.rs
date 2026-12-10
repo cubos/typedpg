@@ -29,8 +29,8 @@ use typedpg_pg_query::ast;
 use crate::oid::{PgClassOid, PgTypeOid};
 use crate::pg_catalog::PgCatalog;
 
-use super::logic::{Clause, Cx, DeriveMemo, Lit, cnf, column_name, conjuncts, dnf};
-pub(crate) use super::logic::{ClauseSet, Knowledge, Space};
+pub(crate) use super::logic::{Clause, ClauseSet, Knowledge, Space};
+use super::logic::{Cx, DeriveMemo, Lit, cnf, column_name, conjuncts, dnf};
 use super::{Literal, StrictNode, Trust, TrustedNodes, ValPred};
 
 /// The CHECK constraints of one relation, as a clause set.
