@@ -681,8 +681,10 @@ const MAX_ARMS: usize = 32;
 ///   from the nullable side's column to the preserved one's). What holds
 ///   of `source`'s value holds of `target`'s ([`equivalence_facts`]);
 /// - `clauses`: the ways a qual that is TRUE for the row can be so, over
-///   one FROM entry's columns ([`qual_clauses`]): each a `(alias, clause)`
-///   the entry's CHECK reasoning is solved with, as knowledge of its row.
+///   one FROM entry's columns ([`qual_clauses`]) — or, in a CASE branch
+///   after it, the ways a WHEN that is not TRUE can be so
+///   ([`qual_clauses_not_true`]): each a `(alias, clause)` the entry's
+///   CHECK reasoning is solved with, as knowledge of its row.
 ///
 /// The last six feed the reasoning with CHECK constraints and
 /// COALESCE / GREATEST / LEAST (see [`checks`]).
@@ -718,6 +720,38 @@ impl Facts {
         let mut f = Facts::default();
         f.preds.push((col, pred));
         f
+    }
+
+    /// Add the quals' clauses ([`qual_clauses`]) not already kept.
+    pub(crate) fn add_clauses(&mut self, clauses: impl IntoIterator<Item = (String, Clause)>) {
+        for c in clauses {
+            if !self.clauses.contains(&c) {
+                self.clauses.push(c);
+            }
+        }
+    }
+
+    /// Drop the clauses that may speak of a value a grouping set nulls out:
+    /// one naming a `(alias, column)` in `grouping_omitted`, or an
+    /// expression subject or opaque atom, whose columns it doesn't name.
+    /// Read after grouping, such a value is not the row's the clause is
+    /// solved as (see
+    /// [`crate::nullability::NullabilityContext::add_local_facts`]).
+    pub(crate) fn drop_ungrouped_clauses(&mut self, grouping_omitted: &HashSet<(String, String)>) {
+        if grouping_omitted.is_empty() {
+            return;
+        }
+        self.clauses.retain(|(alias, clause)| {
+            let named = |n: &String| {
+                n.starts_with('\u{2}') || grouping_omitted.contains(&(alias.clone(), n.clone()))
+            };
+            !clause.arms.iter().flatten().any(|l| match l {
+                logic::Lit::Atom { .. } => true,
+                logic::Lit::Val(n, _) | logic::Lit::IsNull(n) | logic::Lit::NotNull(n) => named(n),
+                logic::Lit::SomeNonNull(ns) | logic::Lit::AllNonNull(ns) => ns.iter().any(named),
+                logic::Lit::Other => false,
+            })
+        });
     }
 
     pub fn column(alias: &str, column: &str) -> Facts {
@@ -1076,11 +1110,7 @@ pub(crate) fn nonnullable(
     // A qual TRUE for every row past it is also knowledge of that row for
     // the CHECK reasoning of each FROM entry it reads the columns of.
     if top_level {
-        for c in qual_clauses(node, scope, log, snapshot) {
-            if !facts.clauses.contains(&c) {
-                facts.clauses.push(c);
-            }
-        }
+        facts.add_clauses(qual_clauses(node, scope, log, snapshot));
     }
     facts
 }
@@ -1092,12 +1122,13 @@ pub(crate) fn nonnullable(
 /// Only a conjunct whose every column reference resolves to a column of one
 /// entry of this level's own FROM — a source that scans a relation, so that
 /// the names are the ones its CHECK constraints are read over — is read
-/// ([`one_relation_source`]). A conjunct reading several entries, a
-/// sublink, an outer level's column or anything the reading can't place is
-/// left out: the flat facts still cover it. The entry is TRUE there, so it
-/// is read exactly ([`logic::Cx::exact`]): the arms are the ways for it to
-/// be so. An empty arm list is FALSE — no row of the entry is one the qual
-/// passes.
+/// ([`one_relation_source`]), and not one calling a routine whose value is
+/// not the row's (an aggregate or window function, [`non_row_call`]). A
+/// conjunct reading several entries, a sublink, an outer level's column or
+/// anything the reading can't place is left out: the flat facts still cover
+/// it. The entry is TRUE there, so it is read exactly ([`logic::Cx::exact`]):
+/// the arms are the ways for it to be so. An empty arm list is FALSE — no
+/// row of the entry is one the qual passes.
 fn qual_clauses(
     node: Option<&ast::Node>,
     scope: &Scope,
@@ -1124,32 +1155,15 @@ fn qual_clauses(
     let trust = log.trusted();
     let mut out: Vec<(String, Clause)> = Vec::new();
     for (conjunct, source) in targets {
-        let Some(relid) = source.relid else {
+        if non_row_call(conjunct, &trust, snapshot) {
+            continue;
+        }
+        let Some(clauses) = one_entry_cx(source, &trust, snapshot, |cx| {
+            logic::cnf(Some(conjunct), cx)
+        }) else {
             continue;
         };
-        let attrs = snapshot.attributes_of(relid);
-        // What `checks::RelationChecks` reads the relation's constraints
-        // with: a column it doesn't know is a composite one (no comparison
-        // of it is read).
-        let is_composite = |name: &str| {
-            attrs
-                .iter()
-                .find(|a| a.attname == name)
-                .is_none_or(|a| crate::coerce::is_complex(a.atttypid, snapshot))
-        };
-        let column_type = |name: &str| attrs.iter().find(|a| a.attname == name).map(|a| a.atttypid);
-        let subjects = RefCell::new(HashMap::new());
-        let cx = logic::Cx {
-            is_composite: &is_composite,
-            column_type: &column_type,
-            snapshot,
-            trust: &trust,
-            subjects: &subjects,
-            env: None,
-            depth: 0,
-            exact: true,
-        };
-        for arms in logic::cnf(Some(conjunct), &cx) {
+        for arms in clauses {
             // No arm: FALSE, which no row of the entry is. Otherwise a
             // clause of nothing but `Lit::Other` proves nothing.
             if arms.is_empty()
@@ -1162,6 +1176,122 @@ fn qual_clauses(
         }
     }
     out
+}
+
+/// The clauses a qual that is *not* TRUE for the row (`node`, a CASE's WHEN
+/// in a branch after it) proves of each FROM entry's row: the ways it can be
+/// not TRUE, read over one entry's columns (see [`Facts::clauses`]).
+///
+/// The whole node is read at once and negatively ([`logic::dnf`] with
+/// `positive = false`, plain: not TRUE, not FALSE): `NOT (A AND B)` is
+/// `NOT A OR NOT B`, not a conjunction of what each side being not TRUE
+/// says, so it is no per-conjunct reading. Only a node whose column
+/// references all name one relation entry scanned as itself
+/// ([`one_relation_source`]) is read, and none calling a routine whose value
+/// is not the row's (an aggregate or window function, [`non_row_call`]).
+pub(crate) fn qual_clauses_not_true(
+    node: Option<&ast::Node>,
+    scope: &Scope,
+    log: &StrictLog,
+    snapshot: &PgCatalog,
+) -> Vec<(String, Clause)> {
+    if disabled() {
+        return Vec::new();
+    }
+    let Some(node) = node else {
+        return Vec::new();
+    };
+    let Some(source) = one_relation_source(node, scope) else {
+        return Vec::new();
+    };
+    let trust = log.trusted();
+    if non_row_call(node, &trust, snapshot) {
+        return Vec::new();
+    }
+    // Past the reading's size: nothing.
+    let Some(arms) = one_entry_cx(source, &trust, snapshot, |cx| {
+        let plain = logic::Cx {
+            exact: false,
+            ..*cx
+        };
+        logic::dnf(Some(node), false, &plain)
+    }) else {
+        return Vec::new();
+    };
+    let Some(arms) = arms else {
+        return Vec::new();
+    };
+    if !arms.is_empty()
+        && !arms
+            .iter()
+            .any(|arm| arm.iter().any(|l| !matches!(l, logic::Lit::Other)))
+    {
+        return Vec::new();
+    }
+    vec![(source.alias.clone(), logic::Clause { arms })]
+}
+
+/// Whether `n` calls a routine whose value is not the row's: an aggregate
+/// or window function — whose arguments are other rows' values, or whose
+/// result reads past this one — or a call the typing did not resolve, so
+/// that nothing says what it is. A qual saying something of such a call's
+/// result says nothing of the row's columns the call reads
+/// (`max(x) < 0` is not `x < 0`).
+fn non_row_call(n: &ast::Node, trust: &TrustedNodes, snapshot: &PgCatalog) -> bool {
+    ast::Node::nodes(n).any(|(node, _)| {
+        let typedpg_pg_query::NodeRef::FuncCall(f) = node else {
+            return false;
+        };
+        if f.over.is_some()
+            || f.agg_star
+            || f.agg_distinct
+            || f.agg_within_group
+            || !f.agg_order.is_empty()
+            || f.agg_filter.is_some()
+        {
+            return true;
+        }
+        match trust.call(f.location) {
+            Some(proc) => snapshot
+                .pg_proc
+                .get(&proc)
+                .is_none_or(|p| p.prokind != crate::pg_catalog::ProKind::Function),
+            None => true,
+        }
+    })
+}
+
+/// `read`, run with the context a qual over `source`'s columns is read in:
+/// its columns' types, composites and what its calls resolved to (`trust`),
+/// as the entry's CHECK constraints are read (`checks::RelationChecks`).
+/// `None` when the entry doesn't scan a relation.
+fn one_entry_cx<R>(
+    source: &crate::scope::TableSource,
+    trust: &TrustedNodes,
+    snapshot: &PgCatalog,
+    read: impl FnOnce(&logic::Cx<'_>) -> R,
+) -> Option<R> {
+    let relid = source.relid?;
+    let attrs = snapshot.attributes_of(relid);
+    let is_composite = |name: &str| {
+        attrs
+            .iter()
+            .find(|a| a.attname == name)
+            .is_none_or(|a| crate::coerce::is_complex(a.atttypid, snapshot))
+    };
+    let column_type = |name: &str| attrs.iter().find(|a| a.attname == name).map(|a| a.atttypid);
+    let subjects = RefCell::new(HashMap::new());
+    let cx = logic::Cx {
+        is_composite: &is_composite,
+        column_type: &column_type,
+        snapshot,
+        trust,
+        subjects: &subjects,
+        env: None,
+        depth: 0,
+        exact: true,
+    };
+    Some(read(&cx))
 }
 
 /// The one FROM entry of this level every column reference of `n` names a

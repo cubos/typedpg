@@ -372,6 +372,33 @@ mod tests {
         }
     }
 
+    /// A WHEN after an earlier one whose `OR` a CHECK leaves one arm of:
+    /// with `x < 0` holding (and never NULL), the first WHEN not taken means
+    /// both `a IS NOT NULL` and `b IS NOT NULL` failed — so the second WHEN
+    /// (which needs `a` non-NULL and `b` NULL) is never taken.
+    #[test]
+    fn an_earlier_or_a_check_refutes_decides_a_later_when() {
+        let mut db = typedpg_analyzer::PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE TABLE t (id int PRIMARY KEY, x int NOT NULL CHECK (x < 0), a int, b int);",
+        )
+        .unwrap();
+        let sql = "SELECT CASE WHEN (x < 0 AND a IS NOT NULL) OR b IS NOT NULL THEN 1 \
+                   WHEN a IS NOT NULL AND b IS NULL THEN 2 ELSE 3 END FROM t";
+        let findings = lint_rule(&db, sql, RULE);
+        assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+        assert_eq!(
+            &sql[findings[0].span.clone()],
+            "WHEN a IS NOT NULL AND b IS NULL THEN 2",
+            "{sql}"
+        );
+        assert!(
+            findings[0].message.contains("never taken"),
+            "{sql}: {}",
+            findings[0].message
+        );
+    }
+
     #[test]
     fn a_simple_case_value_the_operand_never_equals_is_reported() {
         let mut db = typedpg_analyzer::PgCatalog::new().unwrap();
