@@ -1023,7 +1023,7 @@ fn order_key_redundant(
             continue;
         }
         if position == Some(at) || alias.is_some_and(|a| a == rt.name) {
-            return val.is_none_or(&redundant);
+            return val.is_none_or(redundant);
         }
         at += 1;
     }
