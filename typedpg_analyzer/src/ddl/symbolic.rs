@@ -13,7 +13,7 @@
 
 use typedpg_pg_query::ast::{self, Node};
 
-use super::uncertain::{RoleScope, Uncertain};
+use super::uncertain::{MaybeMemberships, MaybePrivileges, RoleScope, Uncertain};
 use crate::pg_catalog::PgCatalog;
 
 /// How many alternatives a value or an `EXECUTE`d string is followed with
@@ -957,8 +957,9 @@ const HOLE: &str = "typedpg_unknown_";
 /// that is one of a few texts), classified by [`classify_sql`]. A string
 /// whose statements can't be told — a fully unknown one, one that doesn't
 /// parse with its parts filled in — may change anything; a routine's
-/// definition redefines that routine.
-pub(crate) fn classify_dynamic(val: &Val, uncertain: &mut Uncertain) {
+/// definition redefines that routine. `superuser`: whether the role
+/// running it is certainly a superuser (see [`acts_as_superuser`]).
+pub(crate) fn classify_dynamic(val: &Val, superuser: bool, uncertain: &mut Uncertain) {
     let pieces = match val {
         Val::OneOf(values) => values
             .iter()
@@ -999,7 +1000,7 @@ pub(crate) fn classify_dynamic(val: &Val, uncertain: &mut Uncertain) {
             }
         }
         for sql in alternatives {
-            classify_sql(&sql, uncertain);
+            classify_sql(&sql, superuser, uncertain);
         }
     }
 }
@@ -1033,20 +1034,41 @@ fn named(name: &str) -> RoleScope {
     scope
 }
 
-/// What SQL `sql`, run by code the analyzer couldn't follow, may change.
-pub(crate) fn classify_sql(sql: &str, uncertain: &mut Uncertain) {
+/// Whether the role statements run as now is certainly a superuser: a
+/// `GRANT` it makes is recorded as made by the object's owner, and one of
+/// a role membership as made by the bootstrap superuser
+/// (`select_best_grantor`, `check_role_grantor`).
+pub(crate) fn acts_as_superuser(interp: &PgCatalog) -> bool {
+    let roles = &interp.roles;
+    let uncertain = &roles.uncertain;
+    if uncertain.catalog {
+        return false;
+    }
+    let Some(name) = interp.session_identity.current_user() else {
+        return true;
+    };
+    roles
+        .id(name)
+        .is_some_and(|id| roles.is_superuser(id) && !uncertain.roles.covers(roles.role_ref(id)))
+}
+
+/// What SQL `sql`, run by code the analyzer couldn't follow, may change
+/// (`superuser`: see [`classify_dynamic`]).
+pub(crate) fn classify_sql(sql: &str, superuser: bool, uncertain: &mut Uncertain) {
     let Ok(parsed) = typedpg_pg_query::parse(sql) else {
         uncertain.catalog = true;
         return;
     };
     for raw in &parsed.tree.stmts {
         if let Some(stmt) = raw.stmt.as_ref() {
-            classify_statement(stmt, uncertain);
+            classify_statement(stmt, superuser, uncertain);
         }
     }
 }
 
-pub(crate) fn classify_statement(stmt: &Node, uncertain: &mut Uncertain) {
+/// What statement `stmt`, run by code the analyzer couldn't follow, may
+/// change (`superuser`: see [`classify_dynamic`]).
+pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut Uncertain) {
     match stmt {
         // Rows, not the catalog.
         // A query changes rows, not the catalog — but for the settings a
@@ -1095,12 +1117,14 @@ pub(crate) fn classify_statement(stmt: &Node, uncertain: &mut Uncertain) {
             let mut grantees = RoleScope::default();
             role_scope(&g.grantees, &mut grantees);
             if g.is_grant {
-                uncertain.gained_privileges.merge(&grantees);
+                // On the objects that exist: a GRANT creates none.
+                let by_owner = superuser && g.grantor.is_none();
+                gain(uncertain, grantees, false, by_owner);
             } else if g.behavior == ast::DropBehavior::DropCascade {
                 // A cascade takes what the grantees granted on, from anyone.
-                uncertain.lost_privileges.add_all();
+                lose(uncertain, RoleScope::every(), false);
             } else {
-                uncertain.lost_privileges.merge(&grantees);
+                lose(uncertain, grantees, false);
             }
         }
         Node::GrantRoleStmt(g) => {
@@ -1114,18 +1138,17 @@ pub(crate) fn classify_statement(stmt: &Node, uncertain: &mut Uncertain) {
             let mut members = RoleScope::default();
             role_scope(&g.grantee_roles, &mut members);
             if g.is_grant {
-                uncertain.gained_memberships.push((granted, members));
+                let by_bootstrap = superuser && g.grantor.is_none();
+                gain_memberships(uncertain, granted, members, by_bootstrap);
             } else if g.behavior == ast::DropBehavior::DropCascade {
-                uncertain
-                    .lost_memberships
-                    .push((granted, RoleScope::every()));
+                lose_memberships(uncertain, granted, RoleScope::every());
             } else {
-                uncertain.lost_memberships.push((granted, members));
+                lose_memberships(uncertain, granted, members);
             }
         }
         Node::CreateRoleStmt(c) => {
             let role = named(&c.role);
-            uncertain.roles.merge(&role);
+            uncertain.roles.merge_scope(&role);
             for option in &c.options {
                 let Some(Node::DefElem(d)) = option.as_ref() else {
                     continue;
@@ -1136,57 +1159,57 @@ pub(crate) fn classify_statement(stmt: &Node, uncertain: &mut Uncertain) {
                 } else {
                     others.add_all();
                 }
+                // A superuser's are recorded as the bootstrap superuser's
+                // (`CreateRole`, like `check_role_grantor`).
                 match d.defname.as_str() {
-                    "addroleto" => uncertain.gained_memberships.push((others, role.clone())),
+                    "addroleto" => gain_memberships(uncertain, others, role.clone(), superuser),
                     "rolemembers" | "adminmembers" => {
-                        uncertain.gained_memberships.push((role.clone(), others));
+                        gain_memberships(uncertain, role.clone(), others, superuser);
                     }
                     _ => {}
                 }
             }
         }
         Node::AlterRoleStmt(a) => {
-            // An attribute may make the role a superuser, or take that.
+            // An attribute may make the role a superuser, or take that:
+            // what it may do reaches the objects created later too.
             let mut role = RoleScope::default();
             match a.role.as_deref() {
                 Some(spec) => role_spec(spec, &mut role),
                 None => role.add_all(),
             }
-            uncertain.roles.merge(&role);
-            uncertain.gained_privileges.merge(&role);
-            uncertain.lost_privileges.merge(&role);
+            uncertain.roles.merge_scope(&role);
+            gain(uncertain, role.clone(), true, false);
+            lose(uncertain, role, true);
         }
-        Node::AlterRoleSetStmt(a) => match a.role.as_deref() {
-            Some(spec) => role_spec(spec, &mut uncertain.roles),
-            None => uncertain.roles.add_all(),
-        },
+        Node::AlterRoleSetStmt(a) => {
+            let mut role = RoleScope::default();
+            match a.role.as_deref() {
+                Some(spec) => role_spec(spec, &mut role),
+                None => role.add_all(),
+            }
+            uncertain.roles.merge_scope(&role);
+        }
         Node::DropRoleStmt(d) => {
             let mut roles = RoleScope::default();
             role_scope(&d.roles, &mut roles);
-            uncertain.roles.merge(&roles);
-            uncertain.lost_privileges.merge(&roles);
-            uncertain
-                .lost_memberships
-                .push((roles.clone(), RoleScope::every()));
-            uncertain.lost_memberships.push((RoleScope::every(), roles));
+            uncertain.roles.merge_scope(&roles);
+            lose(uncertain, roles.clone(), true);
+            lose_memberships(uncertain, roles.clone(), RoleScope::every());
+            lose_memberships(uncertain, RoleScope::every(), roles);
         }
         Node::RenameStmt(r) if r.rename_type == ast::ObjectType::ObjectRole => {
-            // The role's grants follow it to its new name.
+            // The role's grants follow it to its new name — its default
+            // privileges too, which reach the objects created later.
             let mut roles = named(&r.subname);
             roles.merge(&named(&r.newname));
-            uncertain.roles.merge(&roles);
-            uncertain.gained_privileges.merge(&roles);
-            uncertain.lost_privileges.merge(&roles);
-            uncertain
-                .gained_memberships
-                .push((roles.clone(), RoleScope::every()));
-            uncertain
-                .gained_memberships
-                .push((RoleScope::every(), roles.clone()));
-            uncertain
-                .lost_memberships
-                .push((roles.clone(), RoleScope::every()));
-            uncertain.lost_memberships.push((RoleScope::every(), roles));
+            uncertain.roles.merge_scope(&roles);
+            gain(uncertain, roles.clone(), true, false);
+            lose(uncertain, roles.clone(), true);
+            gain_memberships(uncertain, roles.clone(), RoleScope::every(), false);
+            gain_memberships(uncertain, RoleScope::every(), roles.clone(), false);
+            lose_memberships(uncertain, roles.clone(), RoleScope::every());
+            lose_memberships(uncertain, RoleScope::every(), roles);
         }
         Node::AlterOwnerStmt(a) => owner_change(a.newowner.as_deref(), uncertain),
         // Which triggers fire (not the foreign keys' own: `ALL` turns those
@@ -1222,30 +1245,97 @@ pub(crate) fn classify_statement(stmt: &Node, uncertain: &mut Uncertain) {
         }
         Node::AlterDefaultPrivilegesStmt(a) => {
             uncertain.default_acls = true;
-            // The objects created later get these privileges, or lose them.
+            // The objects created later get these privileges, or lose them
+            // — granted by their owners, who the defaults are for.
             let mut grantees = RoleScope::default();
             match a.action.as_deref() {
                 Some(g) => role_scope(&g.grantees, &mut grantees),
                 None => grantees.add_all(),
             }
-            uncertain.gained_privileges.merge(&grantees);
-            uncertain.lost_privileges.merge(&grantees);
+            gain(uncertain, grantees.clone(), true, true);
+            lose(uncertain, grantees, true);
         }
         _ => uncertain.catalog = true,
     }
 }
 
 /// `ALTER ... OWNER TO new_owner`: the new owner gains the object's
-/// privileges, its old owner — unknown here — loses them.
+/// privileges, its old owner — unknown here — loses them. Only an object
+/// that exists can change owners.
 fn owner_change(new_owner: Option<&ast::RoleSpec>, uncertain: &mut Uncertain) {
     let mut owner = RoleScope::default();
     match new_owner {
         Some(spec) => role_spec(spec, &mut owner),
         None => owner.add_all(),
     }
-    uncertain.gained_privileges.merge(&owner);
-    uncertain.lost_privileges.add_all();
+    gain(uncertain, owner, false, false);
+    lose(uncertain, RoleScope::every(), false);
     uncertain.owners.add_all();
+}
+
+/// `grantees` may have been granted privileges: on the objects that exist,
+/// or on the ones created later too (`later_objects`); `by_owner`: see
+/// [`MaybePrivileges::by_owner`].
+fn gain(uncertain: &mut Uncertain, grantees: RoleScope, later_objects: bool, by_owner: bool) {
+    if grantees.is_empty() {
+        return;
+    }
+    let entry = MaybePrivileges {
+        later_objects,
+        by_owner,
+        ..MaybePrivileges::new(grantees)
+    };
+    uncertain.merge(&Uncertain {
+        gained_privileges: vec![entry],
+        ..Uncertain::default()
+    });
+}
+
+/// `grantees` may have lost privileges (see [`gain`]).
+fn lose(uncertain: &mut Uncertain, grantees: RoleScope, later_objects: bool) {
+    if grantees.is_empty() {
+        return;
+    }
+    let entry = MaybePrivileges {
+        later_objects,
+        ..MaybePrivileges::new(grantees)
+    };
+    uncertain.merge(&Uncertain {
+        lost_privileges: vec![entry],
+        ..Uncertain::default()
+    });
+}
+
+/// `members` may have been made members of `roles`; `by_bootstrap`: see
+/// [`MaybeMemberships::by_bootstrap`].
+fn gain_memberships(
+    uncertain: &mut Uncertain,
+    roles: RoleScope,
+    members: RoleScope,
+    by_bootstrap: bool,
+) {
+    if roles.is_empty() || members.is_empty() {
+        return;
+    }
+    let entry = MaybeMemberships {
+        by_bootstrap,
+        ..MaybeMemberships::new(roles, members)
+    };
+    uncertain.merge(&Uncertain {
+        gained_memberships: vec![entry],
+        ..Uncertain::default()
+    });
+}
+
+/// `members` may no longer be members of `roles`.
+fn lose_memberships(uncertain: &mut Uncertain, roles: RoleScope, members: RoleScope) {
+    if roles.is_empty() || members.is_empty() {
+        return;
+    }
+    uncertain.merge(&Uncertain {
+        lost_memberships: vec![MaybeMemberships::new(roles, members)],
+        ..Uncertain::default()
+    });
 }
 
 #[cfg(test)]
@@ -1304,16 +1394,22 @@ mod tests {
             ])
         );
         let mut found = Uncertain::default();
-        classify_dynamic(&val, &mut found);
-        assert!(found.gained_privileges.contains("app"));
-        assert!(!found.gained_privileges.contains("other"));
+        classify_dynamic(&val, true, &mut found);
+        let [granted] = found.gained_privileges.as_slice() else {
+            panic!("one grant: {found:?}");
+        };
+        assert!(granted.grantees.contains("app"));
+        assert!(!granted.grantees.contains("other"));
+        // On the objects that exist, as their owners (a superuser ran it).
+        assert!(!granted.later_objects);
+        assert!(granted.by_owner);
         assert!(!found.catalog);
     }
 
     #[test]
     fn a_string_of_unknown_kind_may_change_anything() {
         let mut found = Uncertain::default();
-        classify_dynamic(&Val::any(), &mut found);
+        classify_dynamic(&Val::any(), true, &mut found);
         assert!(found.catalog);
     }
 
@@ -1325,9 +1421,15 @@ mod tests {
             "format('GRANT %I TO %I', CASE x WHEN 1 THEN 'a' ELSE 'b' END, m)",
         );
         let mut found = Uncertain::default();
-        classify_dynamic(&val, &mut found);
-        assert!(found.membership_may_be_gained("a", "anyone"));
-        assert!(found.membership_may_be_gained("b", "anyone"));
-        assert!(!found.membership_may_be_gained("c", "anyone"));
+        classify_dynamic(&val, true, &mut found);
+        let role = |id, name| super::super::uncertain::RoleRef {
+            id: super::super::roles::RoleId(id),
+            name,
+            created: false,
+        };
+        let anyone = role(9, "anyone");
+        assert!(found.membership_may_be_gained(role(1, "a"), anyone));
+        assert!(found.membership_may_be_gained(role(2, "b"), anyone));
+        assert!(!found.membership_may_be_gained(role(3, "c"), anyone));
     }
 }

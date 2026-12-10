@@ -243,7 +243,7 @@ fn apply_migration_here(
                     // What it would have done, had it run, is uncertain.
                     db.roll_back_to(&start);
                     let mut found = uncertain::Uncertain::default();
-                    symbolic::classify_statement(stmt, &mut found);
+                    symbolic::classify_statement(stmt, symbolic::acts_as_superuser(db), &mut found);
                     do_block::record(db, &found);
                     Ok(())
                 }

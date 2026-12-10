@@ -154,24 +154,38 @@ impl Drop for Pending {
     }
 }
 
-/// Record that the running body may have changed `found`.
+/// Record that the running body may have changed `found`, now.
 fn note(interp: &mut PgCatalog, found: &Uncertain) {
     if found.is_empty() {
         return;
     }
+    let found = stamped(interp, found);
     PENDING.with_borrow_mut(|stack| {
         if let Some(top) = stack.last_mut() {
-            top.merge(found);
+            top.merge(&found);
         }
     });
-    record(interp, found);
+    record(interp, &found);
 }
 
-/// Record `found` in the catalog.
+/// `found`, with what it doesn't say when it ran recorded as running now
+/// (see [`super::uncertain::Stamp`]).
+fn stamped(interp: &PgCatalog, found: &Uncertain) -> Uncertain {
+    let mut found = found.clone();
+    found.stamp(super::uncertain::Stamp {
+        objects: interp.next_oid_value(),
+        roles: interp.roles.next_role_id(),
+    });
+    found
+}
+
+/// Record `found` in the catalog: what it doesn't say when it ran, as
+/// running now.
 pub(super) fn record(interp: &mut PgCatalog, found: &Uncertain) {
     if found.is_empty() {
         return;
     }
+    let found = &stamped(interp, found);
     interp.roles.uncertain.merge(found);
     if found.routines {
         interp.forget_user_routine_bodies();
@@ -1552,7 +1566,7 @@ impl Run {
             }
             Stmt::Execsql(s) => {
                 if let Some(query) = expr_query(s.sqlstmt.as_ref()) {
-                    symbolic::classify_sql(query, found);
+                    symbolic::classify_sql(query, symbolic::acts_as_superuser(interp), found);
                 }
                 if s.into {
                     self.forget_targets(s.target);
@@ -1561,7 +1575,7 @@ impl Run {
             Stmt::Dynexecute(s) => {
                 let value =
                     expr_query(s.query.as_ref()).map_or_else(Val::any, |q| symbolic::eval(self, q));
-                symbolic::classify_dynamic(&value, found);
+                symbolic::classify_dynamic(&value, symbolic::acts_as_superuser(interp), found);
                 if s.into {
                     self.forget_targets(s.target);
                 }
@@ -1579,7 +1593,7 @@ impl Run {
             }
             Stmt::Perform(s) => {
                 if let Some(query) = expr_query(s.expr.as_ref()) {
-                    symbolic::classify_sql(query, found);
+                    symbolic::classify_sql(query, symbolic::acts_as_superuser(interp), found);
                 }
             }
             Stmt::Exit(_)
@@ -2150,7 +2164,7 @@ fn run_sql_body(interp: &mut PgCatalog, proc: &PgProc, text: &str) -> Result<Flo
         })?;
         if ran.is_none() {
             let mut found = Uncertain::default();
-            symbolic::classify_statement(stmt, &mut found);
+            symbolic::classify_statement(stmt, symbolic::acts_as_superuser(interp), &mut found);
             note(interp, &found);
             uncertain = true;
         }
@@ -2188,7 +2202,7 @@ fn sql_body_statement(
         // would with any arguments.
         if !is_query(stmt) || params.polymorphic {
             let mut found = Uncertain::default();
-            symbolic::classify_statement(stmt, &mut found);
+            symbolic::classify_statement(stmt, symbolic::acts_as_superuser(interp), &mut found);
             note(interp, &found);
             return Ok(Flow::Unknown);
         }
@@ -2224,7 +2238,7 @@ fn run_atomic_body(
     for stmt in &body.statements {
         if !is_query(stmt) || (params.polymorphic && params.read_by(stmt)) {
             let mut found = Uncertain::default();
-            symbolic::classify_statement(stmt, &mut found);
+            symbolic::classify_statement(stmt, symbolic::acts_as_superuser(interp), &mut found);
             note(interp, &found);
             return Ok(Flow::Unknown);
         }

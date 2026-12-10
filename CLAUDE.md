@@ -233,6 +233,12 @@ computed string) records what it *may* have changed instead of running it
 (`typedpg_analyzer/src/ddl/uncertain.rs`, `ddl/symbolic.rs`): privileges and
 memberships possibly granted or revoked, roles, owners, routine definitions,
 trigger states, or — for a statement of unknown kind — the whole catalog.
+Each change is stamped with when it ran (the next OID and role id): a grant,
+membership or owner change reaches only the objects and roles that existed
+then (default privileges and a role that may be a superuser reach later
+objects too), and a later certain `GRANT` / `REVOKE` settles again what it
+names — a `REVOKE` only what the uncertain grant recorded under the same
+grantor (both made as a superuser).
 Nothing reported afterwards may depend on it: privilege checks read the
 catalog's upper bound, and a failing statement that may fail only because of
 it becomes uncertain itself. The oracles compare everything still known and

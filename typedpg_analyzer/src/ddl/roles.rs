@@ -209,6 +209,65 @@ impl Roles {
         self.roles.get(&id).is_some_and(|r| r.superuser)
     }
 
+    /// Role `id` as an uncertain change reaches it (see
+    /// [`super::uncertain::RoleRef`]).
+    pub(crate) fn role_ref(&self, id: RoleId) -> super::uncertain::RoleRef<'_> {
+        super::uncertain::RoleRef {
+            id,
+            name: self.name(id),
+            created: self.roles.get(&id).is_some_and(|r| r.created),
+        }
+    }
+
+    /// The id the next role will get: ids grow with every role added, so
+    /// one at or above it was added later.
+    pub(crate) fn next_role_id(&self) -> u32 {
+        self.next_id
+    }
+
+    /// See [`super::uncertain::Uncertain::settle_membership`].
+    fn settle_membership(&mut self, role: RoleId, member: RoleId) {
+        let (role_name, member_name) = (self.name(role).to_owned(), self.name(member).to_owned());
+        let created = |id: RoleId| self.roles.get(&id).is_some_and(|r| r.created);
+        let (role_created, member_created) = (created(role), created(member));
+        self.uncertain.settle_membership(
+            super::uncertain::RoleRef {
+                id: role,
+                name: &role_name,
+                created: role_created,
+            },
+            super::uncertain::RoleRef {
+                id: member,
+                name: &member_name,
+                created: member_created,
+            },
+        );
+    }
+
+    /// See [`super::uncertain::Uncertain::settle_privileges`].
+    pub(crate) fn settle_privileges(
+        &mut self,
+        object: u32,
+        role: RoleId,
+        privileges: u32,
+        options: u32,
+        revoke: bool,
+    ) {
+        let name = self.name(role).to_owned();
+        let created = self.roles.get(&role).is_some_and(|r| r.created);
+        self.uncertain.settle_privileges(
+            object,
+            super::uncertain::RoleRef {
+                id: role,
+                name: &name,
+                created,
+            },
+            privileges,
+            options,
+            revoke,
+        );
+    }
+
     pub(crate) fn exists(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
     }
@@ -237,6 +296,8 @@ impl Roles {
 
     fn rename(&mut self, id: RoleId, new_name: String) {
         if let Some(role) = self.roles.get_mut(&id) {
+            // What uncertain changes recorded of the role follows it.
+            self.uncertain.rename_role(&role.name, &new_name);
             self.by_name.remove(&role.name);
             role.name = new_name.clone();
             self.by_name.insert(new_name, id);
@@ -357,7 +418,7 @@ impl Roles {
         super::uncertain::bound() == super::uncertain::Bound::Lower
             && self
                 .uncertain
-                .membership_may_be_lost(self.name(m.role), self.name(m.member))
+                .membership_may_be_lost(self.name(m.role), self.name(m.member), m.oid)
     }
 
     /// The roles `member` may be a member of without the catalog recording
@@ -369,17 +430,17 @@ impl Roles {
         {
             return Vec::new();
         }
-        let member_name = self.name(member);
+        let member_ref = self.role_ref(member);
         let mut roles: Vec<RoleId> = self
             .roles
-            .iter()
-            .filter(|&(&id, role)| {
+            .keys()
+            .copied()
+            .filter(|&id| {
                 id != member
                     && self
                         .uncertain
-                        .membership_may_be_gained(&role.name, member_name)
+                        .membership_may_be_gained(self.role_ref(id), member_ref)
             })
-            .map(|(&id, _)| id)
             .collect();
         roles.sort();
         roles
@@ -991,10 +1052,19 @@ pub fn grant_role(
             ));
         }
         let grantor = check_role_grantor(interp, current, role, explicit_grantor, stmt.is_grant)?;
+        // A superuser's full REVOKE takes the bootstrap superuser's grant:
+        // the one an uncertain change made as a superuser too.
+        let settles = !stmt.is_grant
+            && grantor == interp.roles.bootstrap
+            && named_revoke_option((admin, inherit, set)).is_none()
+            && super::symbolic::acts_as_superuser(interp);
         for &member in &members {
             if stmt.is_grant {
                 add_membership(interp, role, member, grantor, admin, inherit, set)?;
                 continue;
+            }
+            if settles {
+                interp.roles.settle_membership(role, member);
             }
             // REVOKE: only the grants this grantor recorded. With an option
             // named (`REVOKE ADMIN/INHERIT/SET OPTION FOR`), only that
