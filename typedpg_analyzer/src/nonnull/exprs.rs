@@ -201,6 +201,85 @@ pub(crate) fn reusable(n: Option<&ast::Node>, scope: &Scope, snapshot: &PgCatalo
     })
 }
 
+/// Whether `n` gives the same value every time it is evaluated for one row
+/// of one statement: a plain expression (see [`reusable`]) — no sublink,
+/// which could read rows that change between two evaluations — and no
+/// volatile function, operator or cast. Unlike [`reusable`], it resolves no
+/// name at all: a stored expression's names were resolved when it was
+/// defined, and looking them up again would make the schema's USAGE the
+/// reading statement's (see `crate::privileges`). A function call is judged
+/// by the routine `call` says it resolved to then; one it knows nothing of
+/// is not deterministic.
+pub(super) fn deterministic(
+    n: &ast::Node,
+    snapshot: &PgCatalog,
+    call: &dyn Fn(&ast::FuncCall) -> Option<crate::oid::PgProcOid>,
+) -> bool {
+    // An implicit cast may run anywhere an argument meets a parameter of
+    // another type (`fc(x)` over an `int` `x` for `fc(c)`): with a volatile
+    // one in the catalog, no expression is assumed to give the same value
+    // twice.
+    if has_volatile_cast(snapshot, true) {
+        return false;
+    }
+    Node::nodes(n).all(|(node, _)| match node {
+        // Plain expression nodes.
+        NodeRef::ColumnRef(_)
+        | NodeRef::AConst(_)
+        | NodeRef::ParamRef(_)
+        | NodeRef::String(_)
+        | NodeRef::Integer(_)
+        | NodeRef::Float(_)
+        | NodeRef::Boolean(_)
+        | NodeRef::BitString(_)
+        | NodeRef::AStar(_)
+        | NodeRef::List(_)
+        | NodeRef::BoolExpr(_)
+        | NodeRef::NullTest(_)
+        | NodeRef::BooleanTest(_)
+        | NodeRef::CoalesceExpr(_)
+        | NodeRef::MinMaxExpr(_)
+        | NodeRef::CaseExpr(_)
+        | NodeRef::CaseWhen(_)
+        | NodeRef::RowExpr(_)
+        | NodeRef::AArrayExpr(_)
+        | NodeRef::AIndirection(_)
+        | NodeRef::AIndices(_)
+        | NodeRef::NamedArgExpr(_)
+        | NodeRef::CollateClause(_)
+        | NodeRef::SqlValueFunction(_)
+        | NodeRef::TypeName(_)
+        | NodeRef::SortBy(_) => true,
+        NodeRef::TypeCast(_) => !has_volatile_cast(snapshot, false),
+        NodeRef::AExpr(e) => operator_not_volatile(e, snapshot),
+        NodeRef::FuncCall(f) => call(f)
+            .and_then(|p| snapshot.pg_proc.get(&p))
+            .is_some_and(|p| routine_not_volatile(p, f, snapshot)),
+        _ => false,
+    })
+}
+
+/// Whether routine `p`, called as `f`, gives the same value every time: not
+/// volatile, and no DEFAULT `f` leaves to it runs a volatile routine.
+fn routine_not_volatile(
+    p: &crate::pg_catalog::PgProc,
+    f: &ast::FuncCall,
+    snapshot: &PgCatalog,
+) -> bool {
+    let relies_on_volatile_defaults = p.pronargdefaults > 0
+        && f.args.len() < p.proargtypes.len()
+        && snapshot.namespace_name(p.pronamespace) != Some("pg_catalog")
+        && snapshot.proc_default_procs.get(&p.oid).is_none_or(|procs| {
+            procs.iter().any(|d| {
+                snapshot
+                    .pg_proc
+                    .get(d)
+                    .is_none_or(|d| d.provolatile == ProVolatile::Volatile)
+            })
+        });
+    p.provolatile != ProVolatile::Volatile && !relies_on_volatile_defaults
+}
+
 /// Whether some cast of the catalog runs a volatile function (none built
 /// in does) — an implicit one only, when `implicit_only`: then no cast
 /// (that kind of cast) is assumed to give the same value twice.

@@ -38,6 +38,25 @@
 //! OID (see [`crate::ddl::tables::check_inherit::CheckDef::cook`]): an
 //! exact-signature `=` of a user's on an enum or a domain says nothing of
 //! the values it compares.
+//!
+//! A boolean leaf the reading can't take apart — an operator or a type out
+//! of what is read, a comparison of two columns — is an opaque [`Lit::Atom`]
+//! by its text (source locations dropped): the reading records what it says
+//! of the leaf's truth value (not FALSE, not TRUE, TRUE or FALSE), another
+//! constraint writing the same expression agrees on it, and what is known of
+//! one refutes a literal requiring its opposite. Only a leaf that gives the
+//! same value every time it is evaluated (`exprs::deterministic`) is one.
+//! A reading that half-reads a construct (`payload ? 'x'` on an array, whose
+//! key check neither the object's field nor its JSON type tells) keeps its
+//! arms and pins the atom on each of them: every arm is a way for the leaf
+//! to have the truth value the reading names.
+//!
+//! [`RelationChecks::check_implied_by`] asks whether the enforced CHECKs of
+//! one catalog's relation weakly imply a constraint of another's: the old
+//! checks read as clauses, the new conjunct negated and read exactly (the
+//! arms in which it is FALSE), and whether any row satisfies all of them.
+//! A column whose type or collation changed between the catalogs is not
+//! reasoned about.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -63,8 +82,68 @@ enum Lit {
     SomeNonNull(BTreeSet<String>),
     /// Every column is non-NULL (`num_nulls(…) = 0`; never NULL).
     AllNonNull(BTreeSet<String>),
+    /// A boolean expression the reading can't take apart (`message !~
+    /// '[[:cntrl:]]'`), by its text (see [`opaque`]), with what the reading
+    /// says of its truth value. It is never NULL itself, and says nothing
+    /// of any column.
+    Atom { key: String, truth: Truth },
     /// Anything else: never refuted, proves nothing.
     Other,
+}
+
+/// What a reading says of an opaque atom's boolean value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Truth {
+    /// Not FALSE: TRUE or NULL.
+    NotFalse,
+    /// Not TRUE: FALSE or NULL.
+    NotTrue,
+    /// TRUE exactly.
+    True,
+    /// FALSE exactly.
+    False,
+}
+
+impl Truth {
+    /// The values of `{TRUE, FALSE, NULL}` it admits, as [`TruthSet`] bits.
+    fn mask(self) -> u8 {
+        match self {
+            Truth::NotFalse => TruthSet::TRUE | TruthSet::NULL,
+            Truth::NotTrue => TruthSet::FALSE | TruthSet::NULL,
+            Truth::True => TruthSet::TRUE,
+            Truth::False => TruthSet::FALSE,
+        }
+    }
+}
+
+/// The truth values of an opaque atom that a row may still have, as far as
+/// what is known of it goes: a set of `{TRUE, FALSE, NULL}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TruthSet(u8);
+
+impl TruthSet {
+    const TRUE: u8 = 1;
+    const FALSE: u8 = 2;
+    const NULL: u8 = 4;
+    /// Nothing is known of it.
+    const ALL: TruthSet = TruthSet(TruthSet::TRUE | TruthSet::FALSE | TruthSet::NULL);
+
+    fn of(truth: Truth) -> TruthSet {
+        TruthSet(truth.mask())
+    }
+
+    fn intersect(self, other: TruthSet) -> TruthSet {
+        TruthSet(self.0 & other.0)
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether it leaves no value `truth` admits.
+    fn contradicts(self, truth: Truth) -> bool {
+        self.0 & truth.mask() == 0
+    }
 }
 
 /// A conjunct of a constraint: an OR of AND-arms.
@@ -125,7 +204,7 @@ impl Clause {
                         Box::new(std::iter::once(c))
                     }
                     Lit::SomeNonNull(cs) | Lit::AllNonNull(cs) => Box::new(cs.iter()),
-                    Lit::Other => Box::new(std::iter::empty()),
+                    Lit::Atom { .. } | Lit::Other => Box::new(std::iter::empty()),
                 }
             })
     }
@@ -1186,6 +1265,21 @@ impl Cx<'_> {
             None => (self.column_type)(name),
         }
     }
+
+    /// Whether every column `n` reads is one the reading can speak of: a
+    /// column of the relation — and, reading a CHECK against another
+    /// catalog (see [`RelationChecks::check_implied_by`]), one both
+    /// describe the same way.
+    fn reads_known_columns(&self, n: &ast::Node) -> bool {
+        ast::Node::nodes(n).all(|(node, _)| match node {
+            typedpg_pg_query::NodeRef::ColumnRef(c) => {
+                crate::expr::extract_string_fields(&c.fields)
+                    .last()
+                    .is_some_and(|name| (self.column_type)(name).is_some())
+            }
+            _ => true,
+        })
+    }
 }
 
 /// `f`, asked once per argument.
@@ -1239,6 +1333,9 @@ struct Solved {
     preds: HashMap<String, Vec<ValPred>>,
     /// Sets of columns at least one of which is non-NULL.
     disjunctions: Vec<BTreeSet<String>>,
+    /// What is known of each opaque atom's truth value ([`Lit::Atom`]), by
+    /// its key.
+    atoms: HashMap<String, TruthSet>,
 }
 
 impl RelationChecks {
@@ -1341,13 +1438,29 @@ impl RelationChecks {
     }
 
     /// The checks `clauses` (over the columns `attrs` and the expression
-    /// `subjects` they name) make up.
+    /// `subjects` they name) make up, the ones about expression subjects
+    /// kept apart for the facts about expressions they prove.
     fn assemble(
         snapshot: &PgCatalog,
         attrs: &[crate::pg_catalog::PgAttribute],
         column_type: &dyn Fn(&str) -> Option<PgTypeOid>,
         clauses: Vec<Clause>,
         subjects: HashMap<String, Subject>,
+    ) -> RelationChecks {
+        Self::assembled(snapshot, attrs, column_type, clauses, subjects, true)
+    }
+
+    /// [`Self::assemble`], keeping every clause — `split_expressions`
+    /// false — among the ones [`Self::solve`] reads (an implication has no
+    /// use for the facts about expressions, only for whether any row can
+    /// satisfy the clauses).
+    fn assembled(
+        snapshot: &PgCatalog,
+        attrs: &[crate::pg_catalog::PgAttribute],
+        column_type: &dyn Fn(&str) -> Option<PgTypeOid>,
+        clauses: Vec<Clause>,
+        subjects: HashMap<String, Subject>,
+        split_expressions: bool,
     ) -> RelationChecks {
         let mut spaces: HashMap<String, Space> = attrs
             .iter()
@@ -1365,9 +1478,13 @@ impl RelationChecks {
         }
         let typeof_of = typeof_of(&subjects);
         let clauses: Vec<Clause> = clauses.into_iter().map(|c| c.normalized(&spaces)).collect();
-        let (expr_clauses, clauses): (Vec<Clause>, Vec<Clause>) = clauses
-            .into_iter()
-            .partition(|c| c.names().any(|n| subjects.contains_key(n)));
+        let (expr_clauses, clauses): (Vec<Clause>, Vec<Clause>) = if split_expressions {
+            clauses
+                .into_iter()
+                .partition(|c| c.names().any(|n| subjects.contains_key(n)))
+        } else {
+            (Vec::new(), clauses)
+        };
         RelationChecks {
             clauses,
             expr_clauses,
@@ -1530,6 +1647,159 @@ impl RelationChecks {
         !nothing.contradicts(k) && checks.contradicts(k)
     }
 
+    /// Whether `new_expr` — a conjunct of an enforced CHECK constraint of
+    /// relation `new_relid` of `new_snapshot`, its operators and functions
+    /// resolved as `new_trust` says — is weakly implied by the enforced
+    /// CHECK constraints of relation `old_relid` of `old_snapshot`: every
+    /// row for which none of them is FALSE is a row for which it isn't
+    /// either. A new constraint on a column may then reject no row the
+    /// deployed schema let through.
+    ///
+    /// Columns are compared by name: one whose type or collation differs
+    /// between the catalogs, or that only one of them has, is not reasoned
+    /// about — nor are expression subjects reading it — so nothing is
+    /// concluded from what may mean something else now. An expression
+    /// subject's name carries the routines its calls resolved to, so a
+    /// routine re-created between the catalogs doesn't match.
+    pub(crate) fn check_implied_by(
+        old_snapshot: &PgCatalog,
+        old_relid: PgClassOid,
+        new_snapshot: &PgCatalog,
+        new_relid: PgClassOid,
+        new_expr: Option<&ast::Node>,
+        new_trust: &TrustedNodes,
+    ) -> bool {
+        let old_attrs = old_snapshot.attributes_of(old_relid);
+        let new_attrs = new_snapshot.attributes_of(new_relid);
+        // A column both catalogs describe the same way.
+        let shared = |name: &str| -> bool {
+            let described = |attrs: &[crate::pg_catalog::PgAttribute]| {
+                attrs
+                    .iter()
+                    .find(|a| a.attname == name)
+                    .map(|a| (a.atttypid, a.attcollation))
+            };
+            match (described(old_attrs), described(new_attrs)) {
+                (Some(o), Some(n)) => o == n,
+                _ => false,
+            }
+        };
+        // What reading an expression over each catalog's relation may say.
+        let old_is_composite = |name: &str| {
+            !shared(name)
+                || old_attrs
+                    .iter()
+                    .find(|a| a.attname == name)
+                    .is_none_or(|a| crate::coerce::is_complex(a.atttypid, old_snapshot))
+        };
+        let old_column_type = |name: &str| {
+            old_attrs
+                .iter()
+                .find(|a| a.attname == name && shared(name))
+                .map(|a| a.atttypid)
+        };
+        let new_is_composite = |name: &str| {
+            !shared(name)
+                || new_attrs
+                    .iter()
+                    .find(|a| a.attname == name)
+                    .is_none_or(|a| crate::coerce::is_complex(a.atttypid, new_snapshot))
+        };
+        let new_column_type = |name: &str| {
+            new_attrs
+                .iter()
+                .find(|a| a.attname == name && shared(name))
+                .map(|a| a.atttypid)
+        };
+        let subjects = std::cell::RefCell::new(HashMap::new());
+        let untrusted = TrustedNodes::default();
+        let mut clauses = Vec::new();
+        let has_children = old_snapshot
+            .pg_inherits
+            .iter()
+            .any(|i| i.inhparent == old_relid);
+        let mut constraints: Vec<_> = old_snapshot
+            .pg_constraint
+            .values()
+            .filter(|c| {
+                c.conrelid == old_relid
+                    && c.contype == crate::pg_catalog::ConType::Check
+                    && c.conenforced
+            })
+            .collect();
+        constraints.sort_by_key(|c| c.oid);
+        for con in constraints {
+            let Some(def) = old_snapshot.check_defs.get(&con.oid) else {
+                continue;
+            };
+            if def.no_inherit && has_children {
+                continue;
+            }
+            let crate::ddl::tables::check_inherit::StoredExpr::Written(expr) = &def.expr else {
+                continue;
+            };
+            let cx = Cx {
+                is_composite: &old_is_composite,
+                column_type: &old_column_type,
+                snapshot: old_snapshot,
+                trust: def.trusted.as_ref().unwrap_or(&untrusted),
+                subjects: &subjects,
+                env: None,
+                depth: 0,
+                exact: false,
+            };
+            for conjunct in conjuncts((**expr).as_ref()) {
+                for arms in cnf(conjunct, &cx) {
+                    if arms
+                        .iter()
+                        .any(|arm| arm.iter().any(|l| !matches!(l, Lit::Other)))
+                    {
+                        clauses.push(Clause { arms });
+                    }
+                }
+            }
+        }
+        // The arms in which the new conjunct is FALSE: no row may be in
+        // any of them — its being FALSE is the one way the old checks fail
+        // to imply it.
+        let cx = Cx {
+            is_composite: &new_is_composite,
+            column_type: &new_column_type,
+            snapshot: new_snapshot,
+            trust: new_trust,
+            subjects: &subjects,
+            env: None,
+            depth: 0,
+            exact: true,
+        };
+        let Some(arms) = dnf(new_expr, false, &cx) else {
+            return false;
+        };
+        let nothing = |_: &str| false;
+        let no_value = |_: &str| None;
+        let no_preds = |_: &str| Vec::new();
+        let k = Knowledge {
+            non_null: &nothing,
+            null: &nothing,
+            equals: &no_value,
+            preds: &no_preds,
+        };
+        let subjects = subjects.into_inner();
+        arms.into_iter().all(|arm| {
+            let mut all = clauses.clone();
+            all.push(Clause { arms: vec![arm] });
+            Self::assembled(
+                new_snapshot,
+                new_attrs,
+                &new_column_type,
+                all,
+                subjects.clone(),
+                false,
+            )
+            .contradicts(&k)
+        })
+    }
+
     /// The constraints over the columns of a relation exposing column `c`
     /// as `rename(c)` (a view's plain columns): one it doesn't expose gets
     /// a name no column has, so nothing is known of it.
@@ -1551,6 +1821,12 @@ impl RelationChecks {
             Lit::Val(c, p) => Lit::Val(name(c), p.clone()),
             Lit::SomeNonNull(cs) => Lit::SomeNonNull(cs.iter().map(name).collect()),
             Lit::AllNonNull(cs) => Lit::AllNonNull(cs.iter().map(name).collect()),
+            // Its key is the expression's text: a view's column names are
+            // not in it.
+            Lit::Atom { key, truth } => Lit::Atom {
+                key: key.clone(),
+                truth: *truth,
+            },
             Lit::Other => Lit::Other,
         };
         let clause = |cl: &Clause| Clause {
@@ -1617,7 +1893,7 @@ impl RelationChecks {
                 let survivors: Vec<&Vec<Lit>> = clause
                     .arms
                     .iter()
-                    .filter(|arm| !arm.iter().any(|l| self.refuted(l, k, &s)))
+                    .filter(|arm| !self.arm_refuted(arm, k, &s))
                     .collect();
                 match survivors.as_slice() {
                     // No row of the relation can be here.
@@ -1636,6 +1912,12 @@ impl RelationChecks {
             if !changed {
                 break;
             }
+        }
+        // Two readings of one atom that no boolean value satisfies (`E`
+        // and `NOT E`, read exactly).
+        if s.atoms.values().any(|known| known.is_empty()) {
+            s.contradiction = true;
+            return s;
         }
         // What is known of a column can't hold.
         let mut cols: HashSet<String> = s.preds.keys().cloned().collect();
@@ -1657,7 +1939,7 @@ impl RelationChecks {
             let survivors: Vec<&Vec<Lit>> = clause
                 .arms
                 .iter()
-                .filter(|arm| !arm.iter().any(|l| self.refuted(l, k, &s)))
+                .filter(|arm| !self.arm_refuted(arm, k, &s))
                 .collect();
             match survivors.as_slice() {
                 [arm] => {
@@ -1728,7 +2010,7 @@ impl RelationChecks {
             let per_arm: Option<Vec<&Vec<Literal>>> = clause
                 .arms
                 .iter()
-                .filter(|arm| !arm.iter().any(|l| self.refuted(l, k, &s)))
+                .filter(|arm| !self.arm_refuted(arm, k, &s))
                 .map(|arm| {
                     arm.iter().find_map(|l| match l {
                         Lit::Val(col, ValPred::In(vs)) if col == c => Some(vs),
@@ -1762,7 +2044,7 @@ impl RelationChecks {
                 let survivors: Vec<&Vec<Lit>> = clause
                     .arms
                     .iter()
-                    .filter(|arm| !arm.iter().any(|l| self.refuted(l, k, &s)))
+                    .filter(|arm| !self.arm_refuted(arm, k, &s))
                     .collect();
                 if let [arm] = survivors.as_slice() {
                     for l in arm.iter() {
@@ -1807,7 +2089,7 @@ impl RelationChecks {
                 let survivors: Vec<&Vec<Lit>> = clause
                     .arms
                     .iter()
-                    .filter(|arm| !arm.iter().any(|l| self.refuted(l, k, &s)))
+                    .filter(|arm| !self.arm_refuted(arm, k, &s))
                     .collect();
                 if survivors.len() < 2 {
                     continue;
@@ -2124,8 +2406,58 @@ impl RelationChecks {
             Lit::Val(c, p) => non_null(c) && self.space_ref(c).refutes(&self.preds_of(c, k, s), p),
             Lit::SomeNonNull(cs) => cs.iter().all(|c| null(c)),
             Lit::AllNonNull(cs) => cs.iter().any(|c| null(c)),
+            Lit::Atom { key, truth } => s
+                .atoms
+                .get(key)
+                .is_some_and(|known| known.contradicts(*truth)),
             Lit::Other => false,
         }
+    }
+
+    /// Whether the arm — an AND of literals — can't hold for a row `k` (and
+    /// what was learned, `s`) describes: one of its literals is refuted
+    /// once its own never-NULL literals are assumed. A literal saying a
+    /// column is (or isn't) NULL, or an atom is exactly TRUE (or FALSE),
+    /// never is NULL itself, so an arm requires what it says while the
+    /// others are read: `[cl IS NOT NULL, cl < 1]` against `cl` in `[1,
+    /// 72]` is no arm at all.
+    fn arm_refuted(&self, arm: &[Lit], k: &Knowledge<'_>, s: &Solved) -> bool {
+        let assumes = arm.iter().any(|l| match l {
+            Lit::NotNull(_) | Lit::IsNull(_) | Lit::AllNonNull(_) => true,
+            Lit::SomeNonNull(cs) => cs.len() == 1,
+            Lit::Atom {
+                truth: Truth::True | Truth::False,
+                ..
+            } => true,
+            _ => false,
+        });
+        if !assumes {
+            return arm.iter().any(|l| self.refuted(l, k, s));
+        }
+        let mut assumed = s.clone();
+        for l in arm {
+            match l {
+                Lit::NotNull(_) | Lit::IsNull(_) | Lit::AllNonNull(_) => {
+                    learn(&mut assumed, l);
+                }
+                // At least one of them is non-NULL: one of a single column
+                // is that column's.
+                Lit::SomeNonNull(cs) if cs.len() == 1 => {
+                    learn(
+                        &mut assumed,
+                        &Lit::NotNull(cs.iter().next().expect("one").clone()),
+                    );
+                }
+                Lit::Atom {
+                    truth: Truth::True | Truth::False,
+                    ..
+                } => {
+                    learn(&mut assumed, l);
+                }
+                _ => {}
+            }
+        }
+        arm.iter().any(|l| self.refuted(l, k, &assumed))
     }
 }
 
@@ -2150,6 +2482,15 @@ fn learn(s: &mut Solved, l: &Lit) -> bool {
                 preds.push(p.clone());
                 true
             }
+        }
+        // An atom required to hold: only what every reading of it agrees on
+        // is known (`E` not FALSE and `E` not TRUE leave `E` NULL).
+        Lit::Atom { key, truth } => {
+            let known = s.atoms.entry(key.clone()).or_insert(TruthSet::ALL);
+            let narrowed = known.intersect(TruthSet::of(*truth));
+            let changed = narrowed != *known;
+            *known = narrowed;
+            changed
         }
         _ => false,
     }
@@ -2609,6 +2950,8 @@ fn case_cnf(c: &ast::CaseExpr, cx: &Cx<'_>) -> Option<Vec<Vec<Vec<Lit>>>> {
         .map(|(i, _)| i)
         .collect();
     let default_open = default.is_some_and(|d| !constant(d));
+    // A WHEN taken is TRUE, whatever the reading of the CASE is.
+    let taken_cx = Cx { exact: true, ..*cx };
     // `P`: the guard of the one non-constant result, `Q`: every other way.
     let (guard, rest, result) = match (open.as_slice(), default_open) {
         ([i], false) => {
@@ -2616,7 +2959,7 @@ fn case_cnf(c: &ast::CaseExpr, cx: &Cx<'_>) -> Option<Vec<Vec<Vec<Lit>>>> {
             let mut q: Vec<Vec<Lit>> = Vec::new();
             let mut p = None;
             for (j, &(w, r)) in whens.iter().enumerate() {
-                let taken = product(&none_before, &dnf(Some(w), true, cx)?)?;
+                let taken = product(&none_before, &dnf(Some(w), true, &taken_cx)?)?;
                 if j == *i {
                     p = Some(taken);
                 } else {
@@ -2626,6 +2969,9 @@ fn case_cnf(c: &ast::CaseExpr, cx: &Cx<'_>) -> Option<Vec<Vec<Vec<Lit>>>> {
             }
             let d = match default {
                 Some(d) => dnf(Some(d), true, cx)?,
+                // A missing ELSE is NULL: no way for the CASE to be not
+                // FALSE (an exact reading, TRUE) through it.
+                None if cx.exact => Vec::new(),
                 None => vec![Vec::new()],
             };
             q = either(q, product(&none_before, &d)?)?;
@@ -2635,7 +2981,7 @@ fn case_cnf(c: &ast::CaseExpr, cx: &Cx<'_>) -> Option<Vec<Vec<Vec<Lit>>>> {
             let mut none_before = vec![Vec::new()];
             let mut q: Vec<Vec<Lit>> = Vec::new();
             for &(w, r) in &whens {
-                let taken = product(&none_before, &dnf(Some(w), true, cx)?)?;
+                let taken = product(&none_before, &dnf(Some(w), true, &taken_cx)?)?;
                 q = either(q, product(&taken, &dnf(Some(r), true, cx)?)?)?;
                 none_before = product(&none_before, &dnf(Some(w), false, &cx.plain())?)?;
             }
@@ -2754,6 +3100,72 @@ fn either(mut a: Vec<Vec<Lit>>, b: Vec<Vec<Lit>>) -> Option<Vec<Vec<Lit>>> {
 /// One arm of one literal.
 fn one(l: Lit) -> Vec<Vec<Lit>> {
     vec![vec![l]]
+}
+
+/// [`Lit::Atom`] for the boolean leaf `n` read `positive` — when it is
+/// deterministic (see [`super::exprs::deterministic`]) and reads only
+/// columns the reading can speak of. The key is the expression's text,
+/// source locations dropped (see [`super::exprs::key`]), with the routines
+/// its calls resolved to, prefixed with a character no column name has: two
+/// constraints writing the same expression over the same routines share one
+/// atom.
+fn atom_lit(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Option<Lit> {
+    let n = n?;
+    let call = |f: &ast::FuncCall| cx.trust.call(f.location);
+    if !super::exprs::deterministic(n, cx.snapshot, &call) || !cx.reads_known_columns(n) {
+        return None;
+    }
+    // The routines its calls resolved to are part of what it is: the same
+    // text over a routine re-created between two catalogs (or resolved to
+    // another schema's) is another atom.
+    let mut procs = Vec::new();
+    for (node, _) in ast::Node::nodes(n) {
+        if let typedpg_pg_query::NodeRef::FuncCall(f) = node {
+            procs.push(cx.trust.call(f.location)?);
+        }
+    }
+    let truth = match (cx.exact, positive) {
+        (true, true) => Truth::True,
+        (true, false) => Truth::False,
+        (false, true) => Truth::NotFalse,
+        (false, false) => Truth::NotTrue,
+    };
+    Some(Lit::Atom {
+        key: format!("\u{3}atom:{}:{procs:?}", super::exprs::key(Some(n))),
+        truth,
+    })
+}
+
+/// The arms a reading of the boolean leaf `n` found, each also saying — when
+/// an atom may be one ([`atom_lit`]) — what the reading says of its truth
+/// value: an arm is a way for the leaf to be TRUE (not FALSE), so it cannot
+/// hold without the leaf being so, and two constraints writing the leaf
+/// then agree on it even where the reading half-reads it (`payload ? 'x'`
+/// is TRUE for an array holding the key, which neither an object's field
+/// nor its JSON type alone tells).
+fn with_atom(
+    n: Option<&ast::Node>,
+    arms: Vec<Vec<Lit>>,
+    positive: bool,
+    cx: &Cx<'_>,
+) -> Vec<Vec<Lit>> {
+    let Some(atom) = atom_lit(n, positive, cx) else {
+        return arms;
+    };
+    arms.into_iter()
+        .map(|mut arm| {
+            arm.push(atom.clone());
+            arm
+        })
+        .collect()
+}
+
+/// [`atom_lit`], or else the one [`Lit::Other`] nothing is known of.
+fn opaque(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
+    match atom_lit(n, positive, cx) {
+        Some(atom) => one(atom),
+        None => one(Lit::Other),
+    }
 }
 
 /// `n` not FALSE (`positive`) or not TRUE, as an OR of AND-arms — or a
@@ -2880,9 +3292,14 @@ fn is_condition(n: &ast::Node, cx: &Cx<'_>) -> bool {
 /// it being not FALSE (more rows).
 fn case_dnf(c: &ast::CaseExpr, positive: bool, cx: &Cx<'_>) -> Option<Vec<Vec<Lit>>> {
     let test = c.arg.is_some().then(|| cx.subject(c.arg.as_ref()));
-    // A WHEN taken is TRUE (read as `cx` reads), one not taken not TRUE.
     let when_dnf = |when: &ast::CaseWhen, w: Option<&ast::Node>, pos: bool| {
-        let cx = &if pos { *cx } else { cx.plain() };
+        // A WHEN taken is TRUE (whatever reading the CASE is of); one not
+        // taken is not TRUE.
+        let cx = &if pos {
+            Cx { exact: true, ..*cx }
+        } else {
+            cx.plain()
+        };
         match &test {
             None => dnf(w, pos, cx),
             Some(None) => Some(one(Lit::Other)),
@@ -2902,7 +3319,14 @@ fn case_dnf(c: &ast::CaseExpr, positive: bool, cx: &Cx<'_>) -> Option<Vec<Vec<Li
                 Some(match v {
                     Some(v) => {
                         let p = ValPred::In(vec![v]);
-                        one(Lit::Val(col.clone(), if pos { p } else { p.negated() }))
+                        // A WHEN taken is TRUE (an exact reading): the test
+                        // is non-NULL.
+                        let mut lits = Vec::new();
+                        if cx.exact {
+                            lits.push(Lit::NotNull(col.clone()));
+                        }
+                        lits.push(Lit::Val(col.clone(), if pos { p } else { p.negated() }));
+                        vec![lits]
                     }
                     None => one(Lit::Other),
                 })
@@ -2925,6 +3349,10 @@ fn case_dnf(c: &ast::CaseExpr, positive: bool, cx: &Cx<'_>) -> Option<Vec<Vec<Li
     }
     let default = match c.defresult.as_ref() {
         Some(d) => dnf(Some(d), positive, cx)?,
+        // A missing ELSE is NULL: not FALSE (not TRUE) either way, but
+        // neither TRUE nor FALSE — an exact reading (see [`Cx::exact`])
+        // admits no row for it.
+        None if cx.exact => Vec::new(),
         None => vec![Vec::new()],
     };
     either(out, product(&none_before, &default)?)
@@ -3036,7 +3464,7 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
         }
         vec![cols.iter().map(|c| Lit::IsNull(c.clone())).collect()]
     };
-    let other = one(Lit::Other);
+    let other = opaque(n, positive, cx);
     match n {
         // A boolean column used as a condition: `done` is `done = true`.
         Some(ast::Node::ColumnRef(_)) => match column_name(n) {
@@ -3083,6 +3511,10 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                 let Some(cols) = cols.filter(|c| !c.is_empty()) else {
                     return other;
                 };
+                // A column the reading can speak of (see [`Cx::reads_known_columns`]).
+                if !cols.iter().all(|c| (cx.column_type)(c).is_some()) {
+                    return other;
+                }
                 let m = cols.len() as i64;
                 if args.len() as i64 != m {
                     return other;
@@ -3113,7 +3545,7 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
             }
             let (l, r) = (&e.lexpr, &e.rexpr);
             if let Some(arms) = json_key_atom(e, &op, l.as_ref(), r.as_ref(), positive, cx) {
-                return arms;
+                return with_atom(n, arms, positive, cx);
             }
             // Every comparison read below, as the built-in one: a
             // user-defined `=` may hold for different values.
@@ -3238,8 +3670,13 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                         ]]
                     }
                 }
-                // `c BETWEEN a AND b` is `c >= a AND c <= b`.
-                kind @ (K::AexprBetween | K::AexprNotBetween) => {
+                // `c BETWEEN a AND b` is `c >= a AND c <= b`;
+                // `BETWEEN SYMMETRIC` either way around
+                // (`transformAExprBetweenSym`).
+                kind @ (K::AexprBetween
+                | K::AexprNotBetween
+                | K::AexprBetweenSym
+                | K::AexprNotBetweenSym) => {
                     let (Some(c), Some(ast::Node::List(list))) = (scalar(l.as_ref()), r.as_ref())
                     else {
                         return other;
@@ -3255,20 +3692,222 @@ fn atom(n: Option<&ast::Node>, positive: bool, cx: &Cx<'_>) -> Vec<Vec<Lit>> {
                     ) else {
                         return other;
                     };
-                    if (kind == K::AexprBetween) == positive {
-                        let mut arm = cmp(c.clone(), ValPred::Cmp(CmpOp::Ge, a));
-                        arm.extend(cmp(c, ValPred::Cmp(CmpOp::Le, b)));
-                        vec![arm]
-                    } else {
-                        vec![
+                    let between = matches!(kind, K::AexprBetween | K::AexprBetweenSym) == positive;
+                    let arm = |c: &str, lo: &Literal, hi: &Literal| {
+                        let mut arm = cmp(c.to_owned(), ValPred::Cmp(CmpOp::Ge, lo.clone()));
+                        arm.extend(cmp(c.to_owned(), ValPred::Cmp(CmpOp::Le, hi.clone())));
+                        arm
+                    };
+                    match (between, kind) {
+                        (true, K::AexprBetween | K::AexprNotBetween) => vec![arm(&c, &a, &b)],
+                        (false, K::AexprBetween | K::AexprNotBetween) => vec![
                             cmp(c.clone(), ValPred::Cmp(CmpOp::Lt, a)),
                             cmp(c, ValPred::Cmp(CmpOp::Gt, b)),
-                        ]
+                        ],
+                        // Either order: `(c >= a AND c <= b) OR (c >= b AND
+                        // c <= a)`, and the AND of the two negations.
+                        (true, _) => vec![arm(&c, &a, &b), arm(&c, &b, &a)],
+                        (false, _) => {
+                            let low = vec![
+                                cmp(c.clone(), ValPred::Cmp(CmpOp::Lt, a.clone())),
+                                cmp(c.clone(), ValPred::Cmp(CmpOp::Gt, b.clone())),
+                            ];
+                            let high = vec![
+                                cmp(c.clone(), ValPred::Cmp(CmpOp::Lt, b)),
+                                cmp(c, ValPred::Cmp(CmpOp::Gt, a)),
+                            ];
+                            match product(&low, &high) {
+                                Some(arms) => arms,
+                                None => other,
+                            }
+                        }
                     }
                 }
                 _ => other,
             }
         }
         _ => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nonnull::LitKind;
+
+    static NOTHING: fn(&str) -> bool = |_| false;
+    static NO_VALUE: fn(&str) -> Option<Literal> = |_| None;
+    static NO_PREDS: fn(&str) -> Vec<ValPred> = |_| Vec::new();
+
+    /// Nothing of any column is known.
+    fn unknowing() -> Knowledge<'static> {
+        Knowledge {
+            non_null: &NOTHING,
+            null: &NOTHING,
+            equals: &NO_VALUE,
+            preds: &NO_PREDS,
+        }
+    }
+
+    fn atom(key: &str, truth: Truth) -> Lit {
+        Lit::Atom {
+            key: key.to_owned(),
+            truth,
+        }
+    }
+
+    /// No constraints, no columns.
+    fn none() -> RelationChecks {
+        RelationChecks {
+            clauses: Vec::new(),
+            expr_clauses: Vec::new(),
+            spaces: HashMap::new(),
+            subjects: HashMap::new(),
+            typeof_of: HashMap::new(),
+            derived: DeriveMemo::default(),
+        }
+    }
+
+    fn integer(text: &str) -> Literal {
+        Literal {
+            text: text.to_owned(),
+            kind: LitKind::Integer,
+        }
+    }
+
+    /// What is known of an atom contradicts what is required of it: the
+    /// same expression read not FALSE is no FALSE (nor not TRUE), and
+    /// another expression's atom says nothing of it.
+    #[test]
+    fn atoms_contradict_by_their_truth() {
+        let checks = none();
+        let k = unknowing();
+        let mut s = Solved::default();
+        // Nothing known of it refutes nothing.
+        assert!(!checks.refuted(&atom("a", Truth::NotFalse), &k, &s));
+        assert!(!checks.refuted(&atom("a", Truth::False), &k, &s));
+        assert!(learn(&mut s, &atom("a", Truth::NotFalse)));
+        // Not FALSE doesn't contradict itself, a FALSE does.
+        assert!(!checks.refuted(&atom("a", Truth::NotFalse), &k, &s));
+        assert!(checks.refuted(&atom("a", Truth::False), &k, &s));
+        // Nor does not TRUE: both leave the expression NULL.
+        assert!(learn(&mut s, &atom("a", Truth::NotTrue)));
+        assert!(!checks.refuted(&atom("a", Truth::NotTrue), &k, &s));
+        assert!(checks.refuted(&atom("a", Truth::True), &k, &s));
+        // The key is the expression: another one's atom is another fact.
+        assert!(!checks.refuted(&atom("b", Truth::False), &k, &s));
+        assert!(!checks.refuted(&atom("b", Truth::True), &k, &s));
+    }
+
+    /// An arm's own never-NULL literals are assumed while its other
+    /// literals are read: `n IS NOT NULL AND n < 1` can't hold of a row
+    /// whose `n` is at least 1, while `n < 1` alone may be NULL. Two
+    /// literals of one arm requiring opposite truths of one atom can't
+    /// both hold either.
+    #[test]
+    fn an_arm_is_refuted_once_its_own_literals_are_assumed() {
+        let mut catalog = PgCatalog::new().unwrap();
+        catalog
+            .apply_migration("0001.sql", "CREATE TABLE t (n integer);")
+            .unwrap();
+        let mut checks = none();
+        checks.spaces.insert(
+            "n".to_owned(),
+            Space::of(crate::pg_catalog::oid::INT4, None, &catalog),
+        );
+        let k = unknowing();
+        let mut s = Solved::default();
+        assert!(learn(
+            &mut s,
+            &Lit::Val("n".to_owned(), ValPred::Cmp(CmpOp::Ge, integer("1")))
+        ));
+        // `n IS NOT NULL AND n < 1` can't hold of a row whose `n` is at
+        // least 1: the comparison is refuted once the arm says `n` is
+        // non-NULL.
+        let arm = [
+            Lit::NotNull("n".to_owned()),
+            Lit::Val("n".to_owned(), ValPred::Cmp(CmpOp::Lt, integer("1"))),
+        ];
+        assert!(checks.arm_refuted(&arm, &k, &s));
+        // The same comparison alone might be NULL, so the arm may hold.
+        let loose = [Lit::Val(
+            "n".to_owned(),
+            ValPred::Cmp(CmpOp::Lt, integer("1")),
+        )];
+        assert!(!checks.arm_refuted(&loose, &k, &s));
+        // An arm requiring an atom to be FALSE can't also require it not
+        // to be.
+        let contradiction = [atom("e", Truth::False), atom("e", Truth::NotFalse)];
+        assert!(checks.arm_refuted(&contradiction, &k, &s));
+    }
+
+    /// A leaf that may give another value each time it is evaluated — a
+    /// call of a volatile function — is no atom: `CHECK (random() < 0.5)`
+    /// says nothing another constraint's text can be matched with.
+    #[test]
+    fn a_volatile_leaf_is_no_atom() {
+        use crate::ddl::tables::check_inherit::StoredExpr;
+        let mut catalog = PgCatalog::new().unwrap();
+        catalog
+            .apply_migration(
+                "0001.sql",
+                "CREATE TABLE t (
+                    n integer,
+                    CONSTRAINT t_v CHECK (random() < 0.5),
+                    CONSTRAINT t_n CHECK (n > 0)
+                );",
+            )
+            .unwrap();
+        let relid = catalog
+            .pg_class
+            .values()
+            .find(|c| c.relname == "t")
+            .map(|c| c.oid)
+            .expect("the table");
+        let stored = |name: &str| {
+            let con = catalog
+                .pg_constraint
+                .values()
+                .find(|c| c.conname == name)
+                .expect("the constraint");
+            let def = catalog.check_defs.get(&con.oid).expect("resolved");
+            let StoredExpr::Written(expr) = &def.expr else {
+                panic!("a written expression");
+            };
+            (
+                (**expr).clone().expect("an expression"),
+                def.trusted.clone().expect("resolved"),
+            )
+        };
+        let (volatile, volatile_trust) = stored("t_v");
+        let (stable, stable_trust) = stored("t_n");
+        let attrs = catalog.attributes_of(relid);
+        let is_composite = |name: &str| {
+            attrs
+                .iter()
+                .find(|a| a.attname == name)
+                .is_none_or(|a| crate::coerce::is_complex(a.atttypid, &catalog))
+        };
+        let column_type = |name: &str| attrs.iter().find(|a| a.attname == name).map(|a| a.atttypid);
+        let subjects = std::cell::RefCell::new(HashMap::new());
+        let cx = Cx {
+            is_composite: &is_composite,
+            column_type: &column_type,
+            snapshot: &catalog,
+            trust: &volatile_trust,
+            subjects: &subjects,
+            env: None,
+            depth: 0,
+            exact: false,
+        };
+        assert_eq!(opaque(Some(&volatile), true, &cx), one(Lit::Other));
+        let cx = Cx {
+            trust: &stable_trust,
+            ..cx
+        };
+        assert!(matches!(
+            opaque(Some(&stable), true, &cx).as_slice(),
+            [arm] if matches!(arm.as_slice(), [Lit::Atom { .. }])
+        ));
     }
 }

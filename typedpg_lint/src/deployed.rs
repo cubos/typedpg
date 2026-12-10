@@ -25,7 +25,8 @@
 //! of the table or the column's domain with a conjunct the deployed schema
 //! doesn't have, `NOT VALID` ones included (they bind the rows written),
 //! unless its CHECKs imply it (see [`PgCatalog::check_part_implied_by`]: a
-//! `CASE` widened by a branch).
+//! `CASE` widened by a branch, a comparison range widened, an `AND` that
+//! lost a conjunct).
 //! A parameter or a COPY field may be any value; a value the query computes
 //! (a constant, a `CASE` of them, a column of an `INSERT … SELECT`) is
 //! checked with what the analyzer knows of it, and is reported only when it
