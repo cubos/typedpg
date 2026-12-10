@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::nonnull::checks::{Knowledge, RelationChecks, Space};
+use crate::nonnull::checks::{Clause, Knowledge, RelationChecks, Space};
 use crate::nonnull::{Col, Facts, Literal, ValPred};
 
 /// The kind of a join, as far as nullability goes.
@@ -656,7 +656,14 @@ impl NullabilityContext {
     /// that column non-NULL, and so has every NOT NULL column of the same
     /// entry passed through from the same row (`s.id` non-NULL for
     /// `(SELECT a.id, a.v FROM b LEFT JOIN a …) s` makes `s.v` so).
-    fn translated(&self, facts: Facts) -> Facts {
+    fn translated(&self, mut facts: Facts) -> Facts {
+        // A clause speaks of its entry's columns as the level names them;
+        // one about an aliased join's column would have to be renamed to
+        // the entry inside it, which this does not do. (None is produced
+        // for one: an aliased join is no relation scan.)
+        facts
+            .clauses
+            .retain(|(a, _)| !self.aliased.keys().any(|k| &k.0 == a));
         let mut facts = self.translated_aliases(facts);
         if self.origins.is_empty() {
             return facts;
@@ -804,7 +811,11 @@ impl NullabilityContext {
     /// too, but the other NOT NULL columns of that row a non-NULL column
     /// passed through vouches for ([`Self::translated`]) may be ones the
     /// row's grouping set nulls out.
-    pub fn add_local_facts(&mut self, facts: Facts) {
+    pub fn add_local_facts(&mut self, mut facts: Facts) {
+        // These hold where a value is read, which after grouping may not be
+        // the row's value: the clauses of a qual are read over the row's
+        // columns, so none is kept. (Later: the ones over a group's own.)
+        facts.clauses.clear();
         let read: HashSet<Col> = self.translated_aliases(facts.clone()).columns;
         let mut facts = self.translated(facts);
         if !self.grouping_omitted.is_empty() {
@@ -842,7 +853,11 @@ impl NullabilityContext {
     }
 
     /// This context with `facts` holding too, if they say anything.
-    pub fn with_local_facts(&self, facts: Facts) -> Option<NullabilityContext> {
+    pub fn with_local_facts(&self, mut facts: Facts) -> Option<NullabilityContext> {
+        // Read where a value is read, not of the row (see
+        // [`Self::add_local_facts`]): no clause is kept, and one alone says
+        // nothing here.
+        facts.clauses.clear();
         if facts.is_empty() {
             return None;
         }
@@ -985,6 +1000,40 @@ impl NullabilityContext {
             })
     }
 
+    /// The clauses of the facts that hold at `level` about FROM entry
+    /// `alias` (see [`crate::nonnull::Facts::clauses`]): what its ON says —
+    /// TRUE whenever its row is there — and, past that level, what the
+    /// WHERE proves of every row.
+    fn entry_clauses(&self, alias: &str, level: Level) -> Vec<Clause> {
+        let mut sources: Vec<&Facts> = vec![&self.matched_facts];
+        sources.extend(
+            self.entry_facts
+                .iter()
+                .filter(|(a, _)| a == alias)
+                .map(|(_, f)| f),
+        );
+        if level != Level::Matched {
+            sources.push(&self.where_facts);
+        }
+        let mut out: Vec<Clause> = Vec::new();
+        for f in sources {
+            for (a, c) in &f.clauses {
+                if a == alias && !out.contains(c) {
+                    out.push(c.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// What the CHECK constraints of `entry` prove where a value is read,
+    /// read together with the clauses the level's quals prove of its row.
+    fn entry_checks<'a>(&'a self, entry: &'a EntryChecks) -> std::borrow::Cow<'a, RelationChecks> {
+        entry
+            .checks
+            .with_clauses(self.entry_clauses(&entry.alias, Level::Local))
+    }
+
     /// What the CHECK constraints and the disjunctions prove at each
     /// level, given everything else. Returns whether anything new was
     /// found.
@@ -1036,7 +1085,12 @@ impl NullabilityContext {
                     equals: &equals,
                     preds: &preds,
                 };
-                found = found.union(entry.checks.derive(&entry.alias, &k));
+                // What a qual TRUE there proves of its row is knowledge of
+                // the constraints too (an ON's alternatives get refuted).
+                let checks = entry
+                    .checks
+                    .with_clauses(self.entry_clauses(&entry.alias, level));
+                found = found.union(checks.derive(&entry.alias, &k));
             }
             // An entry always there brings what holds wherever its row is.
             if level == Level::Where {
@@ -1074,10 +1128,13 @@ impl NullabilityContext {
             };
             if level == Level::Matched {
                 // A row-is-there fact forces nothing; nor is an
-                // expression of a NULL-extended row non-NULL.
+                // expression of a NULL-extended row non-NULL. (The clauses
+                // here are about the row's own columns, which a
+                // NULL-extended one doesn't have.)
                 found.rels.clear();
                 found.exprs.clear();
                 found.expr_preds.clear();
+                found.clauses.clear();
             }
             *target = std::mem::take(target).union(found);
         }
@@ -1236,8 +1293,8 @@ impl NullabilityContext {
         for m in self.class_at(Level::Local, c) {
             if let Some(entry) = self.checks.iter().find(|e| e.alias == m.0)
                 && !entry.checks.contradict_alone(&entry.base_not_null)
-                && let Some(more) =
-                    self.with_local_knowledge(entry, |k| entry.checks.column_preds(&m.1, k))
+                && let Some(more) = self
+                    .with_local_knowledge(entry, |k| self.entry_checks(entry).column_preds(&m.1, k))
             {
                 for p in more {
                     if !preds.contains(&p) {
@@ -1301,7 +1358,7 @@ impl NullabilityContext {
             {
                 return false;
             }
-            self.with_local_knowledge(entry, |k| entry.checks.contradicts(k))
+            self.with_local_knowledge(entry, |k| self.entry_checks(entry).contradicts(k))
         })
     }
 
@@ -1472,7 +1529,7 @@ impl NullabilityContext {
             {
                 return false;
             }
-            self.with_local_knowledge(entry, |k| entry.checks.some_non_null(k, &names))
+            self.with_local_knowledge(entry, |k| self.entry_checks(entry).some_non_null(k, &names))
         })
     }
 

@@ -3811,8 +3811,10 @@ fn where_facts(
     }
     // Nothing the WHERE says of a column the new row doesn't keep holds
     // for it: not that it is non-NULL, NULL or some constant, nor that it
-    // is one of several non-NULL ones.
+    // is one of several non-NULL ones — nor a clause read over the row's
+    // columns, whose literals may be about a column the SET rewrote.
     let kept = |(a, c): &(String, String)| a != target_alias || target_keeps(c);
+    facts.clauses.retain(|(a, _)| a != target_alias);
     facts.columns.retain(kept);
     facts.nulls.retain(kept);
     facts.equals.retain(|c, _| kept(c));

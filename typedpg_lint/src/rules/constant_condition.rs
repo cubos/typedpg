@@ -1099,6 +1099,36 @@ mod tests {
         );
     }
 
+    /// A WHERE's top-level `OR` is read as the ways it can be TRUE: with a
+    /// CHECK refuting one arm, what the other says holds — here that `x`
+    /// is 3, which decides a later `HAVING` (read past WHERE).
+    #[test]
+    fn an_or_arm_a_check_refutes_settles_what_the_other_says() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql("CREATE TABLE t (id int PRIMARY KEY, x int CHECK (x > 0), a int);")
+            .unwrap();
+        let sql = "SELECT x FROM t WHERE (x < 0 AND a IS NOT NULL) OR x = 3 \
+                   GROUP BY x HAVING x = 4";
+        let findings = lint_rule(&db, sql, RULE);
+        let having = findings
+            .iter()
+            .find(|f| &sql[f.span.clone()] == "x = 4")
+            .unwrap_or_else(|| panic!("{sql}: {findings:?}"));
+        assert_eq!(
+            having.message,
+            "`x` is always 3 where this is evaluated, so this condition is never true"
+        );
+        // The arm the CHECK leaves possible says nothing of `x`.
+        let sql = "SELECT x FROM t WHERE (x > 5 AND a IS NOT NULL) OR x = 3 \
+                   GROUP BY x HAVING x = 4";
+        assert!(
+            lint_rule(&db, sql, RULE)
+                .iter()
+                .all(|f| !f.message.contains("always 3")),
+            "{sql}"
+        );
+    }
+
     #[test]
     fn what_may_vary_or_others_own_is_not_reported() {
         let db = refined();
