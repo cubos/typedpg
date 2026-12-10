@@ -10,6 +10,7 @@ extern crate proc_macro;
 mod codegen;
 mod copy_in_macro;
 mod embed_migrations;
+mod file_stamp;
 mod from_row;
 mod include_path;
 mod migrations_hash;
