@@ -1,6 +1,7 @@
 # `uncertain_schema_change`
 
-A migration statement whose effect typedpg can't follow: a `DO` block, a
+A migration statement whose effect on privileges, memberships, roles or
+owners typedpg can't follow: a `DO` block, a
 procedure, or a PL/pgSQL function a `SELECT` calls, that loops over a
 table's rows or runs an `EXECUTE` of a computed string.
 
@@ -100,20 +101,28 @@ The message names what became uncertain:
 - privileges granted to or revoked from a role (or any role);
 - memberships granted or revoked;
 - roles created, altered or dropped; owners changed;
-- default privileges, routine definitions, trigger states, custom settings;
-- the whole schema, when the code may run a statement of unknown kind
-  (`EXECUTE m.db_role`): then later queries are checked against a schema the
-  database may not have.
+- default privileges, trigger states, custom settings, row-level security
+  turned on or off.
+
+Code that may change the schema's *structure* — create, alter or drop
+tables, columns, types, indexes, routines, triggers, policies, extensions,
+or run a statement of a kind typedpg can't tell (`EXECUTE m.db_role`) — is
+not a finding: the migration fails, as it does for `cargo typedpg` and
+`sql!`, with the same advice to rewrite it as plain statements:
+
+```
+typedpg can't follow what this DO block does to the schema: it may create, alter or drop tables, types, routines, triggers or other objects, or run statements of a kind typedpg can't tell. Rewrite it as plain statements typedpg can follow; if this migration has already run, rewrite it equivalently and record it without running it: `cargo typedpg migrate accept 0002_groups` (`npx typedpg migrate accept 0002_groups`)
+```
 
 ## Reported when
 
-- A statement in a new migration leaves typedpg less certain of the schema
-  than before it: a `DO` block, a `CALL`, or a `SELECT f()` of a PL/pgSQL
-  function the migrations created, whose body loops over rows, branches on
-  them, or `EXECUTE`s a string built from them.
+- A statement in a new migration leaves typedpg less certain of the
+  privileges, memberships, roles or owners than before it: a `DO` block, a
+  `CALL`, a `SELECT` or a write whose code (a function called per row, a
+  trigger, an event trigger) loops over rows, branches on them, or
+  `EXECUTE`s a string built from them.
 - Once per statement, naming only what it adds: a second block that may
   change the same thing is not reported again.
-
 ## Not reported
 
 - Code typedpg follows: an `IF` on a known condition, an `EXECUTE` of a

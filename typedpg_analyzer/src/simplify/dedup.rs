@@ -1371,7 +1371,7 @@ impl<'a> Scope<'a> {
         let usable = trusted_view
             || match (self.mode, class.relkind) {
                 (KeyScope::Strict, RelKind::Table) => {
-                    !has_children && !ctx.catalog.row_security.contains(&class.oid)
+                    !has_children && !ctx.catalog.may_have_row_security(&class.oid)
                 }
                 (KeyScope::Cardinality, RelKind::Table) => !has_children || !rv.inh,
                 (KeyScope::Cardinality, RelKind::Partitioned) => true,

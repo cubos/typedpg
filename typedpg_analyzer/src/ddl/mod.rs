@@ -7,6 +7,7 @@
 pub(crate) mod acl;
 pub mod aggregates;
 pub mod alter;
+pub(crate) mod calls;
 pub(crate) mod cluster;
 pub(crate) mod cmdtag;
 pub(crate) mod coldeps;
@@ -226,8 +227,10 @@ fn apply_migration_here(
             };
             observer.before(db, &statement);
             // Once code the analyzer couldn't follow may have changed
-            // anything (see `uncertain`), a statement's failure is no longer
-            // certain: its effect becomes uncertain too.
+            // privileges, roles or owners (see `uncertain`), a role
+            // statement's failure is no longer certain: its effect becomes
+            // uncertain too.
+            let structural_before = db.roles.uncertain.structural().is_some();
             let uncertain_start = (db.roles.uncertain.may_fail_on(stmt)
                 && !matches!(stmt, ast::Node::TransactionStmt(_)))
             .then(|| db.snapshot());
@@ -243,12 +246,20 @@ fn apply_migration_here(
                     // What it would have done, had it run, is uncertain.
                     db.roll_back_to(&start);
                     let mut found = uncertain::Uncertain::default();
-                    symbolic::classify_statement(stmt, symbolic::acts_as_superuser(db), &mut found);
+                    symbolic::classify_statement(stmt, symbolic::Runner::of(db), &mut found);
                     do_block::record(db, &found);
                     Ok(())
                 }
                 (result, _) => result,
             };
+            // What it may have done to the schema's structure out of the
+            // analyzer's sight is an error (see `Uncertain::structural`).
+            let result = result.and_then(|()| match db.roles.uncertain.structural() {
+                Some(what) if !structural_before && !permissions::in_extension_script() => {
+                    Err(structural_error(stmt, what))
+                }
+                _ => Ok(()),
+            });
             if let Err(e) = result {
                 located = Some(locate_in_statement(sql, raw_stmt, &e));
                 tx.abort(db);
@@ -272,6 +283,54 @@ fn apply_migration_here(
         error,
         location: located.map(Box::new),
     })
+}
+
+thread_local! {
+    /// The name of the migration being applied (its file's stem), for the
+    /// `migrate accept` advice of [`structural_error`].
+    static MIGRATION_NAME: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` applying the migration file `filename`.
+pub(crate) fn with_migration_name<R>(filename: &str, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MIGRATION_NAME.with_borrow_mut(|name| *name = self.0.take());
+        }
+    }
+    let stem = std::path::Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .to_owned();
+    let _restore = Restore(MIGRATION_NAME.with_borrow_mut(|name| name.replace(stem)));
+    f()
+}
+
+/// The first words of [`structural_error`]'s message.
+pub(crate) const STRUCTURAL_ERROR: &str = "typedpg can't follow what ";
+
+/// The error of migration statement `stmt`, which runs code the analyzer
+/// couldn't follow that may change the schema's structure (`what`, see
+/// [`uncertain::Uncertain::structural`]): the analyzer models what the
+/// schema certainly is, and the code may have made it anything.
+fn structural_error(stmt: &ast::Node, what: &str) -> DdlError {
+    let code = match stmt {
+        ast::Node::DoStmt(_) => "this DO block",
+        ast::Node::CallStmt(_) => "the procedure this CALL runs",
+        _ => "the code this statement runs",
+    };
+    let name = MIGRATION_NAME
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| "<migration>".to_owned());
+    DdlError::UnsupportedDdl(format!(
+        "{STRUCTURAL_ERROR}{code} does to the schema: {what}. Rewrite it as plain statements \
+         typedpg can follow; if this migration has already run, rewrite it equivalently and \
+         record it without running it: `cargo typedpg migrate accept {name}` (`npx typedpg \
+         migrate accept {name}`)"
+    ))
 }
 
 /// A migration that failed: the error, and — when known — where in the
@@ -534,6 +593,14 @@ fn apply_statement(db: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlError>
         stored_exprs::discard_pending_reg_constants();
         return Err(e);
     }
+    // What the user code it ran without the analyzer following it may have
+    // changed: the routines it called, the triggers it fired (a `SELECT`
+    // and a `CALL` record theirs, but for the calls they ran).
+    if !matches!(stmt, ast::Node::SelectStmt(s) if s.into_clause.is_none())
+        && !matches!(stmt, ast::Node::CallStmt(_))
+    {
+        calls::record_statement(db, stmt, &[]);
+    }
     // A rename or a move writes no stored expression of its own: what it
     // rewrote (a policy's, a CHECK's names) is still bound.
     if matches!(
@@ -653,7 +720,7 @@ fn dispatch_statement(db: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlErr
         // A migration's query runs: what the planner folds is checked.
         ast::Node::SelectStmt(s) => {
             dml::check_executed(db, stmt)?;
-            session::select_side_effects(db, s)
+            session::select_side_effects(db, stmt, s)
         }
         ast::Node::InsertStmt(_)
         | ast::Node::UpdateStmt(_)

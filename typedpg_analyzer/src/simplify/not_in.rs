@@ -387,7 +387,7 @@ impl Walker<'_, '_> {
         for (l, r) in lhs.iter().zip(&rhs) {
             let l = scope.resolve(ctx, l)?;
             let r = sub_scope.resolve(ctx, r)?;
-            if ctx.catalog.row_security.contains(&l.rel) {
+            if ctx.catalog.may_have_row_security(&l.rel) {
                 return None;
             }
             // `=` must never be NULL between non-NULL operands.
@@ -608,7 +608,7 @@ fn reads_row_security(ctx: &Ctx<'_>, node: Option<&Node>) -> bool {
                 let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
                 ctx.catalog
                     .resolve_table(schema, &rv.relname)
-                    .is_some_and(|c| ctx.catalog.row_security.contains(&c.oid))
+                    .is_some_and(|c| ctx.catalog.may_have_row_security(&c.oid))
             }
             _ => false,
         })

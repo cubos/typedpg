@@ -84,33 +84,27 @@ pub(super) fn finding(node: &N, parts: &[LintUncertainty], migration: &str) -> R
     let access = parts.iter().any(|part| {
         !matches!(
             part,
-            LintUncertainty::Routines | LintUncertainty::Triggers | LintUncertainty::Settings
+            LintUncertainty::Triggers | LintUncertainty::Settings | LintUncertainty::RowSecurity
         )
     });
     let mut costs: Vec<&str> = Vec::new();
-    if parts.contains(&LintUncertainty::Catalog) {
+    if access {
         costs.push(
-            "every later query and migration is checked against a schema the database may \
-             not have, and role checks (`roles`, `sql!(role = …)`) no longer reject a query for a \
-             missing privilege",
+            "role checks (`roles`, `sql!(role = …)`) assume the most permissive outcome, so they \
+             no longer catch a missing grant or membership of these roles",
         );
-    } else {
-        if access {
-            costs.push(
-                "role checks (`roles`, `sql!(role = …)`) assume the most permissive outcome, \
-                 so they no longer catch a missing grant or membership of these roles",
-            );
-        }
-        if parts.contains(&LintUncertainty::Routines) {
-            costs
-                .push("later queries are checked against the routine definitions typedpg last saw");
-        }
-        if parts.contains(&LintUncertainty::Triggers) {
-            costs.push("typedpg keeps assuming the trigger states it last saw");
-        }
-        if parts.contains(&LintUncertainty::Settings) {
-            costs.push("current_setting() of a custom setting is unknown");
-        }
+    }
+    if parts.contains(&LintUncertainty::Triggers) {
+        costs.push("typedpg keeps assuming the trigger states it last saw");
+    }
+    if parts.contains(&LintUncertainty::Settings) {
+        costs.push("current_setting() of a custom setting is unknown");
+    }
+    if parts.contains(&LintUncertainty::RowSecurity) {
+        costs.push(
+            "role checks take row-level security as off for the tables that existed then (they \
+             no longer report a query it would reject), and nullability inference as on",
+        );
     }
     let message = format!(
         "typedpg can't follow what {} does: {what}; from here on {}",
@@ -170,9 +164,6 @@ fn help(parts: &[LintUncertainty], migration: &str) -> String {
              roles read from a table"
         ));
     }
-    if parts.contains(&LintUncertainty::Routines) {
-        ways.push("write each `CREATE OR REPLACE FUNCTION` out instead of building it".to_owned());
-    }
     let advice = if ways.is_empty() {
         "rewrite it as plain statements typedpg can follow: the GRANTs, REVOKEs, CREATE ROLEs \
          or ALTERs it runs, without a loop over rows or an EXECUTE of a computed string"
@@ -227,12 +218,10 @@ fn describe(part: &LintUncertainty) -> String {
             }
         },
         LintUncertainty::DefaultPrivileges => "default privileges may have changed".to_owned(),
-        LintUncertainty::Routines => "functions or procedures may have been redefined".to_owned(),
         LintUncertainty::Triggers => "triggers may have been enabled or disabled".to_owned(),
         LintUncertainty::Settings => "custom settings may have been set".to_owned(),
-        LintUncertainty::Catalog => {
-            "anything in the schema may have changed (it may run a statement of unknown kind)"
-                .to_owned()
+        LintUncertainty::RowSecurity => {
+            "row-level security may have been turned on or off for existing tables".to_owned()
         }
     }
 }

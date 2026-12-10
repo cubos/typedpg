@@ -99,7 +99,7 @@ pub(crate) fn fk_parent_ok(snapshot: &PgCatalog, rel: crate::oid::PgClassOid) ->
             c.relkind,
             crate::pg_catalog::RelKind::Table | crate::pg_catalog::RelKind::Partitioned
         )
-    }) && !snapshot.row_security.contains(&rel)
+    }) && !snapshot.may_have_row_security(&rel)
 }
 
 /// Whether table `child_rel` has an enforced foreign key into `parent_rel`

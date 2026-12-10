@@ -421,8 +421,6 @@ fn session_replication_role_voids_the_proof() {
     for setting in [
         "SET session_replication_role = replica; SET session_replication_role = DEFAULT;",
         "SELECT set_config('session_replication_role', 'replica', false);",
-        // set_config of a setting that isn't a constant.
-        "SELECT set_config(v.name, 'x', false) FROM (VALUES ('application_name')) v (name);",
         "PREPARE p (text) AS SELECT set_config($1, 'x', true);",
         // A routine running with it.
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql \
@@ -516,6 +514,22 @@ fn session_replication_role_voids_the_proof() {
         db.apply_sql(setting).unwrap();
         assert_kept(&db, &[sql]);
     }
+    // set_config of a setting that isn't a constant: it may be `role` or
+    // `search_path`, which the analyzer can't follow — the statement fails.
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(tables).unwrap();
+    let err = db
+        .apply_sql(
+            "SELECT set_config(v.name, 'x', false) FROM (VALUES ('application_name')) v (name);",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "typedpg can't follow what the code this statement runs does to the schema: "
+        ),
+        "{err}"
+    );
     // Code without any of the markers leaves the proof alone.
     let mut db = PgCatalog::new().unwrap();
     db.apply_sql(tables).unwrap();

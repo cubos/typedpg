@@ -57,6 +57,11 @@ pub(crate) fn suspended<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether an extension's script is running (see [`suspended`]).
+pub(crate) fn in_extension_script() -> bool {
+    SUSPENDED.with(std::cell::Cell::get) > 0
+}
+
 /// The current role, when the checks apply to it: one whose attributes the
 /// catalog knows (created by the migrations, or predefined), not a
 /// superuser, and not covered by what may differ from the catalog.

@@ -8,8 +8,13 @@
 //! the rest, what it *may* have changed ([`Uncertain`]): the privileges of
 //! the roles it may have granted to or revoked from, the memberships it may
 //! have granted or revoked, the roles it may have created, altered or
-//! dropped, the routines it may have redefined — or, when even the kind of
-//! statement is unknown, the whole catalog.
+//! dropped, owners, default privileges, settings, trigger states,
+//! row-level security switched on or off, materialized views refreshed.
+//!
+//! What it may have done to the schema's *structure* — relations, types,
+//! routines, triggers created, altered or dropped, or a statement of
+//! unknown kind — is not modelled: the migration statement that runs such
+//! code fails ([`Uncertain::structural`]).
 //!
 //! A change is recorded with when it ran ([`Stamp`]): a `GRANT` reaches only
 //! the objects and roles that existed then, never the ones created
@@ -108,6 +113,12 @@ impl Stamp {
             objects: self.objects.min(other.objects),
             roles: self.roles.min(other.roles),
         }
+    }
+
+    /// Whether a change recorded at `self` reaches nothing one recorded at
+    /// `other` doesn't.
+    fn within(self, other: Stamp) -> bool {
+        self.objects <= other.objects && self.roles <= other.roles
     }
 
     /// The later of the two: what reaches whatever either reaches.
@@ -238,11 +249,15 @@ impl MaybePrivileges {
 
     /// The same change, whatever was settled since.
     fn same_change(&self, other: &MaybePrivileges) -> bool {
+        self.same_kind(other) && self.stamp == other.stamp
+    }
+
+    /// The same change, whenever it was recorded.
+    fn same_kind(&self, other: &MaybePrivileges) -> bool {
         self.grantees == other.grantees
             && self.later_objects == other.later_objects
             && self.by_owner == other.by_owner
             && self.public == other.public
-            && self.stamp == other.stamp
     }
 
     fn reaches_object(&self, object: Option<u32>) -> bool {
@@ -307,10 +322,14 @@ impl MaybeMemberships {
 
     /// The same change, whatever was settled since.
     fn same_change(&self, other: &MaybeMemberships) -> bool {
+        self.same_kind(other) && self.stamp == other.stamp
+    }
+
+    /// The same change, whenever it was recorded.
+    fn same_kind(&self, other: &MaybeMemberships) -> bool {
         self.roles == other.roles
             && self.members == other.members
             && self.by_bootstrap == other.by_bootstrap
-            && self.stamp == other.stamp
     }
 
     /// Whether the change may have made `member` a member of `role`: both
@@ -324,12 +343,60 @@ impl MaybeMemberships {
     }
 }
 
-/// Add `entry` to `list`, unless the same change is there already (with
-/// what was settled since: that still holds).
-fn push_change<T: Clone>(list: &mut Vec<T>, entry: &T, same: impl Fn(&T, &T) -> bool) {
-    if !list.iter().any(|e| same(e, entry)) {
-        list.push(entry.clone());
+/// An uncertain change, as [`push_change`] compares them.
+trait Change: Clone {
+    fn same_change(&self, other: &Self) -> bool;
+    fn same_kind(&self, other: &Self) -> bool;
+    fn stamp(&self) -> Stamp;
+    fn unsettled(&self) -> bool;
+}
+
+impl Change for MaybePrivileges {
+    fn same_change(&self, other: &Self) -> bool {
+        MaybePrivileges::same_change(self, other)
     }
+    fn same_kind(&self, other: &Self) -> bool {
+        MaybePrivileges::same_kind(self, other)
+    }
+    fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+    fn unsettled(&self) -> bool {
+        self.settled.is_empty()
+    }
+}
+
+impl Change for MaybeMemberships {
+    fn same_change(&self, other: &Self) -> bool {
+        MaybeMemberships::same_change(self, other)
+    }
+    fn same_kind(&self, other: &Self) -> bool {
+        MaybeMemberships::same_kind(self, other)
+    }
+    fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+    fn unsettled(&self) -> bool {
+        self.settled.is_empty()
+    }
+}
+
+/// Add `entry` to `list`, unless the same change is there already (with
+/// what was settled since: that still holds), or one that reaches all it
+/// does: the same kind of change, recorded later, nothing settled since.
+/// An entry `entry` reaches all of goes (a change an event trigger records
+/// on every DDL statement keeps one entry).
+fn push_change<T: Change>(list: &mut Vec<T>, entry: &T) {
+    if list.iter().any(|e| {
+        e.same_change(entry)
+            || (e.unsettled() && e.same_kind(entry) && entry.stamp().within(e.stamp()))
+    }) {
+        return;
+    }
+    if entry.unsettled() {
+        list.retain(|e| !(e.same_kind(entry) && e.stamp().within(entry.stamp())));
+    }
+    list.push(entry.clone());
 }
 
 /// What code the analyzer couldn't follow may have changed. Empty when the
@@ -364,7 +431,8 @@ pub(crate) struct Uncertain {
     /// The default privileges (`pg_default_acl`) may differ.
     pub(crate) default_acls: bool,
     /// Existing routines may have been redefined (`CREATE OR REPLACE` of a
-    /// definition the analyzer can't see).
+    /// definition the analyzer can't see). Structural: a migration
+    /// statement that leaves it set fails (see [`Uncertain::structural`]).
     pub(crate) routines: bool,
     /// Triggers may have been enabled or disabled (`tgenabled`), but for
     /// the foreign keys' own.
@@ -372,13 +440,42 @@ pub(crate) struct Uncertain {
     /// Custom settings (`prefix.name`) may hold values the analyzer doesn't
     /// know: a `set_config` or `SET` of one may have run.
     pub(crate) settings: bool,
-    /// Anything may differ: a statement of unknown kind may have run.
+    /// Row-level security (`relrowsecurity`, `relforcerowsecurity`) may
+    /// have been turned on or off for the tables that existed then (an
+    /// `ALTER TABLE … ENABLE ROW LEVEL SECURITY` of a table it doesn't
+    /// know): `None` when certain.
+    pub(crate) row_security: Option<Stamp>,
+    /// Materialized views may have been refreshed (populated, or emptied
+    /// `WITH NO DATA`).
+    pub(crate) matviews: bool,
+    /// Anything may differ: a statement that changes the schema's
+    /// structure (creates, alters or drops relations, types, routines,
+    /// triggers…), or one of unknown kind, may have run. Structural: a
+    /// migration statement that leaves it set fails (see
+    /// [`Uncertain::structural`]).
     pub(crate) catalog: bool,
 }
 
 impl Uncertain {
     pub(crate) fn is_empty(&self) -> bool {
         *self == Uncertain::default()
+    }
+
+    /// What code the analyzer couldn't follow may have done to the schema's
+    /// structure, as the migration's error says it (`None` when nothing):
+    /// the analyzer doesn't model such changes — a migration statement
+    /// that may make them fails instead (see `ddl::apply_migration`).
+    pub(crate) fn structural(&self) -> Option<&'static str> {
+        if self.catalog {
+            Some(
+                "it may create, alter or drop tables, types, routines, triggers or other \
+                 objects, or run statements of a kind typedpg can't tell",
+            )
+        } else if self.routines {
+            Some("it may redefine existing functions or procedures")
+        } else {
+            None
+        }
     }
 
     /// Whether what a privilege check reads may differ from the catalog:
@@ -391,7 +488,17 @@ impl Uncertain {
             || !self.roles.is_empty()
             || !self.owners.is_empty()
             || self.default_acls
+            || self.row_security.is_some()
             || self.catalog
+    }
+
+    /// Whether row-level security may be on or off for relation `relid`
+    /// against what the catalog records.
+    pub(crate) fn row_security_may_differ(&self, relid: u32) -> bool {
+        self.catalog
+            || self
+                .row_security
+                .is_some_and(|stamp| stamp.object_existed(Some(relid)))
     }
 
     /// Record that the changes `self` holds ran by `stamp` (see [`Stamp`]):
@@ -416,36 +523,23 @@ impl Uncertain {
                 scope.stamp = scope.stamp.min(stamp);
             }
         }
+        if let Some(own) = &mut self.row_security {
+            *own = own.min(stamp);
+        }
     }
 
     pub(crate) fn merge(&mut self, other: &Uncertain) {
         for entry in &other.gained_privileges {
-            push_change(
-                &mut self.gained_privileges,
-                entry,
-                MaybePrivileges::same_change,
-            );
+            push_change(&mut self.gained_privileges, entry);
         }
         for entry in &other.lost_privileges {
-            push_change(
-                &mut self.lost_privileges,
-                entry,
-                MaybePrivileges::same_change,
-            );
+            push_change(&mut self.lost_privileges, entry);
         }
         for entry in &other.gained_memberships {
-            push_change(
-                &mut self.gained_memberships,
-                entry,
-                MaybeMemberships::same_change,
-            );
+            push_change(&mut self.gained_memberships, entry);
         }
         for entry in &other.lost_memberships {
-            push_change(
-                &mut self.lost_memberships,
-                entry,
-                MaybeMemberships::same_change,
-            );
+            push_change(&mut self.lost_memberships, entry);
         }
         self.roles.merge(&other.roles);
         self.owner_inherited
@@ -456,6 +550,12 @@ impl Uncertain {
         self.routines |= other.routines;
         self.triggers |= other.triggers;
         self.settings |= other.settings;
+
+        self.row_security = match (self.row_security, other.row_security) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.matviews |= other.matviews;
         self.catalog |= other.catalog;
     }
 
@@ -469,18 +569,10 @@ impl Uncertain {
                 by_owner: false,
                 ..entry.clone()
             };
-            push_change(
-                &mut self.gained_privileges,
-                &entry,
-                MaybePrivileges::same_change,
-            );
+            push_change(&mut self.gained_privileges, &entry);
         }
         for entry in &gained {
-            push_change(
-                &mut self.lost_privileges,
-                entry,
-                MaybePrivileges::same_change,
-            );
+            push_change(&mut self.lost_privileges, entry);
         }
         let gained = self.gained_memberships.clone();
         for entry in &self.lost_memberships.clone() {
@@ -488,18 +580,10 @@ impl Uncertain {
                 by_bootstrap: false,
                 ..entry.clone()
             };
-            push_change(
-                &mut self.gained_memberships,
-                &entry,
-                MaybeMemberships::same_change,
-            );
+            push_change(&mut self.gained_memberships, &entry);
         }
         for entry in &gained {
-            push_change(
-                &mut self.lost_memberships,
-                entry,
-                MaybeMemberships::same_change,
-            );
+            push_change(&mut self.lost_memberships, entry);
         }
     }
 

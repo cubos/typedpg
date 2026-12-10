@@ -469,7 +469,6 @@ fn third_party_postgis_updates_through_pseudo_versions() {
         "CREATE EXTENSION postgis;
          ALTER EXTENSION postgis UPDATE TO 'ANY';
          ALTER EXTENSION postgis UPDATE;",
-        "CREATE EXTENSION postgis; SELECT postgis_extensions_upgrade();",
     ] {
         let db = build(&[("0001.sql", migration)]);
         assert!(
@@ -482,4 +481,20 @@ fn third_party_postgis_updates_through_pseudo_versions() {
             "{migration}"
         );
     }
+    // `postgis_extensions_upgrade()` updates the extensions it finds
+    // available (a loop over `pg_available_extensions`): which, and to
+    // what, the analyzer can't tell — the statement fails.
+    let mut db = PgCatalog::new().unwrap();
+    db.skip_pg_sanity();
+    db.apply_sql("CREATE EXTENSION postgis;").unwrap();
+    let err = db
+        .apply_sql("SELECT postgis_extensions_upgrade();")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "typedpg can't follow what the code this statement runs does to the schema: "
+        ),
+        "{err}"
+    );
 }

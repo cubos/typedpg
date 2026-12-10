@@ -931,7 +931,7 @@ pub(crate) fn removable_scan(
                     .resolve_table(schema, &rv.relname)
                     .is_some_and(|c| {
                         c.relkind == crate::pg_catalog::RelKind::Table
-                            && !snapshot.row_security.contains(&c.oid)
+                            && !snapshot.may_have_row_security(&c.oid)
                     })
         }
         _ => false,

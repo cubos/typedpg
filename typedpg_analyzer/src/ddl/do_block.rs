@@ -40,7 +40,9 @@
 //! a `LANGUAGE sql` body statement by statement, through the migration's
 //! own interpreter, a query reading the arguments analyzed with them as
 //! parameters. Bodies in other languages, or run under `SECURITY DEFINER`
-//! or `SET` clauses, are not followed.
+//! or `SET` clauses, are not followed: what they may change is recorded
+//! ([`super::calls`]), as for the routines a statement or an expression
+//! calls without the analyzer running them, and the triggers it fires.
 //!
 //! A migration's `SELECT f(...)` (or a body's `PERFORM f(...)`) of a
 //! PL/pgSQL function runs its body too ([`select_call`]), its arguments the
@@ -119,6 +121,10 @@ struct Run {
     scope: Vec<i32>,
     /// The value a function's `RETURN expr` certainly returned.
     returned: Option<Val>,
+    /// Whether the role the body runs as is certainly a superuser, when
+    /// it isn't the session's current one (a body whose effects are only
+    /// collected, see [`plpgsql_effects`]).
+    superuser: Option<bool>,
 }
 
 thread_local! {
@@ -155,7 +161,7 @@ impl Drop for Pending {
 }
 
 /// Record that the running body may have changed `found`, now.
-fn note(interp: &mut PgCatalog, found: &Uncertain) {
+pub(crate) fn note(interp: &mut PgCatalog, found: &Uncertain) {
     if found.is_empty() {
         return;
     }
@@ -341,6 +347,7 @@ fn run_do_block(
         may_raise: false,
         scope: Vec::new(),
         returned: None,
+        superuser: None,
     };
     // The block's RETURN ends the block, not its caller.
     Ok(match run.block(interp, action)? {
@@ -417,6 +424,63 @@ fn type_name(datatype: &plpgsql::Type) -> String {
 /// The SQL text of a `PLpgSQL_expr`.
 fn expr_query(expr: Option<&plpgsql::Expr>) -> Option<&str> {
     expr.map(|e| e.query.as_str())
+}
+
+/// The SQL texts of the expressions and queries statement `stmt` evaluates
+/// itself (not those of the statements nested in it).
+fn own_expressions(stmt: &Stmt) -> Vec<&str> {
+    let mut exprs: Vec<Option<&plpgsql::Expr>> = Vec::new();
+    match stmt {
+        Stmt::Assign(s) => exprs.push(s.expr.as_ref()),
+        Stmt::If(s) => {
+            exprs.push(s.cond.as_ref());
+            exprs.extend(s.elsif_list.iter().map(|e| e.cond.as_ref()));
+        }
+        Stmt::Case(s) => {
+            exprs.push(s.t_expr.as_ref());
+            exprs.extend(s.case_when_list.iter().map(|w| w.expr.as_ref()));
+        }
+        Stmt::While(s) => exprs.push(s.cond.as_ref()),
+        Stmt::Fori(s) => exprs.extend([s.lower.as_ref(), s.upper.as_ref(), s.step.as_ref()]),
+        Stmt::Fors(s) => exprs.push(s.query.as_ref()),
+        Stmt::Forc(s) => exprs.push(s.argquery.as_ref()),
+        Stmt::ForeachA(s) => exprs.push(s.expr.as_ref()),
+        Stmt::Exit(s) => exprs.push(s.cond.as_ref()),
+        Stmt::Return(s) => exprs.push(s.expr.as_ref()),
+        Stmt::ReturnNext(s) => exprs.push(s.expr.as_ref()),
+        Stmt::ReturnQuery(s) => {
+            exprs.extend([s.query.as_ref(), s.dynquery.as_ref()]);
+            exprs.extend(s.params.iter().map(Some));
+        }
+        Stmt::Raise(s) => {
+            exprs.extend(s.params.iter().map(Some));
+            exprs.extend(s.options.iter().map(|o| o.expr.as_ref()));
+        }
+        Stmt::Assert(s) => exprs.extend([s.cond.as_ref(), s.message.as_ref()]),
+        Stmt::Execsql(s) => exprs.push(s.sqlstmt.as_ref()),
+        Stmt::Dynexecute(s) => {
+            exprs.push(s.query.as_ref());
+            exprs.extend(s.params.iter().map(Some));
+        }
+        Stmt::Dynfors(s) => {
+            exprs.push(s.query.as_ref());
+            exprs.extend(s.params.iter().map(Some));
+        }
+        Stmt::Open(s) => {
+            exprs.extend([s.argquery.as_ref(), s.query.as_ref(), s.dynquery.as_ref()]);
+            exprs.extend(s.params.iter().map(Some));
+        }
+        Stmt::Fetch(s) => exprs.push(s.expr.as_ref()),
+        Stmt::Perform(s) => exprs.push(s.expr.as_ref()),
+        Stmt::Call(s) => exprs.push(s.expr.as_ref()),
+        Stmt::Block(_)
+        | Stmt::Loop(_)
+        | Stmt::Getdiag(_)
+        | Stmt::Close(_)
+        | Stmt::Commit(_)
+        | Stmt::Rollback(_) => {}
+    }
+    exprs.into_iter().filter_map(expr_query).collect()
 }
 
 /// The value of a constant expression: `Some(Some(text))` for a literal
@@ -870,6 +934,16 @@ impl Run {
 
     /// Run one statement.
     fn statement(&mut self, interp: &mut PgCatalog, stmt: &Stmt) -> Result<Flow, DdlError> {
+        // The routines its own expressions call run (a SQL statement's
+        // are recorded as it is applied, a CALL's as it runs).
+        if !matches!(
+            stmt,
+            Stmt::Block(_) | Stmt::Execsql(_) | Stmt::Perform(_) | Stmt::Call(_)
+        ) {
+            let mut found = Uncertain::default();
+            self.expression_calls(interp, stmt, &mut found);
+            note(interp, &found);
+        }
         match stmt {
             Stmt::Block(block) => self.block(interp, block),
             Stmt::Execsql(s) => {
@@ -1218,6 +1292,9 @@ impl Run {
             .filter(|handlers| !handlers.is_empty());
         let mark = self.scope.len();
         self.scope.extend(&block.initvarnos);
+        let mut found = Uncertain::default();
+        self.default_calls(interp, block, &mut found);
+        note(interp, &found);
         let flow = match handlers {
             None => self
                 .initialize(interp, block)
@@ -1411,41 +1488,16 @@ impl Run {
     /// `found`. Nothing is run. Values merge where paths do: after a
     /// branch, and around a loop's body (see [`Self::taint_loop`]).
     fn taint(&mut self, interp: &PgCatalog, stmt: &Stmt, found: &mut Uncertain) {
+        // The routines its own expressions call (a SQL statement's are
+        // found as it is classified).
+        if !matches!(
+            stmt,
+            Stmt::Execsql(_) | Stmt::Perform(_) | Stmt::Call(_) | Stmt::Block(_)
+        ) {
+            self.expression_calls(interp, stmt, found);
+        }
         match stmt {
-            Stmt::Block(b) => {
-                let mark = self.scope.len();
-                self.scope.extend(&b.initvarnos);
-                for &varno in &b.initvarnos {
-                    let value = self
-                        .variable_mut(varno)
-                        .and_then(|v| v.default.clone())
-                        .map_or(Val::known(None), |d| symbolic::eval(self, &d));
-                    if let Some(v) = self.variable_mut(varno) {
-                        v.value = value;
-                        v.record = None;
-                    }
-                }
-                let entry = self.clone();
-                for stmt in &b.body {
-                    self.taint(interp, stmt, found);
-                }
-                if let Some(exceptions) = &b.exceptions {
-                    for varno in [exceptions.sqlstate_varno, exceptions.sqlerrm_varno] {
-                        self.forget_targets(Some(varno));
-                    }
-                    // A handler may run after any part of the body.
-                    self.join_from(&entry);
-                    let from = self.clone();
-                    for handler in &exceptions.exc_list {
-                        let mut walk = from.clone();
-                        for stmt in &handler.action {
-                            walk.taint(interp, stmt, found);
-                        }
-                        self.join_from(&walk);
-                    }
-                }
-                self.scope.truncate(mark);
-            }
+            Stmt::Block(b) => self.taint_block(interp, b, found),
             Stmt::Assign(s) => {
                 let name = self
                     .variable_mut(s.varno)
@@ -1566,7 +1618,7 @@ impl Run {
             }
             Stmt::Execsql(s) => {
                 if let Some(query) = expr_query(s.sqlstmt.as_ref()) {
-                    symbolic::classify_sql(query, symbolic::acts_as_superuser(interp), found);
+                    symbolic::classify_sql(query, self.runner(interp), found);
                 }
                 if s.into {
                     self.forget_targets(s.target);
@@ -1575,7 +1627,7 @@ impl Run {
             Stmt::Dynexecute(s) => {
                 let value =
                     expr_query(s.query.as_ref()).map_or_else(Val::any, |q| symbolic::eval(self, q));
-                symbolic::classify_dynamic(&value, symbolic::acts_as_superuser(interp), found);
+                symbolic::classify_dynamic(&value, self.runner(interp), found);
                 if s.into {
                     self.forget_targets(s.target);
                 }
@@ -1587,13 +1639,17 @@ impl Run {
             }
             Stmt::Fetch(s) => self.forget_targets(s.target),
             Stmt::Call(s) => {
-                // A procedure's body or a nested block isn't followed here.
-                found.catalog = true;
+                // What the procedure's body may do (a nested block's isn't
+                // followed here: it may do anything).
+                match expr_query(s.expr.as_ref()) {
+                    Some(query) => symbolic::classify_sql(query, self.runner(interp), found),
+                    None => found.catalog = true,
+                }
                 self.forget_targets(s.target);
             }
             Stmt::Perform(s) => {
                 if let Some(query) = expr_query(s.expr.as_ref()) {
-                    symbolic::classify_sql(query, symbolic::acts_as_superuser(interp), found);
+                    symbolic::classify_sql(query, self.runner(interp), found);
                 }
             }
             Stmt::Exit(_)
@@ -1606,6 +1662,79 @@ impl Run {
             | Stmt::Close(_)
             | Stmt::Commit(_)
             | Stmt::Rollback(_) => {}
+        }
+    }
+
+    /// [`Self::taint`] of a block: its variables get their defaults, then
+    /// its body and handlers may run.
+    fn taint_block(&mut self, interp: &PgCatalog, b: &plpgsql::StmtBlock, found: &mut Uncertain) {
+        let mark = self.scope.len();
+        self.scope.extend(&b.initvarnos);
+        self.default_calls(interp, b, found);
+        for &varno in &b.initvarnos {
+            let value = self
+                .variable_mut(varno)
+                .and_then(|v| v.default.clone())
+                .map_or(Val::known(None), |d| symbolic::eval(self, &d));
+            if let Some(v) = self.variable_mut(varno) {
+                v.value = value;
+                v.record = None;
+            }
+        }
+        let entry = self.clone();
+        for stmt in &b.body {
+            self.taint(interp, stmt, found);
+        }
+        if let Some(exceptions) = &b.exceptions {
+            for varno in [exceptions.sqlstate_varno, exceptions.sqlerrm_varno] {
+                self.forget_targets(Some(varno));
+            }
+            // A handler may run after any part of the body.
+            self.join_from(&entry);
+            let from = self.clone();
+            for handler in &exceptions.exc_list {
+                let mut walk = from.clone();
+                for stmt in &handler.action {
+                    walk.taint(interp, stmt, found);
+                }
+                self.join_from(&walk);
+            }
+        }
+        self.scope.truncate(mark);
+    }
+
+    /// Who the body's statements run as (see [`symbolic::Runner`]).
+    fn runner<'a>(&self, interp: &'a PgCatalog) -> symbolic::Runner<'a> {
+        symbolic::Runner {
+            superuser: self
+                .superuser
+                .unwrap_or_else(|| symbolic::acts_as_superuser(interp)),
+            catalog: Some(interp),
+        }
+    }
+
+    /// What the routines the expressions of statement `stmt` call may
+    /// change (see [`super::calls`]): its own expressions, not its nested
+    /// statements'. PG evaluates them; the analyzer doesn't run the
+    /// routines (a value it computes runs one on a copy of the catalog).
+    fn expression_calls(&self, interp: &PgCatalog, stmt: &Stmt, found: &mut Uncertain) {
+        let superuser = self.runner(interp).superuser;
+        for text in own_expressions(stmt) {
+            super::calls::text_calls(interp, text, superuser, found);
+        }
+    }
+
+    /// What the routines block `b`'s variables' defaults call may change.
+    fn default_calls(&self, interp: &PgCatalog, b: &plpgsql::StmtBlock, found: &mut Uncertain) {
+        let superuser = self.runner(interp).superuser;
+        for &varno in &b.initvarnos {
+            let default = usize::try_from(varno)
+                .ok()
+                .and_then(|i| self.variables.get(i))
+                .and_then(|v| v.default.as_deref());
+            if let Some(default) = default {
+                super::calls::text_calls(interp, default, superuser, found);
+            }
         }
     }
 
@@ -1753,10 +1882,12 @@ enum Body {
 pub(crate) fn call(interp: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlError> {
     super::dml::check_executed(interp, stmt)?;
     let Some((proc, body)) = procedure_body(interp, stmt) else {
+        call_not_run(interp, stmt);
         return Ok(());
     };
     let atomic = interp.in_transaction_block;
     let pending = Pending::enter();
+    record_arguments(interp, stmt);
     run_body(interp, &proc, &body, atomic)?;
     let found = pending.finish();
     record(interp, &found);
@@ -1764,14 +1895,41 @@ pub(crate) fn call(interp: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlEr
 }
 
 /// A `CALL` inside a running body (a PL/pgSQL `CALL`, a SQL body's
-/// statement): checked, then run. A procedure the analyzer can't run is
-/// taken to change nothing, as a top-level [`call`] of it is.
+/// statement): checked, then run. What a procedure the analyzer can't run
+/// may change is recorded instead (see [`call_not_run`]).
 fn run_call(interp: &mut PgCatalog, stmt: &ast::Node, atomic: bool) -> Result<Flow, DdlError> {
     super::dml::check_executed(interp, stmt)?;
     match procedure_body(interp, stmt) {
-        Some((proc, body)) => run_body(interp, &proc, &body, atomic),
+        Some((proc, body)) => {
+            record_arguments(interp, stmt);
+            run_body(interp, &proc, &body, atomic)
+        }
+        None if call_not_run(interp, stmt) => Ok(Flow::Unknown),
         None => Ok(Flow::Done),
     }
+}
+
+/// A `CALL` of a procedure the analyzer doesn't run (`SECURITY DEFINER`, a
+/// `SET` clause, a body in another language): what it and the routines its
+/// arguments call may change is recorded (see [`super::calls`]). Whether
+/// anything was.
+fn call_not_run(interp: &mut PgCatalog, stmt: &ast::Node) -> bool {
+    super::calls::record_statement(interp, stmt, &[])
+}
+
+/// What the routines the arguments of `CALL` statement `stmt` call may
+/// change, its procedure being run.
+fn record_arguments(interp: &mut PgCatalog, stmt: &ast::Node) {
+    let ast::Node::CallStmt(call) = stmt else {
+        return;
+    };
+    let ran: Vec<*const ast::FuncCall> = call
+        .funccall
+        .as_deref()
+        .map(std::ptr::from_ref)
+        .into_iter()
+        .collect();
+    super::calls::record_statement(interp, stmt, &ran);
 }
 
 /// The procedure `stmt` calls and its body, when the analyzer can run it: a
@@ -1862,6 +2020,7 @@ fn run_plpgsql_routine(
         may_raise: false,
         scope: Vec::new(),
         returned: None,
+        superuser: None,
     };
     for (i, &varno) in function.fn_argvarnos.iter().enumerate() {
         if let Some(v) = usize::try_from(varno)
@@ -1985,10 +2144,11 @@ fn call_arguments(interp: &PgCatalog, call: &ast::FuncCall) -> Vec<Val> {
 /// its body runs as a procedure's does ([`call`]), atomically, under its
 /// `SET search_path`, its arguments the values the call passes, as far as
 /// the analyzer knows them (pgmq's `SELECT pgmq.create('orders')` creates
-/// the queue's tables).
-pub(crate) fn select_call(interp: &mut PgCatalog, call: &ast::FuncCall) -> Result<(), DdlError> {
+/// the queue's tables). Whether the body ran (not when the analyzer can't
+/// run it).
+pub(crate) fn select_call(interp: &mut PgCatalog, call: &ast::FuncCall) -> Result<bool, DdlError> {
     let Some((proc, create_sql, search_path)) = plpgsql_function(interp, call) else {
-        return Ok(());
+        return Ok(false);
     };
     let args = call_arguments(interp, call);
     let pending = (!running_body()).then(Pending::enter);
@@ -2007,7 +2167,44 @@ pub(crate) fn select_call(interp: &mut PgCatalog, call: &ast::FuncCall) -> Resul
         let found = pending.finish();
         record(interp, &found);
     }
-    result
+    result.map(|()| true)
+}
+
+/// What calling a PL/pgSQL routine whose `CREATE` statement is
+/// `create_sql` may change, its arguments and every value it reads unknown,
+/// run as a certain superuser when `superuser` (see
+/// [`super::calls::routine_effects`]): every statement of its body may
+/// run. A body that doesn't compile may change anything.
+pub(crate) fn plpgsql_effects(
+    interp: &PgCatalog,
+    create_sql: &str,
+    superuser: bool,
+    found: &mut Uncertain,
+) {
+    let Ok(parsed) = typedpg_pg_query::parse_plpgsql_with_catalog(create_sql, interp) else {
+        found.catalog = true;
+        return;
+    };
+    let Some(function) = parsed.first() else {
+        found.catalog = true;
+        return;
+    };
+    let Some(action) = &function.action else {
+        return;
+    };
+    let mut run = Run {
+        variables: variables(function),
+        atomic: true,
+        arguments: true,
+        may_raise: false,
+        scope: Vec::new(),
+        returned: None,
+        superuser: Some(superuser),
+    };
+    for variable in &mut run.variables {
+        variable.value = Val::any();
+    }
+    run.taint_block(interp, action, found);
 }
 
 /// The value `call` of a PL/pgSQL function the migrations created returns
@@ -2096,6 +2293,7 @@ pub(crate) fn trigger_body_outcome(
             may_raise: false,
             scope: Vec::new(),
             returned: None,
+            superuser: None,
         };
         for variable in &mut run.variables {
             variable.value = Val::any();
@@ -2164,7 +2362,7 @@ fn run_sql_body(interp: &mut PgCatalog, proc: &PgProc, text: &str) -> Result<Flo
         })?;
         if ran.is_none() {
             let mut found = Uncertain::default();
-            symbolic::classify_statement(stmt, symbolic::acts_as_superuser(interp), &mut found);
+            symbolic::classify_statement(stmt, symbolic::Runner::of(interp), &mut found);
             note(interp, &found);
             uncertain = true;
         }
@@ -2202,11 +2400,12 @@ fn sql_body_statement(
         // would with any arguments.
         if !is_query(stmt) || params.polymorphic {
             let mut found = Uncertain::default();
-            symbolic::classify_statement(stmt, symbolic::acts_as_superuser(interp), &mut found);
+            symbolic::classify_statement(stmt, symbolic::Runner::of(interp), &mut found);
             note(interp, &found);
             return Ok(Flow::Unknown);
         }
         super::dml::verdict(params.check_executed(interp, stmt))?;
+        super::calls::record_statement(interp, stmt, &[]);
         return Ok(Flow::Done);
     }
     match stmt {
@@ -2235,10 +2434,15 @@ fn run_atomic_body(
     body: &AtomicBody,
 ) -> Result<Flow, DdlError> {
     let params = Params::of(interp, proc);
+    // What the routines its queries call, the triggers they fire, may
+    // change: whichever of them runs.
+    for stmt in &body.statements {
+        super::calls::record_statement(interp, stmt, &[]);
+    }
     for stmt in &body.statements {
         if !is_query(stmt) || (params.polymorphic && params.read_by(stmt)) {
             let mut found = Uncertain::default();
-            symbolic::classify_statement(stmt, symbolic::acts_as_superuser(interp), &mut found);
+            symbolic::classify_statement(stmt, symbolic::Runner::of(interp), &mut found);
             note(interp, &found);
             return Ok(Flow::Unknown);
         }

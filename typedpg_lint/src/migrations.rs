@@ -3079,6 +3079,7 @@ impl MigrationLinter<'_> {
             .filter(|class| {
                 matches!(class.relkind, RelKind::Table | RelKind::Partitioned)
                     && catalog.lint_relation_has_row_security(class.oid)
+                    && !catalog.lint_relation_row_security_uncertain(class.oid)
                     && catalog.lint_relation_policies(class.oid).is_empty()
             })
             .collect();
@@ -8545,27 +8546,207 @@ $$;
     }
 
     #[test]
-    fn uncertain_schema_change_reports_a_procedure_running_unknown_statements() {
-        let found = groups(
-            MigrationLint::All,
-            "CREATE PROCEDURE run_all() LANGUAGE plpgsql AS $$
-             DECLARE
-               m record;
-             BEGIN
-               FOR m IN SELECT db_role FROM machines LOOP
-                 EXECUTE m.db_role;
-               END LOOP;
-             END
-             $$;
-             CALL run_all();",
-        );
-        assert_eq!(found.len(), 1, "{found:#?}");
-        assert!(
-            found[0].finding.message.starts_with(
-                "typedpg can't follow what the procedure this CALL runs does: anything in the \
-                 schema may have changed"
+    fn code_that_may_change_the_schemas_structure_fails_the_lint() {
+        // Statements of a kind it can't tell: not a finding, the migration
+        // fails (as `cargo typedpg` / `sql!` do).
+        let files: Vec<MigrationFile> = [
+            ("migrations/0001_init.sql", GROUPS_INIT),
+            (
+                "migrations/0002_groups.sql",
+                "CREATE PROCEDURE run_all() LANGUAGE plpgsql AS $$
+                 DECLARE
+                   m record;
+                 BEGIN
+                   FOR m IN SELECT db_role FROM machines LOOP
+                     EXECUTE m.db_role;
+                   END LOOP;
+                 END
+                 $$;
+                 CALL run_all();",
             ),
-            "{found:#?}"
+        ]
+        .into_iter()
+        .map(|(path, sql)| MigrationFile {
+            path: path.to_owned(),
+            sql: sql.to_owned(),
+            lint: MigrationLint::All,
+        })
+        .collect();
+        let Err(err) = lint_migrations(&files, true, &LintOptions::default()) else {
+            panic!("the migration must fail");
+        };
+        let err = err.to_string();
+        assert!(
+            err.starts_with(
+                "typedpg can't follow what the procedure this CALL runs does to the schema: it \
+                 may create, alter or drop tables, types, routines, triggers or other objects, \
+                 or run statements of a kind typedpg can't tell. Rewrite it as plain statements \
+                 typedpg can follow; if this migration has already run, rewrite it equivalently \
+                 and record it without running it: `cargo typedpg migrate accept 0002_groups` \
+                 (`npx typedpg migrate accept 0002_groups`)"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn uncertain_schema_change_reports_code_run_per_row_or_out_of_sight() {
+        // Each migration grants to `app` through code the analyzer doesn't
+        // run: a function called per row, one performed in a loop over
+        // rows, a SECURITY DEFINER one, a trigger a write fires, an event
+        // trigger a DDL statement fires. The statement running it is
+        // reported.
+        const GRANT: &str = "EXECUTE format('GRANT SELECT ON %s TO app', 'machines');";
+        let function = |options: &str| {
+            format!(
+                "CREATE ROLE app NOLOGIN;
+                 CREATE FUNCTION grant_to(name text) RETURNS void LANGUAGE plpgsql {options}
+                 AS $$ BEGIN {GRANT} END $$;"
+            )
+        };
+        let cases = [
+            (
+                format!("{}\nSELECT grant_to(db_role) FROM machines;", function("")),
+                "SELECT grant_to(db_role) FROM machines",
+            ),
+            (
+                format!(
+                    "{}\nDO $$
+                     DECLARE m record;
+                     BEGIN
+                       FOR m IN SELECT db_role FROM machines LOOP
+                         PERFORM grant_to(m.db_role);
+                       END LOOP;
+                     END $$;",
+                    function("")
+                ),
+                "DO $$",
+            ),
+            (
+                format!(
+                    "{}\nSELECT grant_to('x');",
+                    function("SECURITY DEFINER SET search_path = public")
+                ),
+                "SELECT grant_to('x')",
+            ),
+            (
+                format!(
+                    "CREATE ROLE app NOLOGIN;
+                     CREATE FUNCTION on_insert() RETURNS trigger LANGUAGE plpgsql
+                     AS $$ BEGIN {GRANT} RETURN NEW; END $$;
+                     CREATE TRIGGER grant_on_insert AFTER INSERT ON machines
+                       FOR EACH ROW EXECUTE FUNCTION on_insert();
+                     INSERT INTO machines VALUES ('reader');"
+                ),
+                "INSERT INTO machines VALUES ('reader')",
+            ),
+            (
+                format!(
+                    "CREATE ROLE app NOLOGIN;
+                     CREATE FUNCTION on_ddl() RETURNS event_trigger LANGUAGE plpgsql
+                     AS $$ BEGIN {GRANT} END $$;
+                     CREATE EVENT TRIGGER grant_on_ddl ON ddl_command_end
+                       EXECUTE FUNCTION on_ddl();
+                     CREATE TABLE hits (id int);"
+                ),
+                "CREATE TABLE hits (id int)",
+            ),
+        ];
+        for (sql, statement) in &cases {
+            let found = groups(MigrationLint::All, sql);
+            assert_eq!(found.len(), 1, "{sql}: {found:#?}");
+            assert!(
+                sql[found[0].finding.span.clone()].starts_with(statement),
+                "{sql}: {found:#?}"
+            );
+            assert!(
+                found[0]
+                    .finding
+                    .message
+                    .contains(": app may have been granted privileges;"),
+                "{found:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_schema_change_reports_code_a_statement_reaches_indirectly() {
+        // An aggregate's transition function, a column default.
+        const FUNCTION: &str = "CREATE ROLE app NOLOGIN;
+            CREATE FUNCTION grant_to(n text) RETURNS text LANGUAGE plpgsql AS $$
+            BEGIN EXECUTE format('GRANT SELECT ON machines TO %I', n); RETURN n; END $$;";
+        let cases = [
+            (
+                format!(
+                    "{FUNCTION}
+                     CREATE FUNCTION sf(s text, n text) RETURNS text LANGUAGE sql
+                       AS $$ SELECT grant_to(n) $$;
+                     CREATE AGGREGATE agg(text) (sfunc = sf, stype = text);
+                     SELECT agg(db_role) FROM machines;"
+                ),
+                "SELECT agg(db_role) FROM machines",
+            ),
+            (
+                format!(
+                    "{FUNCTION}
+                     CREATE TABLE log (n text, d text DEFAULT grant_to('app'));
+                     INSERT INTO log (n) SELECT db_role FROM machines;"
+                ),
+                "INSERT INTO log (n) SELECT db_role FROM machines",
+            ),
+        ];
+        for (sql, statement) in &cases {
+            let found = groups(MigrationLint::All, sql);
+            assert_eq!(found.len(), 1, "{sql}: {found:#?}");
+            assert!(
+                sql[found[0].finding.span.clone()].starts_with(statement),
+                "{sql}: {found:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_schema_change_ignores_benign_code_run_out_of_sight() {
+        // A trigger refreshing a materialized view or truncating a staging
+        // table, `ON COMMIT DROP` temporary tables created per row, a DELETE
+        // trigger an INSERT doesn't fire: nothing reaches the role checks.
+        // An event trigger enabling row-level security reports only that.
+        let sql = "CREATE MATERIALIZED VIEW counts AS SELECT count(*) FROM machines;
+             CREATE TABLE staging (id int);
+             CREATE FUNCTION refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN REFRESH MATERIALIZED VIEW counts; TRUNCATE staging; RETURN NULL; END $$;
+             CREATE TRIGGER refresh AFTER INSERT ON machines
+               FOR EACH STATEMENT EXECUTE FUNCTION refresh();
+             CREATE FUNCTION on_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN EXECUTE format('GRANT SELECT ON machines TO %I', OLD.db_role); RETURN OLD; END $$;
+             CREATE TRIGGER on_delete AFTER DELETE ON machines
+               FOR EACH ROW EXECUTE FUNCTION on_delete();
+             INSERT INTO machines VALUES ('reader');
+             CREATE FUNCTION scratch(n text) RETURNS text LANGUAGE plpgsql AS $$
+             BEGIN CREATE TEMP TABLE IF NOT EXISTS scratch (v text) ON COMMIT DROP; RETURN n; END $$;
+             UPDATE machines SET db_role = scratch(db_role);
+             CREATE FUNCTION enable_rls() RETURNS event_trigger LANGUAGE plpgsql AS $$
+             DECLARE r record;
+             BEGIN
+               FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()
+                        WHERE command_tag = 'CREATE TABLE' LOOP
+                 EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', r.object_identity);
+               END LOOP;
+             END $$;
+             CREATE EVENT TRIGGER enable_rls ON ddl_command_end EXECUTE FUNCTION enable_rls();
+             CREATE TABLE hits (id int);";
+        let found = groups(MigrationLint::All, sql);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(
+            &sql[found[0].finding.span.clone()],
+            "CREATE TABLE hits (id int)"
+        );
+        assert_eq!(
+            found[0].finding.message,
+            "typedpg can't follow what the code this statement runs does: row-level security \
+             may have been turned on or off for existing tables; from here on role checks take \
+             row-level security as off for the tables that existed then (they no longer report \
+             a query it would reject), and nullability inference as on"
         );
     }
 

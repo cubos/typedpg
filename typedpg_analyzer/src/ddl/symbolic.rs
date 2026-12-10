@@ -952,14 +952,46 @@ fn flatten_and<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
 /// The prefix of the identifiers standing for a string's unknown parts.
 const HOLE: &str = "typedpg_unknown_";
 
+/// A name standing for a part of a computed string the analyzer doesn't
+/// know (see [`classify_dynamic`]): any name.
+pub(crate) const UNKNOWN_PART: &str = HOLE;
+
+/// Whether `name` holds a part of a computed string the analyzer doesn't
+/// know — the whole name, or a part of a quoted one (`"q_" || r.s`): it
+/// may be any name.
+pub(crate) fn is_unknown_part(name: &str) -> bool {
+    name.contains(HOLE)
+}
+
+/// Who runs the statements [`classify_statement`] classifies: whether the
+/// role is certainly a superuser (see [`acts_as_superuser`]), and the
+/// catalog the routines they call, the triggers they fire, are found in
+/// (see [`super::calls`]) — without one, a `CALL` may change anything and
+/// a call is taken to change nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct Runner<'a> {
+    pub(crate) superuser: bool,
+    pub(crate) catalog: Option<&'a PgCatalog>,
+}
+
+impl<'a> Runner<'a> {
+    /// The role statements run as now, in `interp`.
+    pub(crate) fn of(interp: &'a PgCatalog) -> Self {
+        Runner {
+            superuser: acts_as_superuser(interp),
+            catalog: Some(interp),
+        }
+    }
+}
+
 /// What `EXECUTE` of string `val` may change: the string's statements, its
 /// unknown parts standing for one name each (every alternative of a part
 /// that is one of a few texts), classified by [`classify_sql`]. A string
 /// whose statements can't be told — a fully unknown one, one that doesn't
 /// parse with its parts filled in — may change anything; a routine's
 /// definition redefines that routine. `superuser`: whether the role
-/// running it is certainly a superuser (see [`acts_as_superuser`]).
-pub(crate) fn classify_dynamic(val: &Val, superuser: bool, uncertain: &mut Uncertain) {
+/// running it, and the catalog its calls are found in: see [`Runner`].
+pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Uncertain) {
     let pieces = match val {
         Val::OneOf(values) => values
             .iter()
@@ -1000,7 +1032,7 @@ pub(crate) fn classify_dynamic(val: &Val, superuser: bool, uncertain: &mut Uncer
             }
         }
         for sql in alternatives {
-            classify_sql(&sql, superuser, uncertain);
+            classify_sql(&sql, runner, uncertain);
         }
     }
 }
@@ -1017,7 +1049,7 @@ fn role_scope(specs: &[Option<Node>], scope: &mut RoleScope) {
 }
 
 fn role_spec(spec: &ast::RoleSpec, scope: &mut RoleScope) {
-    if spec.roletype == ast::RoleSpecType::RolespecCstring && !spec.rolename.starts_with(HOLE) {
+    if spec.roletype == ast::RoleSpecType::RolespecCstring && !is_unknown_part(&spec.rolename) {
         scope.add(&spec.rolename);
     } else {
         scope.add_all();
@@ -1026,7 +1058,7 @@ fn role_spec(spec: &ast::RoleSpec, scope: &mut RoleScope) {
 
 fn named(name: &str) -> RoleScope {
     let mut scope = RoleScope::default();
-    if name.starts_with(HOLE) {
+    if is_unknown_part(name) {
         scope.add_all();
     } else {
         scope.add(name);
@@ -1053,42 +1085,37 @@ pub(crate) fn acts_as_superuser(interp: &PgCatalog) -> bool {
 }
 
 /// What SQL `sql`, run by code the analyzer couldn't follow, may change
-/// (`superuser`: see [`classify_dynamic`]).
-pub(crate) fn classify_sql(sql: &str, superuser: bool, uncertain: &mut Uncertain) {
+/// (`runner`: see [`Runner`]).
+pub(crate) fn classify_sql(sql: &str, runner: Runner<'_>, uncertain: &mut Uncertain) {
     let Ok(parsed) = typedpg_pg_query::parse(sql) else {
         uncertain.catalog = true;
         return;
     };
     for raw in &parsed.tree.stmts {
         if let Some(stmt) = raw.stmt.as_ref() {
-            classify_statement(stmt, superuser, uncertain);
+            classify_statement(stmt, runner, uncertain);
         }
     }
 }
 
 /// What statement `stmt`, run by code the analyzer couldn't follow, may
-/// change (`superuser`: see [`classify_dynamic`]).
-pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut Uncertain) {
+/// change (`runner`: see [`Runner`]): what it does itself, and what the
+/// user code it runs does (see [`super::calls`]).
+pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mut Uncertain) {
+    let superuser = runner.superuser;
+    if let Some(interp) = runner.catalog {
+        super::calls::statement_calls(interp, stmt, superuser, uncertain);
+    }
     match stmt {
+        // The procedure's body: what `calls` found it may do.
+        Node::CallStmt(_) if runner.catalog.is_some() => {}
         // Rows, not the catalog.
         // A query changes rows, not the catalog — but for the settings a
         // `set_config` call changes (see `session::select_side_effects`).
         Node::SelectStmt(s) if s.into_clause.is_none() => {
             for (node, _) in stmt.nodes() {
-                let typedpg_pg_query::NodeRef::FuncCall(f) = node else {
-                    continue;
-                };
-                if function_name(&f.funcname) != Some("set_config") {
-                    continue;
-                }
-                // One naming a custom setting changes only that one.
-                let custom = matches!(f.args.first(), Some(Some(Node::AConst(c)))
-                    if matches!(c.val.as_ref(), Some(ast::AConstValue::String(name))
-                        if super::session::CustomSettings::is_custom(&name.sval)));
-                if custom {
-                    uncertain.settings = true;
-                } else {
-                    uncertain.catalog = true;
+                if let typedpg_pg_query::NodeRef::FuncCall(f) = node {
+                    set_config_effects(f, uncertain);
                 }
             }
         }
@@ -1104,7 +1131,12 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
         | Node::CheckPointStmt(_)
         | Node::TransactionStmt(_)
         | Node::ExplainStmt(_)
-        | Node::CommentStmt(_) => {}
+        | Node::CommentStmt(_)
+        // Cursors: the session's, which a body's code already makes
+        // uncertain (`cursors::note_user_code`).
+        | Node::DeclareCursorStmt(_)
+        | Node::ClosePortalStmt(_)
+        | Node::FetchStmt(_) => {}
         Node::VariableSetStmt(s) if super::session::CustomSettings::is_custom(&s.name) => {
             uncertain.settings = true;
         }
@@ -1218,37 +1250,43 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
             lose_memberships(uncertain, RoleScope::every(), roles);
         }
         Node::AlterOwnerStmt(a) => owner_change(a.newowner.as_deref(), uncertain),
-        // Which triggers fire (not the foreign keys' own: `ALL` turns those
-        // off, which nullability inference reads).
-        Node::AlterTableStmt(a)
-            if !a.cmds.is_empty()
-                && a.cmds.iter().all(|c| {
-                    matches!(c, Some(Node::AlterTableCmd(c)) if matches!(
-                        c.subtype,
-                        ast::AlterTableType::AtEnableTrig
-                            | ast::AlterTableType::AtEnableAlwaysTrig
-                            | ast::AlterTableType::AtEnableReplicaTrig
-                            | ast::AlterTableType::AtDisableTrig
-                            | ast::AlterTableType::AtEnableTrigUser
-                            | ast::AlterTableType::AtDisableTrigUser
-                    ))
-                }) =>
-        {
-            uncertain.triggers = true;
-        }
-        Node::AlterTableStmt(a)
-            if !a.cmds.is_empty()
-                && a.cmds.iter().all(|c| {
-                    matches!(c, Some(Node::AlterTableCmd(c))
-                        if c.subtype == ast::AlterTableType::AtChangeOwner)
-                }) =>
-        {
+        Node::AlterTableStmt(a) if !a.cmds.is_empty() && a.cmds.iter().all(narrow_alter_table) => {
             for cmd in &a.cmds {
-                if let Some(Node::AlterTableCmd(c)) = cmd {
-                    owner_change(c.newowner.as_deref(), uncertain);
+                let Some(Node::AlterTableCmd(c)) = cmd else {
+                    continue;
+                };
+                match c.subtype {
+                    ast::AlterTableType::AtChangeOwner => {
+                        owner_change(c.newowner.as_deref(), uncertain);
+                    }
+                    // Which triggers fire (not the foreign keys' own: `ALL`
+                    // turns those off, which nullability inference reads).
+                    ast::AlterTableType::AtEnableTrig
+                    | ast::AlterTableType::AtEnableAlwaysTrig
+                    | ast::AlterTableType::AtEnableReplicaTrig
+                    | ast::AlterTableType::AtDisableTrig
+                    | ast::AlterTableType::AtEnableTrigUser
+                    | ast::AlterTableType::AtDisableTrigUser => uncertain.triggers = true,
+                    // Row-level security of the tables that exist.
+                    _ => {
+                        uncertain.row_security = Some(super::uncertain::Stamp::default());
+                    }
                 }
             }
         }
+        // Rows of existing tables: what a TRUNCATE's triggers do is found
+        // as it is classified (see `calls`).
+        Node::TruncateStmt(_) => {}
+        // Whether a materialized view is populated.
+        Node::RefreshMatViewStmt(_) => uncertain.matviews = true,
+        // A temporary table dropped when its transaction ends: gone before
+        // any later migration (what the transaction does after it is
+        // taken to read the catalog's relations, as before).
+        Node::CreateStmt(c) if dropped_on_commit(c.relation.as_deref(), c.oncommit) => {}
+        Node::CreateTableAsStmt(c)
+            if c.into.as_ref().is_some_and(|i| {
+                dropped_on_commit(i.rel.as_deref(), i.on_commit)
+            }) => {}
         Node::AlterDefaultPrivilegesStmt(a) => {
             uncertain.default_acls = true;
             // The objects created later get these privileges, or lose them
@@ -1264,6 +1302,55 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
         }
         _ => uncertain.catalog = true,
     }
+}
+
+/// What call `f` may change when it is a `set_config` the analyzer
+/// doesn't follow (a non-constant one, one run per row): `role`,
+/// `session_authorization` or `search_path` — or a setting it can't tell —
+/// anything, as their `SET` would; any other setting, only the settings.
+pub(crate) fn set_config_effects(f: &ast::FuncCall, uncertain: &mut Uncertain) {
+    if function_name(&f.funcname) != Some("set_config") {
+        return;
+    }
+    let name = match f.args.first() {
+        Some(Some(Node::AConst(c))) => match c.val.as_ref() {
+            Some(ast::AConstValue::String(name)) => Some(name.sval.to_ascii_lowercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match name.as_deref() {
+        Some("role" | "session_authorization" | "search_path") | None => uncertain.catalog = true,
+        Some(n) if is_unknown_part(n) => uncertain.catalog = true,
+        Some(_) => uncertain.settings = true,
+    }
+}
+
+/// Whether a table `relation` created with `on_commit` is a temporary one
+/// dropped when its transaction ends.
+fn dropped_on_commit(relation: Option<&ast::RangeVar>, on_commit: ast::OnCommitAction) -> bool {
+    relation.is_some_and(|r| r.relpersistence == "t")
+        && on_commit == ast::OnCommitAction::OncommitDrop
+}
+
+/// Whether `ALTER TABLE` subcommand `cmd` has its own, narrow, uncertain
+/// effect (see [`classify_statement`]): an owner change, a trigger
+/// toggled, row-level security turned on, off or forced.
+fn narrow_alter_table(cmd: &Option<Node>) -> bool {
+    matches!(cmd, Some(Node::AlterTableCmd(c)) if matches!(
+        c.subtype,
+        ast::AlterTableType::AtChangeOwner
+            | ast::AlterTableType::AtEnableTrig
+            | ast::AlterTableType::AtEnableAlwaysTrig
+            | ast::AlterTableType::AtEnableReplicaTrig
+            | ast::AlterTableType::AtDisableTrig
+            | ast::AlterTableType::AtEnableTrigUser
+            | ast::AlterTableType::AtDisableTrigUser
+            | ast::AlterTableType::AtEnableRowSecurity
+            | ast::AlterTableType::AtDisableRowSecurity
+            | ast::AlterTableType::AtForceRowSecurity
+            | ast::AlterTableType::AtNoForceRowSecurity
+    ))
 }
 
 /// `ALTER ... OWNER TO new_owner`: the new owner gains the object's
@@ -1362,6 +1449,12 @@ fn lose_memberships(uncertain: &mut Uncertain, roles: RoleScope, members: RoleSc
 mod tests {
     use super::*;
 
+    /// A superuser, without a catalog.
+    const BOOTSTRAP: Runner<'static> = Runner {
+        superuser: true,
+        catalog: None,
+    };
+
     /// A scope with the variables `vars`, no record and no catalog.
     struct Vars(Vec<(&'static str, Val)>);
 
@@ -1414,7 +1507,7 @@ mod tests {
             ])
         );
         let mut found = Uncertain::default();
-        classify_dynamic(&val, true, &mut found);
+        classify_dynamic(&val, BOOTSTRAP, &mut found);
         let [granted] = found.gained_privileges.as_slice() else {
             panic!("one grant: {found:?}");
         };
@@ -1429,7 +1522,7 @@ mod tests {
     #[test]
     fn a_string_of_unknown_kind_may_change_anything() {
         let mut found = Uncertain::default();
-        classify_dynamic(&Val::any(), true, &mut found);
+        classify_dynamic(&Val::any(), BOOTSTRAP, &mut found);
         assert!(found.catalog);
     }
 
@@ -1441,7 +1534,7 @@ mod tests {
             "format('GRANT %I TO %I', CASE x WHEN 1 THEN 'a' ELSE 'b' END, m)",
         );
         let mut found = Uncertain::default();
-        classify_dynamic(&val, true, &mut found);
+        classify_dynamic(&val, BOOTSTRAP, &mut found);
         let role = |id, name| super::super::uncertain::RoleRef {
             id: super::super::roles::RoleId(id),
             name,
