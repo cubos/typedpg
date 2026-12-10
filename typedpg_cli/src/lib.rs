@@ -222,31 +222,13 @@ pub fn unchanged_from_ref(reference: &str, files: &[PathBuf]) -> Result<HashSet<
     }
 
     // Hash the working files with the same filters a commit would apply.
-    let mut child = Command::new("git")
-        .args(["hash-object", "--stdin-paths"])
-        .current_dir(&top)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("failed to run git: {error}"))?;
-    let mut stdin = child.stdin.take().expect("git's stdin is piped");
     let mut input = String::new();
     for path in reference_blobs.keys() {
         input.push_str(path);
         input.push('\n');
     }
-    stdin
-        .write_all(input.as_bytes())
-        .map_err(|error| format!("failed to run git: {error}"))?;
-    drop(stdin);
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("failed to run git: {error}"))?;
-    if !output.status.success() {
-        return Err(git_error("hash-object --stdin-paths", &output.stderr));
-    }
-    let working = String::from_utf8_lossy(&output.stdout);
+    let working = git_with_input(&top, &["hash-object", "--stdin-paths"], input.as_bytes())?;
+    let working = String::from_utf8_lossy(&working);
     let mut unchanged = HashSet::new();
     // Paths whose blob differs from the ref's, with the ref's blob id.
     let mut differing: Vec<(&str, &str)> = Vec::new();
@@ -286,36 +268,18 @@ pub fn unchanged_from_ref(reference: &str, files: &[PathBuf]) -> Result<HashSet<
 /// `git cat-file --batch` process: `None` for one that is missing, is not a
 /// blob, or is not valid UTF-8.
 fn blob_texts(top: &Path, oids: &[&str]) -> Result<Vec<Option<String>>, String> {
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .current_dir(top)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("failed to run git: {error}"))?;
-    let mut stdin = child.stdin.take().expect("git's stdin is piped");
     let mut input = String::new();
     for oid in oids {
         input.push_str(oid);
         input.push('\n');
     }
-    stdin
-        .write_all(input.as_bytes())
-        .map_err(|error| format!("failed to run git: {error}"))?;
-    drop(stdin);
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("failed to run git: {error}"))?;
-    if !output.status.success() {
-        return Err(git_error("cat-file --batch", &output.stderr));
-    }
+    let stdout = git_with_input(top, &["cat-file", "--batch"], input.as_bytes())?;
 
     // Each answer is `<oid> <type> <size>` on a line, the content, then a
     // line break; an object it could not read is `<name> missing`. Blob
     // content is not necessarily UTF-8, so the answers are split by size.
     let mut texts = Vec::with_capacity(oids.len());
-    let mut rest = &output.stdout[..];
+    let mut rest = &stdout[..];
     for _ in oids {
         let Some(newline) = rest.iter().position(|byte| *byte == b'\n') else {
             return Err("git cat-file printed a truncated answer".to_owned());
@@ -475,6 +439,40 @@ fn git_output(dir: &Path, args: &[OsString]) -> Result<Vec<u8>, String> {
             .join(" ");
         return Err(git_error(&command, &output.stderr));
     }
+    Ok(output.stdout)
+}
+
+/// Run git in `dir` with `input` on its stdin and return its stdout.
+///
+/// git answers as it reads (a hash per path, an object per id), so the input
+/// is written from another thread while this one collects the output:
+/// writing all of it first deadlocks once git's answers fill the stdout pipe
+/// and git stops reading stdin.
+fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to run git: {error}"))?;
+    let mut stdin = child.stdin.take().expect("git's stdin is piped");
+    let (output, written) = std::thread::scope(|scope| {
+        // The closure owns `stdin` and drops it once written, so git sees
+        // the end of its input.
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        let written = writer.join().expect("writing git's stdin does not panic");
+        (output, written)
+    });
+    let output = output.map_err(|error| format!("failed to run git: {error}"))?;
+    // A git that failed explains itself; a write error (a broken pipe, as it
+    // exited before reading everything) only matters when it did not.
+    if !output.status.success() {
+        return Err(git_error(&args.join(" "), &output.stderr));
+    }
+    written.map_err(|error| format!("failed to run git: {error}"))?;
     Ok(output.stdout)
 }
 
@@ -872,5 +870,58 @@ mod tests {
         fs::write(&file, "CREATE TABLE a (id integer);\n").unwrap();
         let error = unchanged_from_ref("HEAD", &[file]).unwrap_err();
         assert!(error.contains("not in a git repository"), "{error}");
+    }
+
+    /// Regression for #332: git's answers to thousands of paths and blob ids
+    /// overflow a pipe, which deadlocked a CLI writing all of git's input
+    /// before reading any of its output.
+    #[test]
+    fn unchanged_from_ref_handles_more_answers_than_a_pipe_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        git(&root, &["init", "-q"]);
+        // 3,000 paths of ~60 bytes feed `hash-object` ~180 KB and it answers
+        // ~120 KB; `cat-file` answers ~330 KB. A Linux pipe holds 64 KiB.
+        let files: Vec<PathBuf> = (1..=3000)
+            .map(|i| {
+                root.join(format!(
+                    "{i:04}_a_migration_with_a_reasonably_descriptive_name.sql"
+                ))
+            })
+            .collect();
+        for (i, file) in files.iter().enumerate() {
+            fs::write(
+                file,
+                format!("CREATE TABLE t{i} (id integer PRIMARY KEY);\n"),
+            )
+            .unwrap();
+        }
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        git(&root, &[&identity[..], &["add", "."]].concat());
+        git(
+            &root,
+            &[&identity[..], &["commit", "-q", "-m", "migrations"]].concat(),
+        );
+        // A comment makes every blob differ, so `cat-file` reads them all,
+        // and keeps every file unchanged for the migration runner.
+        for (i, file) in files.iter().enumerate() {
+            fs::write(
+                file,
+                format!("-- A comment is no drift.\nCREATE TABLE t{i} (id integer PRIMARY KEY);\n"),
+            )
+            .unwrap();
+        }
+
+        // A deadlock fails the test instead of hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let paths = files.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(unchanged_from_ref("HEAD", &paths));
+        });
+        let unchanged = receiver
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("unchanged_from_ref deadlocked")
+            .unwrap();
+        assert_eq!(unchanged, files.into_iter().collect::<HashSet<_>>());
     }
 }
