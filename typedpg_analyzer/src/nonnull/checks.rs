@@ -48,20 +48,27 @@ impl ClauseSet {
         // DDL statement runs: it changes the catalog as it goes (a view's
         // nullability is worked out again after a constraint is dropped).
         if crate::expr::inline::resolving() {
-            return Self::build(snapshot, relid);
+            return Self::build(snapshot, relid, false);
         }
         let cache = snapshot.relation_checks.clone();
         if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&relid).cloned()) {
             return hit;
         }
-        let built = Self::build(snapshot, relid);
+        let built = Self::build(snapshot, relid, false);
         if let Ok(mut c) = cache.lock() {
             c.insert(relid, built.clone());
         }
         built
     }
 
-    fn build(snapshot: &PgCatalog, relid: PgClassOid) -> Option<RelationChecks> {
+    /// `validated_only`: leave out the `NOT VALID` CHECK constraints and the
+    /// foreign keys' all-or-nothing NULLs — only what PostgreSQL has checked
+    /// of every row there is (see [`Self::fixed_value`]).
+    fn build(
+        snapshot: &PgCatalog,
+        relid: PgClassOid,
+        validated_only: bool,
+    ) -> Option<RelationChecks> {
         let has_children = snapshot.pg_inherits.iter().any(|i| i.inhparent == relid);
         let partitioned = snapshot
             .pg_class
@@ -85,6 +92,7 @@ impl ClauseSet {
                 c.conrelid == relid
                     && c.contype == crate::pg_catalog::ConType::Check
                     && c.conenforced
+                    && (c.convalidated || !validated_only)
             })
             .collect();
         constraints.sort_by_key(|c| c.oid);
@@ -121,7 +129,7 @@ impl ClauseSet {
             }
         }
         clauses.extend(partition_clauses(snapshot, relid));
-        if !has_children || partitioned {
+        if (!has_children || partitioned) && !validated_only {
             clauses.extend(match_full_clauses(snapshot, relid));
         }
         if clauses.is_empty() {
@@ -134,6 +142,45 @@ impl ClauseSet {
             clauses,
             subjects.into_inner(),
         ))
+    }
+
+    /// Whether column `column` of relation `relid`, when non-NULL, holds the
+    /// same value in every row: what the validated CHECK constraints (and
+    /// the partition bound) leave it is one value — `CHECK (kind = 'a')`,
+    /// `CHECK (flag)`, `CHECK (n BETWEEN 1 AND 1)`, or one CHECK limiting it
+    /// and another narrowing it further. Each comparison is read as the
+    /// operator it resolved to when the constraint was created, the built-in
+    /// one only, so a user's `=` that may hold for different values reads
+    /// as nothing. A relation no non-NULL value of the column can be a row
+    /// of holds no row: then too. `NOT VALID` constraints are left out: old
+    /// rows may break them.
+    pub(crate) fn fixed_value(snapshot: &PgCatalog, relid: PgClassOid, column: &str) -> bool {
+        let Some(attr) = snapshot
+            .attributes_of(relid)
+            .iter()
+            .find(|a| a.attnum > 0 && a.attname == column)
+        else {
+            return false;
+        };
+        let Some(set) = Self::build(snapshot, relid, true) else {
+            return false;
+        };
+        let non_null = |c: &str| c == column;
+        let nothing = |_: &str| false;
+        let no_value = |_: &str| None;
+        let no_preds = |_: &str| Vec::new();
+        let k = Knowledge {
+            non_null: &non_null,
+            null: &nothing,
+            equals: &no_value,
+            preds: &no_preds,
+        };
+        let Some(preds) = set.column_preds(column, &k) else {
+            return true;
+        };
+        Space::of(attr.atttypid, attr.attcollation, snapshot)
+            .candidates_of(&preds)
+            .is_some_and(|values| values.len() == 1)
     }
 
     /// Whether `expr` — a CHECK constraint's expression, or a view's WHERE,

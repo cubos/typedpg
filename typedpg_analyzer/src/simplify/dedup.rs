@@ -3908,139 +3908,17 @@ pub(super) fn singleton_table(ctx: &Ctx<'_>, relid: PgClassOid) -> bool {
                 let Some(attr) = attrs.iter().find(|attr| attr.attnum == column.attnum) else {
                     return false;
                 };
-                check_fixes_column(ctx.catalog, relid, &attr.attname, attr.atttypid)
+                check_fixes_column(ctx.catalog, relid, &attr.attname)
             })
     })
 }
 
 /// Whether a validated, enforced CHECK constraint of `relid` forces column
-/// `name` of type `ty` to one value (see [`singleton_table`]).
-fn check_fixes_column(catalog: &PgCatalog, relid: PgClassOid, name: &str, ty: PgTypeOid) -> bool {
-    catalog.pg_constraint.values().any(|constraint| {
-        constraint.conrelid == relid
-            && constraint.contype == ConType::Check
-            && constraint.convalidated
-            && constraint.conenforced
-            && catalog
-                .check_defs
-                .get(&constraint.oid)
-                .is_some_and(|check| {
-                    matches!(&check.expr,
-                    crate::ddl::tables::check_inherit::StoredExpr::Written(expr)
-                        if check_fixes_value(catalog, (**expr).as_ref(), name, ty))
-                })
-    })
-}
-
-/// Whether check expression `expr` implies that its column `name` has one
-/// value: `col` for a boolean, `NOT col`, `col = <literal>` or the literal
-/// on the left, inside any `AND` (every conjunct holds on a passing row).
-/// The equality is only read when the catalog holds no user-defined `=`
-/// operator at all (see [`user_defined_equality_operator_exists`]); the
-/// boolean forms involve no operator.
-fn check_fixes_value(
-    catalog: &PgCatalog,
-    expr: Option<&ast::Node>,
-    name: &str,
-    ty: PgTypeOid,
-) -> bool {
-    let is_named =
-        |node: Option<&ast::Node>| column_name(node).is_some_and(|column| column == name);
-    let Some(expr) = expr else {
-        return false;
-    };
-    match expr {
-        Node::BoolExpr(bool) if bool.boolop == BoolExprType::AndExpr => bool
-            .args
-            .iter()
-            .any(|arg| check_fixes_value(catalog, arg.as_ref(), name, ty)),
-        Node::ColumnRef(column) => {
-            ty == oid::BOOL
-                && matches!(column_ref_fields(column), Fields::Names(names)
-                    if names.last().is_some_and(|column| *column == name))
-        }
-        Node::BoolExpr(bool) if bool.boolop == BoolExprType::NotExpr && bool.args.len() == 1 => {
-            ty == oid::BOOL
-                && matches!(bool.args[0].as_ref(), Some(Node::ColumnRef(column))
-                    if matches!(column_ref_fields(column), Fields::Names(names)
-                        if names.last().is_some_and(|column| *column == name)))
-        }
-        Node::AExpr(expr) if expr.kind == AExprKind::AexprOp => {
-            let op = string_list(&expr.name);
-            op.len() == 1
-                && op[0] == "="
-                // The CHECK's `=` was bound under the `search_path` in effect
-                // when the constraint was created; re-resolving it under
-                // today's could find another operator than the one stored.
-                // With no user-defined `=` in the catalog there is nothing
-                // else it could have bound to.
-                && !user_defined_equality_operator_exists(catalog)
-                && ((is_named(expr.lexpr.as_ref()) && fixed_literal(catalog, expr.rexpr.as_ref(), ty))
-                    || (fixed_literal(catalog, expr.lexpr.as_ref(), ty) && is_named(expr.rexpr.as_ref())))
-        }
-        _ => false,
-    }
-}
-
-/// Whether the catalog holds a user-defined operator named `=` (outside
-/// `pg_catalog`, in the normal OID range). Such an operator can mean
-/// anything — `loose.=` returning true for every pair is a valid one — and a
-/// CHECK expression stores only the name it was written with, so its `=`
-/// may have been bound to one of these under the creating session's
-/// `search_path`.
-fn user_defined_equality_operator_exists(catalog: &PgCatalog) -> bool {
-    catalog.pg_operator.values().any(|operator| {
-        operator.oprname == "="
-            && operator.oid.get() >= FIRST_NORMAL_OBJECT_ID
-            && catalog.namespace_name(operator.oprnamespace) != Some("pg_catalog")
-    })
-}
-
-/// The name a column reference in a stored expression names: its last
-/// string field (`col`, `t.col`, `s.t.col`).
-fn column_name(node: Option<&ast::Node>) -> Option<&str> {
-    let Node::ColumnRef(column) = node? else {
-        return None;
-    };
-    let Fields::Names(names) = column_ref_fields(column) else {
-        return None;
-    };
-    names.last().copied()
-}
-
-/// Whether `node` is a non-NULL literal that fixes a column of type `ty` to
-/// one value under PG's own equality: a boolean literal, an integer literal,
-/// or a string literal for a built-in type (whose input function is PG's
-/// own and deterministic). The `=` PG resolves must be a built-in operator
-/// over `ty` — a user operator named `=` could be true for many values — and
-/// a user type's input function isn't modeled, so its literals are refused.
-fn fixed_literal(catalog: &PgCatalog, node: Option<&ast::Node>, ty: PgTypeOid) -> bool {
-    let Some(Node::AConst(constant)) = node else {
-        return false;
-    };
-    if constant.isnull {
-        return false;
-    }
-    let literal = match constant.val.as_ref() {
-        Some(AConstValue::Boolean(_)) if ty == oid::BOOL => oid::BOOL,
-        Some(AConstValue::Integer(_)) if ty.get() < 10_000 => oid::INT4,
-        Some(AConstValue::String(_)) if ty.get() < 10_000 => oid::UNKNOWN,
-        _ => return false,
-    };
-    catalog
-        .find_operator("=", Some(ty), literal)
-        .is_some_and(|operator| {
-            operator.oid.get() < FIRST_NORMAL_OBJECT_ID
-                && catalog
-                    .pg_operator
-                    .get(&operator.oid)
-                    .is_some_and(|declared| {
-                        declared.oprleft.is_some_and(|left| {
-                            left == ty
-                                || crate::ddl::functions::is_binary_coercible(catalog, ty, left)
-                        }) && declared.oprright.get() < 10_000
-                    })
-        })
+/// `name` to one value (see [`singleton_table`]): the constraint engine's
+/// answer ([`crate::nonnull::checks::RelationChecks::fixed_value`]), from
+/// every comparison as the operator it resolved to.
+fn check_fixes_column(catalog: &PgCatalog, relid: PgClassOid, name: &str) -> bool {
+    crate::nonnull::checks::RelationChecks::fixed_value(catalog, relid, name)
 }
 
 /// Whether a collation compares equal strings as equal: none (the database

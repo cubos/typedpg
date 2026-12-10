@@ -6087,6 +6087,32 @@ mod tests {
         assert!(select_one(&db, "SELECT ok FROM public.flagged_not"));
     }
 
+    /// What the CHECK constraints leave a key column is read by the
+    /// constraint engine: one value however it is written — a one-item
+    /// `IN`, a range of one integer, two constraints that only meet at one
+    /// value — and still nothing when two values are left.
+    #[test]
+    fn a_singleton_key_however_the_check_writes_it() {
+        let mut db = catalog();
+        db.apply_sql(
+            "CREATE TABLE one_in (k text PRIMARY KEY CHECK (k IN ('x')), v int);
+             CREATE TABLE one_range (n int PRIMARY KEY CHECK (n BETWEEN 4 AND 4), v int);
+             CREATE TABLE two_checks (
+                n int PRIMARY KEY, v int, CHECK (n >= 1), CHECK (n <= 1)
+             );
+             CREATE TABLE two_left (n int PRIMARY KEY CHECK (n BETWEEN 1 AND 2), v int);",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT v FROM one_in",
+            "SELECT v FROM one_range",
+            "SELECT v FROM two_checks",
+        ] {
+            assert!(select_one(&db, sql), "{sql}");
+        }
+        assert!(!select_one(&db, "SELECT v FROM two_left"));
+    }
+
     #[test]
     fn an_invalid_parent_index_does_not_prove_one_row() {
         let mut db = PgCatalog::new().unwrap();
