@@ -1122,10 +1122,12 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
                 let public = grantees.all;
                 gain(uncertain, grantees, false, by_owner, public);
             } else if g.behavior == ast::DropBehavior::DropCascade {
-                // A cascade takes what the grantees granted on, from anyone.
-                lose(uncertain, RoleScope::every(), false);
+                // A cascade takes what the grantees granted on, from anyone:
+                // PUBLIC's grants too.
+                lose(uncertain, RoleScope::every(), false, true);
             } else {
-                lose(uncertain, grantees, false);
+                let public = grantees.all;
+                lose(uncertain, grantees, false, public);
             }
         }
         Node::GrantRoleStmt(g) => {
@@ -1182,7 +1184,7 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
             }
             uncertain.roles.merge_scope(&role);
             gain(uncertain, role.clone(), true, false, false);
-            lose(uncertain, role, true);
+            lose(uncertain, role, true, false);
         }
         Node::AlterRoleSetStmt(a) => {
             let mut role = RoleScope::default();
@@ -1196,7 +1198,7 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
             let mut roles = RoleScope::default();
             role_scope(&d.roles, &mut roles);
             uncertain.roles.merge_scope(&roles);
-            lose(uncertain, roles.clone(), true);
+            lose(uncertain, roles.clone(), true, false);
             lose_memberships(uncertain, roles.clone(), RoleScope::every());
             lose_memberships(uncertain, RoleScope::every(), roles);
         }
@@ -1209,7 +1211,7 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
             // A role may now exist under the new name.
             uncertain.created_roles.merge(&named(&r.newname));
             gain(uncertain, roles.clone(), true, false, false);
-            lose(uncertain, roles.clone(), true);
+            lose(uncertain, roles.clone(), true, false);
             gain_memberships(uncertain, roles.clone(), RoleScope::every(), false);
             gain_memberships(uncertain, RoleScope::every(), roles.clone(), false);
             lose_memberships(uncertain, roles.clone(), RoleScope::every());
@@ -1258,7 +1260,7 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
             }
             let public = grantees.all;
             gain(uncertain, grantees.clone(), true, true, public);
-            lose(uncertain, grantees, true);
+            lose(uncertain, grantees, true, public);
         }
         _ => uncertain.catalog = true,
     }
@@ -1274,7 +1276,7 @@ fn owner_change(new_owner: Option<&ast::RoleSpec>, uncertain: &mut Uncertain) {
         None => owner.add_all(),
     }
     gain(uncertain, owner, false, false, false);
-    lose(uncertain, RoleScope::every(), false);
+    lose(uncertain, RoleScope::every(), false, false);
     uncertain.owners.add_all();
 }
 
@@ -1305,13 +1307,17 @@ fn gain(
     });
 }
 
-/// `grantees` may have lost privileges (see [`gain`]).
-fn lose(uncertain: &mut Uncertain, grantees: RoleScope, later_objects: bool) {
+/// `grantees` may have lost privileges (see [`gain`]); `public`: whether
+/// what PUBLIC holds may be lost — and so, once the loss may be rolled
+/// back ([`Uncertain::make_symmetric`]), held again by every role, the
+/// ones created later too.
+fn lose(uncertain: &mut Uncertain, grantees: RoleScope, later_objects: bool, public: bool) {
     if grantees.is_empty() {
         return;
     }
     let entry = MaybePrivileges {
         later_objects,
+        public,
         ..MaybePrivileges::new(grantees)
     };
     uncertain.merge(&Uncertain {

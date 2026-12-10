@@ -923,3 +923,57 @@ fn a_role_a_loop_may_have_created_may_exist_before_it_is_created_again() {
             .unwrap();
     }
 }
+
+#[test]
+fn a_revoke_from_public_that_may_be_rolled_back_keeps_reaching_later_roles() {
+    // The block's subtransaction may roll back (here it does: the loop
+    // divides by zero), and with it a REVOKE of what PUBLIC holds — a
+    // plain one, or a CASCADE taking what a grantee passed on to PUBLIC.
+    // PUBLIC's grant then reaches every role: one that existed before the
+    // block, and one created afterwards.
+    for (p, setup, revoke) in [
+        (
+            "unc329p",
+            "GRANT DELETE ON unc329p_t TO PUBLIC;",
+            "REVOKE DELETE ON unc329p_t FROM PUBLIC;",
+        ),
+        (
+            "unc329q",
+            "CREATE ROLE unc329q_g;
+             GRANT DELETE ON unc329q_t TO unc329q_g WITH GRANT OPTION;
+             SET ROLE unc329q_g;
+             GRANT DELETE ON unc329q_t TO PUBLIC;
+             RESET ROLE;",
+            "REVOKE GRANT OPTION FOR DELETE ON unc329q_t FROM unc329q_g CASCADE;",
+        ),
+    ] {
+        let db = build_db(&[
+            (
+                "0001.sql",
+                &format!(
+                    "CREATE TABLE {p}_t (k text);
+                     {setup}
+                     CREATE ROLE {p}_early;
+                     CREATE TABLE {p}_names (name text);
+                     INSERT INTO {p}_names VALUES ('0');
+                     DO $$
+                     DECLARE r record;
+                     BEGIN
+                       BEGIN
+                         {revoke}
+                         FOR r IN SELECT name FROM {p}_names LOOP
+                           EXECUTE format('SELECT 1/%s', r.name);
+                         END LOOP;
+                       EXCEPTION WHEN OTHERS THEN NULL;
+                       END;
+                     END $$;"
+                ),
+            ),
+            ("0002.sql", &format!("CREATE ROLE {p}_late;")),
+        ]);
+        for role in ["early", "late"] {
+            db.analyze_as(&format!("DELETE FROM {p}_t"), &format!("{p}_{role}"))
+                .unwrap();
+        }
+    }
+}
