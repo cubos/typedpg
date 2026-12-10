@@ -448,6 +448,99 @@ impl PgCatalog {
         out.sort_by(|a, b| (a.relid, &a.name, a.referenced).cmp(&(b.relid, &b.name, b.referenced)));
         out
     }
+
+    /// What code the analyzer couldn't follow (a `DO` block, a procedure or
+    /// a PL/pgSQL function whose effect depends on run-time values) may have
+    /// changed so far: empty while the catalog is certain. The privilege
+    /// checks read the widest of these possibilities.
+    pub fn lint_uncertainty(&self) -> Vec<LintUncertainty> {
+        fn roles(scope: &crate::ddl::uncertain::RoleScope) -> LintRoles {
+            if scope.all {
+                LintRoles::Every
+            } else {
+                LintRoles::Named(scope.names.iter().cloned().collect())
+            }
+        }
+        let uncertain = &self.roles.uncertain;
+        let mut out = Vec::new();
+        let scoped = [
+            (
+                &uncertain.gained_privileges,
+                LintUncertainty::GainedPrivileges as fn(_) -> _,
+            ),
+            (&uncertain.lost_privileges, LintUncertainty::LostPrivileges),
+            (&uncertain.roles, LintUncertainty::Roles),
+            (&uncertain.owners, LintUncertainty::Owners),
+        ];
+        for (scope, kind) in scoped {
+            if !scope.is_empty() {
+                out.push(kind(roles(scope)));
+            }
+        }
+        for (role, member) in &uncertain.gained_memberships {
+            out.push(LintUncertainty::GainedMembership {
+                role: roles(role),
+                member: roles(member),
+            });
+        }
+        for (role, member) in &uncertain.lost_memberships {
+            out.push(LintUncertainty::LostMembership {
+                role: roles(role),
+                member: roles(member),
+            });
+        }
+        let flags = [
+            (uncertain.default_acls, LintUncertainty::DefaultPrivileges),
+            (uncertain.routines, LintUncertainty::Routines),
+            (uncertain.triggers, LintUncertainty::Triggers),
+            (uncertain.settings, LintUncertainty::Settings),
+            (uncertain.catalog, LintUncertainty::Catalog),
+        ];
+        out.extend(
+            flags
+                .into_iter()
+                .filter(|(set, _)| *set)
+                .map(|(_, kind)| kind),
+        );
+        out
+    }
+}
+
+/// A set of roles, by name: some roles, or every role (see
+/// [`LintUncertainty`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LintRoles {
+    Every,
+    Named(Vec<String>),
+}
+
+/// One thing code the analyzer couldn't follow may have changed (see
+/// [`PgCatalog::lint_uncertainty`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LintUncertainty {
+    /// These roles may hold privileges, or own objects, the catalog
+    /// doesn't record.
+    GainedPrivileges(LintRoles),
+    /// Privileges these roles were granted may have been revoked.
+    LostPrivileges(LintRoles),
+    /// Members of `member` may have been made members of `role`.
+    GainedMembership { role: LintRoles, member: LintRoles },
+    /// Memberships of `member` in `role` may have been revoked.
+    LostMembership { role: LintRoles, member: LintRoles },
+    /// These roles may have been created, altered or dropped.
+    Roles(LintRoles),
+    /// These roles may own other objects than the catalog says.
+    Owners(LintRoles),
+    /// The default privileges may differ.
+    DefaultPrivileges,
+    /// Existing routines may have been redefined.
+    Routines,
+    /// Triggers may have been enabled or disabled.
+    Triggers,
+    /// Custom settings may hold values the analyzer doesn't know.
+    Settings,
+    /// Anything may differ: a statement of unknown kind may have run.
+    Catalog,
 }
 
 /// An enforced foreign key (see [`PgCatalog::lint_foreign_keys`]).
