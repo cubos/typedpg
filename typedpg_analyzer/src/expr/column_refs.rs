@@ -72,6 +72,56 @@ fn column_refinement(
     refine
 }
 
+/// Whether two values of type `t` under `collation` that its default btree
+/// equality calls equal always print the same — the equality is identity
+/// on the output.
+///
+/// Only the types whose text output is a function of the value alone
+/// qualify: integers, `oid`, `bool`, `text` / `varchar` (under the
+/// database default, `C` or `POSIX` collation, which compare bytes),
+/// `uuid`, `date`, `timestamp`, `timestamptz`, `bytea`, enum labels, the
+/// internal `"char"` and `name`. Not `numeric` (`1.0 = 1.00`), the floats
+/// (`-0 = 0`), `interval` (`'1 day' = '24 hours'`), `bpchar` (`'a' = 'a
+/// '`), `jsonb`, arrays, ranges or composites of those. Domains are
+/// refused: their base type may be one of those, and this does not look
+/// through them.
+fn equal_values_print_the_same(
+    t: crate::oid::PgTypeOid,
+    collation: Option<crate::oid::PgCollationOid>,
+    snapshot: &PgCatalog,
+) -> bool {
+    if !collation.is_none_or(|c| matches!(c.get(), 100 | 950 | 951)) {
+        return false;
+    }
+    let Some(ty) = snapshot.pg_type.get(&t) else {
+        return false;
+    };
+    if ty.typbasetype.is_some() {
+        return false;
+    }
+    if ty.typtype == crate::pg_catalog::TypType::Enum {
+        return true;
+    }
+    snapshot.namespace_name(ty.typnamespace) == Some("pg_catalog")
+        && matches!(
+            ty.typname.as_str(),
+            "int2"
+                | "int4"
+                | "int8"
+                | "oid"
+                | "bool"
+                | "text"
+                | "varchar"
+                | "uuid"
+                | "date"
+                | "timestamp"
+                | "timestamptz"
+                | "bytea"
+                | "char"
+                | "name"
+        )
+}
+
 pub(crate) fn infer_column_ref(
     col_ref: &ast::ColumnRef,
     ctx: Ctx<'_>,
@@ -124,6 +174,21 @@ pub(crate) fn infer_column_ref(
                 note_binding(scope, col_ref.location, source);
             }
             let nullable = null_ctx.is_nullable(&col.table_alias, &col.name, col.base_not_null);
+            if crate::pg_catalog::collecting_column_ref_bindings() {
+                let key = (col.table_alias.clone(), col.name.clone());
+                crate::pg_catalog::note_column_ref_single_value(
+                    col_ref.location,
+                    !nullable
+                        && equal_values_print_the_same(col.type_oid, col.collation, snapshot)
+                        && null_ctx.single_value(
+                            &key,
+                            col.type_oid,
+                            col.collation,
+                            &col.refine,
+                            snapshot,
+                        ),
+                );
+            }
             Ok(ExprType {
                 type_oid: col.type_oid,
                 nullable,

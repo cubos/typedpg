@@ -5,7 +5,7 @@
 //! Not reported when the choice doesn't matter: a query proven to return at
 //! most one row ([`typedpg_analyzer::select_at_most_one_row`]; for `DISTINCT
 //! ON`, to have at most one row before it), a select list that is the same
-//! for every row (constants, or columns `WHERE` fixes), a subquery
+//! for every row (constants, or columns the analysis fixes), a subquery
 //! of `EXISTS` (existence doesn't care which rows), an `IN` / `= ANY` /
 //! `ALL` in the `WHERE` of an `UPDATE` or `DELETE` (the batching idiom), a
 //! `LIMIT 0`, or a locking clause with `SKIP LOCKED` (the queue pattern
@@ -13,11 +13,9 @@
 
 use std::collections::HashSet;
 
-use typedpg_analyzer::{ProKind, ProVolatile, Type, select_at_most_one_row};
+use typedpg_analyzer::{ProKind, ProVolatile, select_at_most_one_row};
 use typedpg_pg_query::NodeRef;
-use typedpg_pg_query::ast::{
-    self, AConstValue, AExprKind, BoolExprType, LockWaitPolicy, Node, SelectStmt, SubLinkType,
-};
+use typedpg_pg_query::ast::{self, AConstValue, LockWaitPolicy, Node, SelectStmt, SubLinkType};
 
 use crate::{Ctx, RawFinding};
 
@@ -406,12 +404,14 @@ fn cast_may_vary(
 }
 
 /// Whether every output row carries the same values because each target
-/// entry is a constant / parameter, or a bare column of a table of the
-/// `FROM` clause that a top-level `WHERE` conjunct fixes to a parameter or
-/// constant through its type's default btree equality under a
-/// deterministic collation. Whichever rows a LIMIT or OFFSET picks then
-/// project the same values. Joins don't change that: they only multiply
-/// or drop rows, and every row they leave has the fixed values.
+/// entry is a constant / parameter, or a bare column the analysis knows
+/// holds one value, printed the same, in every row the select returns
+/// ([`typedpg_analyzer::QueryView::column_ref_single_value`]: fixed by
+/// the `WHERE` to a constant or a parameter, by an `IN` of one value, by
+/// a CHECK constraint, or equal to a column fixed so). Whichever rows a
+/// LIMIT or OFFSET picks then project the same values. Joins don't change
+/// that: they only multiply or drop rows, and every row they leave has the
+/// fixed values.
 pub(super) fn invariant_target(ctx: &Ctx<'_>, select: &SelectStmt) -> bool {
     if select.op != typedpg_pg_query::ast::SetOperation::SetopNone
         || select.target_list.is_empty()
@@ -419,299 +419,21 @@ pub(super) fn invariant_target(ctx: &Ctx<'_>, select: &SelectStmt) -> bool {
     {
         return false;
     }
-    let mut relations = Vec::new();
-    for item in &select.from_clause {
-        from_relations(ctx, item.as_ref(), &mut relations);
-    }
-    if relations.is_empty() {
-        return false;
-    }
     if !no_volatile_functions(ctx, NodeRef::SelectStmt(select)) {
         return false;
-    }
-    let mut equated = HashSet::new();
-    let mut conjuncts = Vec::new();
-    if select.where_clause.is_some() {
-        and_conjuncts(select.where_clause.as_ref(), &mut conjuncts);
-    }
-    for conjunct in conjuncts {
-        if let Some(column) = equated_column(ctx, &relations, conjunct) {
-            equated.insert(column);
-        }
     }
     select.target_list.iter().all(|node| {
         let Some(Node::ResTarget(target)) = node.as_ref() else {
             return false;
         };
-        let value = &target.val;
-        if value.is_none() {
-            return false;
+        match target.val.as_ref() {
+            None => false,
+            Some(Node::ColumnRef(column)) => {
+                ctx.view.column_ref_single_value(column.location) == Some(true)
+            }
+            value => constant_expression(ctx, value),
         }
-        if constant_expression(ctx, value.as_ref()) {
-            return true;
-        }
-        relation_column(ctx, value.as_ref(), &relations)
-            .is_some_and(|column| equated.contains(&column))
     })
-}
-
-/// A plain table of a `FROM` clause, as the analyzer resolved it.
-struct FromRelation<'a> {
-    range: &'a typedpg_pg_query::ast::RangeVar,
-    class: &'a typedpg_analyzer::PgClass,
-}
-
-impl FromRelation<'_> {
-    /// The name a column reference qualifies it with.
-    fn refname(&self) -> &str {
-        self.range
-            .alias
-            .as_ref()
-            .map_or(self.range.relname.as_str(), |alias| {
-                alias.aliasname.as_str()
-            })
-    }
-}
-
-/// The plain tables of the `FROM` item `node`, through its joins. Any other
-/// item (a subquery, a function, an aliased join) contributes none: a
-/// reference to its columns then resolves to no table.
-fn from_relations<'a>(ctx: &Ctx<'a>, node: Option<&'a ast::Node>, out: &mut Vec<FromRelation<'a>>) {
-    match node {
-        Some(Node::RangeVar(range)) => {
-            // An alias column list renames the columns; the attname mapping
-            // below would then be wrong.
-            if range
-                .alias
-                .as_ref()
-                .is_some_and(|alias| !alias.colnames.is_empty())
-            {
-                return;
-            }
-            // The relation as the analyzer resolved it (a `WITH` query of
-            // the same name is none).
-            let Some(typedpg_analyzer::RelationRef::Relation(oid)) = ctx.view.relation_of(range)
-            else {
-                return;
-            };
-            if let Some(class) = ctx.catalog.class_row(oid) {
-                out.push(FromRelation { range, class });
-            }
-        }
-        Some(Node::JoinExpr(join)) if join.alias.is_none() => {
-            from_relations(ctx, join.larg.as_ref(), out);
-            from_relations(ctx, join.rarg.as_ref(), out);
-        }
-        _ => {}
-    }
-}
-
-/// The bare column `node` names — by its position in `relations` and its
-/// name — in one of `relations`: the table the analyzer bound it to at this
-/// query level, or, when only one table is in `relations` and no binding
-/// was recorded, that table's column unqualified or qualified by its name
-/// or alias.
-fn relation_column(
-    ctx: &Ctx<'_>,
-    node: Option<&ast::Node>,
-    relations: &[FromRelation<'_>],
-) -> Option<(usize, String)> {
-    let Node::ColumnRef(reference) = node? else {
-        return None;
-    };
-    let (last, qualifiers) = reference.fields.split_last()?;
-    let Some(Node::String(column)) = last.as_ref() else {
-        return None;
-    };
-    let index = match ctx.view.column_ref_binding(reference.location) {
-        Some(binding) => {
-            if binding.outer {
-                return None;
-            }
-            let source = binding.source.as_deref()?;
-            let mut found = relations
-                .iter()
-                .enumerate()
-                .filter(|(_, relation)| relation.refname() == source);
-            match (found.next(), found.next()) {
-                (Some((index, _)), None) => index,
-                _ => return None,
-            }
-        }
-        None => {
-            let [relation] = relations else {
-                return None;
-            };
-            match qualifiers {
-                [] => {}
-                [node] if matches!(node.as_ref(), Some(Node::String(name)) if name.sval == relation.refname()) =>
-                    {}
-                _ => return None,
-            }
-            0
-        }
-    };
-    ctx.catalog
-        .attributes_of(relations[index].class.oid)
-        .iter()
-        .any(|attribute| attribute.attname == column.sval)
-        .then(|| (index, column.sval.clone()))
-}
-
-/// The column a top-level `column = <parameter|constant>` conjunct fixes,
-/// when the equality is the column type's default btree one.
-fn equated_column(
-    ctx: &Ctx<'_>,
-    relations: &[FromRelation<'_>],
-    node: Option<&ast::Node>,
-) -> Option<(usize, String)> {
-    let Node::AExpr(expr) = node? else {
-        return None;
-    };
-    if expr.kind != AExprKind::AexprOp
-        || super::operator_name(expr) != Some("=")
-        || !matches!(
-            expr.name
-                .iter()
-                .filter_map(|node| match node {
-                    Some(Node::String(name)) => Some(name.sval.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .as_slice(),
-            ["="] | ["pg_catalog", "="]
-        )
-    {
-        return None;
-    }
-    let (left, right) = (&expr.lexpr, &expr.rexpr);
-    if left.is_none() || right.is_none() {
-        return None;
-    }
-    let (column, other) = match (
-        relation_column(ctx, left.as_ref(), relations),
-        relation_column(ctx, right.as_ref(), relations),
-    ) {
-        (Some(column), _) => (column, right),
-        (None, Some(column)) => (column, left),
-        (None, None) => return None,
-    };
-    let class = relations[column.0].class;
-    let name = &column.1;
-    let attribute = ctx
-        .catalog
-        .attributes_of(class.oid)
-        .iter()
-        .find(|attribute| attribute.attname == *name)?;
-    if !attribute
-        .attcollation
-        .is_none_or(|collation| matches!(collation.get(), 100 | 950 | 951))
-    {
-        return None;
-    }
-    // Default btree equality is identity only for the types whose output
-    // function is injective on equal values. Numeric (`1.0 = 1.00`),
-    // float (`-0 = 0`), interval (`'1 day' = '24 hours'`), bpchar
-    // (`'a' = 'a  '`), jsonb, arrays/ranges/composites of those, and
-    // domains over any of them all compare values that print differently.
-    if !equality_implies_identical_output(ctx, attribute.atttypid) {
-        return None;
-    }
-    let other_type = match other.as_ref()? {
-        Node::ParamRef(param) => param_type(ctx, param)?,
-        // A literal is coerced to the column's type and fixes the column to
-        // one value.
-        Node::AConst(_) => attribute.atttypid,
-        _ => return None,
-    };
-    if other_type != attribute.atttypid {
-        return None;
-    }
-    let operator = ctx
-        .catalog
-        .find_operator("=", Some(attribute.atttypid), other_type)?;
-    let default_equality = ctx
-        .catalog
-        .lint_is_default_btree_equality(attribute.atttypid, other_type, operator.oid)
-        // `enum_ops` is a polymorphic btree opfamily: its equality member
-        // is declared on `anyenum`, so the exact-type check above misses
-        // it. The built-in `enum_eq` still is the type's default equality.
-        || operator.code.is_some_and(|code| {
-            ctx.catalog.pg_proc().get(&code).is_some_and(|proc| {
-                proc.proname == "enum_eq"
-                    && ctx.catalog.namespace_name(proc.pronamespace) == Some("pg_catalog")
-            })
-        });
-    default_equality.then_some(column)
-}
-
-/// Whether two equal values of type `oid` always print the same: the type's
-/// default btree equality must be identity on its output.
-///
-/// Only the types whose text output is a function of the value alone
-/// qualify: integers, `oid`, `bool`, `text` / `varchar` (under the
-/// deterministic collations checked by the caller), `uuid`, `date`,
-/// `timestamp`, `timestamptz`, `bytea`, enum labels, the internal `"char"`
-/// and `name`. Domains are refused: their base type may be one of the
-/// non-injective ones, and this check does not look through them.
-fn equality_implies_identical_output(ctx: &Ctx<'_>, oid: typedpg_analyzer::PgTypeOid) -> bool {
-    let Some(ty) = ctx.catalog.type_row(oid) else {
-        return false;
-    };
-    if ty.typbasetype.is_some() {
-        return false;
-    }
-    if ty.typtype == typedpg_analyzer::TypType::Enum {
-        return true;
-    }
-    ctx.catalog.namespace_name(ty.typnamespace) == Some("pg_catalog")
-        && matches!(
-            ty.typname.as_str(),
-            "int2"
-                | "int4"
-                | "int8"
-                | "oid"
-                | "bool"
-                | "text"
-                | "varchar"
-                | "uuid"
-                | "date"
-                | "timestamp"
-                | "timestamptz"
-                | "bytea"
-                | "char"
-                | "name"
-        )
-}
-
-/// The parameter's resolved type OID.
-fn param_type(
-    ctx: &Ctx<'_>,
-    param: &typedpg_pg_query::ast::ParamRef,
-) -> Option<typedpg_analyzer::PgTypeOid> {
-    let index = usize::try_from(param.number)
-        .ok()
-        .and_then(|number| number.checked_sub(1))?;
-    let analyzed = ctx.view.analyzed.params.get(index)?;
-    match &analyzed.pg_type {
-        Type::Basic { schema, name, .. } | Type::Domain { schema, name, .. } => ctx
-            .catalog
-            .resolve_type_by_name(Some(schema), name)
-            .map(|ty| ty.oid),
-        _ => None,
-    }
-}
-
-/// The top-level AND conjuncts of `node`.
-fn and_conjuncts<'a>(node: Option<&'a ast::Node>, out: &mut Vec<Option<&'a ast::Node>>) {
-    match node {
-        Some(Node::BoolExpr(expr)) if expr.boolop == BoolExprType::AndExpr => {
-            for arg in &expr.args {
-                and_conjuncts(arg.as_ref(), out);
-            }
-        }
-        _ => out.push(node),
-    }
 }
 
 /// Whether `select` calls a function that may be volatile or return a set:
@@ -1509,6 +1231,95 @@ mod tests {
             "SELECT name FROM users WHERE name = email LIMIT 1",
             // A volatile call anywhere in the select keeps the rule.
             "SELECT name FROM users WHERE name = $n AND random() < 1 LIMIT 1",
+        ] {
+            let findings: Vec<Finding> = lint(&db, sql)
+                .into_iter()
+                .filter(|finding| finding.rule == Rule::LimitWithoutOrder)
+                .collect();
+            assert!(!findings.is_empty(), "{sql}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_column_the_analysis_fixes_makes_the_choice_irrelevant() {
+        let mut db = catalog();
+        db.apply_sql(
+            "CREATE TABLE tagged (
+                id bigint PRIMARY KEY,
+                kind text NOT NULL CHECK (kind = 'note'),
+                flag boolean NOT NULL,
+                n int NOT NULL,
+                score numeric NOT NULL CHECK (score = 1)
+             );",
+        )
+        .unwrap();
+        for sql in [
+            // An IN of one value.
+            "SELECT name FROM users WHERE name IN ('x') LIMIT 1",
+            // A CHECK constraint fixing the column.
+            "SELECT kind FROM tagged LIMIT 1",
+            // A range of one integer.
+            "SELECT n FROM tagged WHERE n BETWEEN 4 AND 4 LIMIT 1",
+            "SELECT n FROM tagged WHERE n >= 4 AND n <= 4 OFFSET 1",
+            // A boolean column TRUE in WHERE.
+            "SELECT flag FROM tagged WHERE flag LIMIT 1",
+            // A column equal to one fixed to a constant or a parameter.
+            "SELECT g.name FROM users g JOIN users m ON m.name = g.name \
+             WHERE m.name = 'x' LIMIT 1",
+            "SELECT g.email FROM users g JOIN users m ON m.email = g.email \
+             WHERE m.email = $1 LIMIT 1",
+            "SELECT p.user_id FROM posts p JOIN users u ON u.id = p.user_id \
+             WHERE u.id = $1 LIMIT 1",
+            // The same parameter on each side of an OR.
+            "SELECT name FROM users WHERE name = $1 OR name = $1 LIMIT 1",
+            // A subquery's column its WHERE fixes.
+            "SELECT s.name FROM (SELECT name FROM users WHERE name = 'x') s LIMIT 1",
+        ] {
+            let findings: Vec<Finding> = lint(&db, sql)
+                .into_iter()
+                .filter(|finding| finding.rule == Rule::LimitWithoutOrder)
+                .collect();
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
+        }
+        for sql in [
+            // Two values left.
+            "SELECT name FROM users WHERE name IN ('x', 'y') LIMIT 1",
+            "SELECT n FROM tagged WHERE n BETWEEN 4 AND 5 LIMIT 1",
+            "SELECT name FROM users WHERE name = $1 OR name = $2 LIMIT 1",
+            // A CHECK fixes a numeric column, but `1.0` and `1.00` are equal.
+            "SELECT score FROM tagged LIMIT 1",
+            // The equality is `float8`'s: many `bigint` ids are equal to
+            // one `float8`.
+            "SELECT id FROM users WHERE $1 = 1.5::float8 AND id = $1 LIMIT 1",
+            // The column isn't fixed on the rows a LEFT JOIN null-extends.
+            "SELECT m.name FROM users g LEFT JOIN users m ON m.id = g.id AND m.name = 'x' \
+             LIMIT 1",
+        ] {
+            let findings: Vec<Finding> = lint(&db, sql)
+                .into_iter()
+                .filter(|finding| finding.rule == Rule::LimitWithoutOrder)
+                .collect();
+            assert!(!findings.is_empty(), "{sql}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_nondeterministic_collation_on_an_equal_column_keeps_the_report() {
+        let mut db = catalog();
+        db.apply_sql(
+            "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', \
+                 deterministic = false);
+             CREATE TABLE labels (id bigint PRIMARY KEY, label text COLLATE ci NOT NULL);",
+        )
+        .unwrap();
+        // `users.name = labels.label` compares under `ci`: `name` may be
+        // 'X' where `label` is 'x'.
+        for sql in [
+            "SELECT u.name FROM users u JOIN labels l ON l.label = u.name \
+             WHERE l.label = 'x' LIMIT 1",
+            "SELECT u.name FROM users u JOIN labels l ON l.label = u.name \
+             WHERE l.label = $1 LIMIT 1",
+            "SELECT label FROM labels WHERE label = $1 LIMIT 1",
         ] {
             let findings: Vec<Finding> = lint(&db, sql)
                 .into_iter()

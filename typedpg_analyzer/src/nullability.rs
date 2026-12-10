@@ -1443,6 +1443,40 @@ impl NullabilityContext {
         preds
     }
 
+    /// Whether column `c` (of type `type_oid` under `collation`, refined
+    /// as `refine`), where it is non-NULL as read, holds one value in every
+    /// row: equal to a query parameter ([`Facts::params`]), or left one
+    /// value — or none — by its refinement (a subquery's column its `WHERE`
+    /// fixes), conditions and CHECK constraints ([`Self::column_preds`]:
+    /// `kind = 'a'`, `kind IN ('a')`, `n BETWEEN 4 AND 4`, `CHECK (kind =
+    /// 'a')`).
+    /// Through a column it is equal to ([`Self::class_at`]) too. One value
+    /// as the type's equality compares it: `numeric` `1.0` and `1.00` are
+    /// one.
+    pub(crate) fn single_value(
+        &self,
+        c: &Col,
+        type_oid: crate::oid::PgTypeOid,
+        collation: Option<crate::oid::PgCollationOid>,
+        refine: &crate::refine::Refinement,
+        snapshot: &crate::pg_catalog::PgCatalog,
+    ) -> bool {
+        if crate::nonnull::disabled() {
+            return false;
+        }
+        let facts = self.facts_at(Level::Local);
+        if self
+            .class_at(Level::Local, c)
+            .iter()
+            .any(|m| facts.iter().any(|f| f.params.contains_key(m)))
+        {
+            return true;
+        }
+        crate::nonnull::checks::Space::of(type_oid, collation, snapshot)
+            .with_refinement(refine)
+            .single_value(&self.column_preds(c))
+    }
+
     /// Whether no row can be what holds where a value is read: a CASE's
     /// ELSE after WHENs that cover every case (`CASE WHEN a IS NULL … WHEN
     /// a IS NOT NULL …`, every label of an enum, every value a CHECK

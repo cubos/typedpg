@@ -3818,6 +3818,7 @@ fn where_facts(
     facts.columns.retain(kept);
     facts.nulls.retain(kept);
     facts.equals.retain(|c, _| kept(c));
+    facts.params.retain(|c, _| kept(c));
     facts.preds.retain(|(c, _)| kept(c));
     facts.same.retain(|(a, b)| kept(a) && kept(b));
     facts.disjunctions.retain(|d| d.iter().all(kept));

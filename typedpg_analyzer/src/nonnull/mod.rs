@@ -109,6 +109,13 @@ pub(crate) enum StrictNode {
     /// A user-defined `=` (an exact-signature one on an enum or a domain,
     /// which beats the built-in) may mean anything.
     BuiltinCompare,
+    /// A `BuiltinCompare` `=` whose operands reach it without a lossy
+    /// conversion: each of the type the operator compares (domains read as
+    /// their base type, a polymorphic operator's actual type), both
+    /// integers, both `text` / `varchar`, or an untyped parameter or
+    /// literal (read as the operator's type). Equal under it, a column
+    /// and a parameter are equal as values of the column's type.
+    ExactEquality,
     /// A call that resolved to `pg_catalog.num_nulls` /
     /// `pg_catalog.num_nonnulls` (not a user function of the name).
     NullCount,
@@ -667,6 +674,10 @@ const MAX_ARMS: usize = 32;
 /// - `disjunctions`: sets of columns at least one of which is non-NULL
 ///   (`a IS NOT NULL OR b IS NOT NULL`, `num_nonnulls(a, b) > 0`);
 /// - `equals`: columns proven equal to a constant (`kind = 'a'`);
+/// - `params`: columns proven equal to a query parameter (`kind = $1`,
+///   by its number) under their type's built-in equality, with no lossy
+///   conversion of either side ([`param_facts`]): one value for the
+///   whole execution, though not one the reasoning knows;
 /// - `preds`: what holds of a column's value if it is non-NULL
 ///   ([`ValPred`]: `kind <> 'b'`, `kind IN ('a', 'b')`, `lvl >= 10`, or a
 ///   CASE branch's `kind = 'a'` not being TRUE).
@@ -704,6 +715,7 @@ pub(crate) struct Facts {
     pub nulls: HashSet<Col>,
     pub disjunctions: Vec<BTreeSet<Col>>,
     pub equals: HashMap<Col, Literal>,
+    pub params: HashMap<Col, i32>,
     pub preds: Vec<(Col, ValPred)>,
     pub exprs: HashSet<String>,
     pub expr_preds: Vec<(String, Vec<crate::oid::PgProcOid>, ValPred)>,
@@ -755,6 +767,7 @@ impl Facts {
             && self.nulls.is_empty()
             && self.disjunctions.is_empty()
             && self.equals.is_empty()
+            && self.params.is_empty()
             && self.preds.is_empty()
             && self.exprs.is_empty()
             && self.expr_preds.is_empty()
@@ -854,6 +867,9 @@ impl Facts {
         }
         for (c, v) in other.equals {
             self.equals.entry(c).or_insert(v);
+        }
+        for (c, n) in other.params {
+            self.params.entry(c).or_insert(n);
         }
         for p in other.preds {
             if !self.preds.contains(&p) {
@@ -957,6 +973,12 @@ impl Facts {
                 .iter()
                 .filter(|(c, v)| other.equals.get(*c) == Some(*v))
                 .map(|(c, v)| (c.clone(), v.clone()))
+                .collect(),
+            params: self
+                .params
+                .iter()
+                .filter(|(c, n)| other.params.get(*c) == Some(*n))
+                .map(|(c, n)| (c.clone(), *n))
                 .collect(),
             preds: self
                 .preds
@@ -1071,6 +1093,7 @@ impl Facts {
             .map(|d| d.iter().map(mv).collect())
             .collect();
         f.equals = f.equals.iter().map(|(c, l)| (mv(c), l.clone())).collect();
+        f.params = f.params.iter().map(|(c, n)| (mv(c), *n)).collect();
         f.preds = f.preds.iter().map(|(c, p)| (mv(c), p.clone())).collect();
         f.same = f.same.iter().map(|(a, b)| (mv(a), mv(b))).collect();
         f.exprs.clear();
@@ -1099,6 +1122,7 @@ impl Facts {
             .map(|d| d.into_iter().map(mv).collect())
             .collect();
         self.equals = self.equals.into_iter().map(|(c, l)| (mv(c), l)).collect();
+        self.params = self.params.into_iter().map(|(c, n)| (mv(c), n)).collect();
         self.preds = self.preds.into_iter().map(|(c, p)| (mv(c), p)).collect();
         self.same = self.same.into_iter().map(|(a, b)| (mv(a), mv(b))).collect();
         // A clause speaks of its entry's columns by name: renaming the
@@ -1120,6 +1144,7 @@ impl Facts {
         self.disjunctions
             .retain(|d| d.iter().all(|(a, _)| aliases.contains(a)));
         self.equals.retain(|(a, _), _| aliases.contains(a));
+        self.params.retain(|(a, _), _| aliases.contains(a));
         self.preds.retain(|((a, _), _)| aliases.contains(a));
         self.same
             .retain(|((a, _), (b, _))| aliases.contains(a) && aliases.contains(b));
@@ -1883,6 +1908,7 @@ fn nonnullable_node(
                         strict
                             .union(comparison_facts(e, scope, log, snapshot))
                             .union(equivalence_facts(e, scope, log, snapshot))
+                            .union(param_facts(e, scope, log, snapshot))
                     } else {
                         strict
                     }
@@ -2744,6 +2770,35 @@ fn equivalence_facts(
     }
     f.same.push((a.clone(), b.clone()));
     f.same.push((b, a));
+    f
+}
+
+/// `col = $n` (either way round) over a column ([`compared_column`]) and a
+/// bare query parameter, TRUE: the column is the parameter's value — one
+/// value for the whole execution (see [`Facts::params`]) — when the `=`
+/// is the built-in one and neither side is converted lossily on the way
+/// to it ([`StrictNode::ExactEquality`]: not an `int8` column compared as
+/// `float8`).
+fn param_facts(e: &ast::AExpr, scope: &Scope, log: &StrictLog, snapshot: &PgCatalog) -> Facts {
+    let mut f = Facts::default();
+    if e.kind != ast::AExprKind::AexprOp
+        || !log.trusts(e.location, StrictNode::BuiltinCompare)
+        || !log.trusts(e.location, StrictNode::ExactEquality)
+        || crate::expr::extract_string_fields(&e.name).join(".") != "="
+    {
+        return f;
+    }
+    let (Some(l), Some(r)) = (e.lexpr.as_ref(), e.rexpr.as_ref()) else {
+        return f;
+    };
+    let (column, param) = match (l, r) {
+        (_, ast::Node::ParamRef(p)) => (l, p),
+        (ast::Node::ParamRef(p), _) => (r, p),
+        _ => return f,
+    };
+    if let Some((c, _)) = compared_column(column, scope, snapshot) {
+        f.params.insert(c, param.number);
+    }
     f
 }
 
