@@ -205,7 +205,7 @@ pub(crate) enum AclObject {
 }
 
 impl AclObject {
-    fn oid(self) -> PgGenericOid {
+    pub(crate) fn oid(self) -> PgGenericOid {
         PgGenericOid::from_nonzero(match self {
             AclObject::Relation(oid) => oid.into_nonzero(),
             AclObject::Function(oid) => oid.into_nonzero(),
@@ -490,8 +490,9 @@ fn recursive_revoke(
     }
     loop {
         // The grantee may still have the grant options through another
-        // grantor (or as a superuser).
-        let still = grant_options_held(db, grantee_role, owner, &acl, revoke_privileges);
+        // grantor (or as a superuser). The object isn't known here: what an
+        // uncertain change may have granted on any object counts.
+        let still = grant_options_held(db, grantee_role, owner, None, &acl, revoke_privileges);
         let revoke = revoke_privileges & !still;
         if revoke == 0 {
             return Ok(acl);
@@ -521,33 +522,30 @@ fn recursive_revoke(
 /// The grant options `role` holds over `bits` in `acl` (PG's `aclmask` of
 /// `ACL_GRANT_OPTION_FOR(bits)`): the owner — or a role with its privileges
 /// (`has_privs_of_role`) — and a superuser implicitly hold every option.
+/// `object` is the object `acl` belongs to (for a column ACL, its
+/// relation), `None` when unknown.
 fn grant_options_held(
     db: &PgCatalog,
     role: RoleId,
     owner: RoleId,
+    object: Option<AclObject>,
     acl: &[AclItem],
     bits: u32,
 ) -> u32 {
     if bits == 0 {
         return 0;
     }
-    if db.roles.has_privs_of_role(role, owner)
-        || db.roles.is_superuser(role)
-        || may_have_gained_privileges(db, role)
-    {
+    if db.roles.has_privs_of_role(role, owner) || db.roles.is_superuser(role) {
         return bits;
     }
-    let mut result = 0;
+    let mut result = maybe_gained_privileges(db, role, object).1 & bits;
     for item in acl {
-        if may_have_lost(db, item) {
-            continue;
-        }
         let matches = match item.grantee {
             Grantee::Public => true,
             Grantee::Role(grantee) => grantee == role || db.roles.has_privs_of_role(role, grantee),
         };
         if matches {
-            result |= item.grant_options & bits;
+            result |= item.grant_options & !maybe_lost(db, item, object).1 & bits;
         }
     }
     result
@@ -618,71 +616,100 @@ fn select_best_grantor(
     (grantor, grant_options)
 }
 
-/// Whether `role` may hold privileges the catalog doesn't record, when
-/// checks read the upper bound of an uncertain catalog (see
-/// [`super::uncertain`]): it, or a role whose privileges it has, may have
-/// been granted some by code the analyzer couldn't follow.
-fn may_have_gained_privileges(db: &PgCatalog, role: RoleId) -> bool {
+/// The privileges and grant options `role` may hold on `object` that the
+/// catalog doesn't record, when checks read the upper bound of an
+/// uncertain catalog (see [`super::uncertain`]): those code the analyzer
+/// couldn't follow may have granted it, or a role whose privileges it has —
+/// on an object that existed then, unless a certain `GRANT` or `REVOKE`
+/// settled them since. Every one, for a role that may be a superuser.
+/// `None` is an object that always exists, or one not known.
+fn maybe_gained_privileges(db: &PgCatalog, role: RoleId, object: Option<AclObject>) -> (u32, u32) {
     let uncertain = &db.roles.uncertain;
     if super::uncertain::bound() != super::uncertain::Bound::Upper {
-        return false;
+        return (0, 0);
     }
     if uncertain.catalog {
-        return true;
+        return (u32::MAX, u32::MAX);
     }
     if uncertain.gained_privileges.is_empty() && uncertain.roles.is_empty() {
-        return false;
+        return (0, 0);
     }
-    db.roles.roles_with_privs_of(role).into_iter().any(|other| {
-        let name = db.roles.name(other);
+    let object = stamped_oid(db, object);
+    let (mut privileges, mut options) = (0, 0);
+    for other in db.roles.roles_with_privs_of(role) {
+        let other = db.roles.role_ref(other);
         // A role whose attributes may differ may be a superuser.
-        uncertain.gained_privileges.contains(name) || uncertain.roles.contains(name)
-    })
-}
-
-/// Whether ACL entry `item` may be gone, when checks read the lower bound
-/// of an uncertain catalog (see [`super::uncertain`]).
-fn may_have_lost(db: &PgCatalog, item: &AclItem) -> bool {
-    let uncertain = &db.roles.uncertain;
-    if super::uncertain::bound() != super::uncertain::Bound::Lower
-        || (uncertain.lost_privileges.is_empty() && !uncertain.catalog)
-    {
-        return false;
-    }
-    match item.grantee {
-        Grantee::Public => uncertain.lost_privileges.all || uncertain.catalog,
-        Grantee::Role(grantee) => {
-            uncertain.catalog || uncertain.lost_privileges.contains(db.roles.name(grantee))
+        if uncertain.roles.covers(other) {
+            return (u32::MAX, u32::MAX);
+        }
+        for entry in &uncertain.gained_privileges {
+            let (p, o) = entry.reach(other, object);
+            privileges |= p;
+            options |= o;
         }
     }
+    (privileges, options)
+}
+
+/// The privileges and grant options of ACL entry `item` (on `object`, see
+/// [`maybe_gained_privileges`]) that may be gone, when checks read the
+/// lower bound of an uncertain catalog (see [`super::uncertain`]).
+fn maybe_lost(db: &PgCatalog, item: &AclItem, object: Option<AclObject>) -> (u32, u32) {
+    let uncertain = &db.roles.uncertain;
+    if super::uncertain::bound() != super::uncertain::Bound::Lower {
+        return (0, 0);
+    }
+    if uncertain.catalog {
+        return (u32::MAX, u32::MAX);
+    }
+    let object = stamped_oid(db, object);
+    let (mut privileges, mut options) = (0, 0);
+    for entry in &uncertain.lost_privileges {
+        let (p, o) = match item.grantee {
+            Grantee::Public if entry.reaches_public(object) => (u32::MAX, u32::MAX),
+            Grantee::Public => (0, 0),
+            Grantee::Role(grantee) => entry.reach(db.roles.role_ref(grantee), object),
+        };
+        privileges |= p;
+        options |= o;
+    }
+    (privileges, options)
 }
 
 /// `aclmask` of plain privileges (`pg_class_aclmask` & co.'s core): the ACL
 /// entries for `role`, for PUBLIC, and for every role it has the privileges
-/// of.
+/// of. `object`: see [`grant_options_held`].
 fn aclmask_privileges(
     db: &PgCatalog,
     role: RoleId,
     owner: RoleId,
+    object: Option<AclObject>,
     acl: &[AclItem],
     mask: u32,
 ) -> u32 {
     if mask == 0 {
         return 0;
     }
-    if may_have_gained_privileges(db, role) {
+    let gained = maybe_gained_privileges(db, role, object).0 & mask;
+    if gained == mask {
         return mask;
     }
-    let acl: Vec<&AclItem> = acl.iter().filter(|item| !may_have_lost(db, item)).collect();
-    let mut result = 0;
-    for item in acl.iter().copied() {
+    let acl: Vec<AclItem> = acl
+        .iter()
+        .map(|item| AclItem {
+            privileges: item.privileges & !maybe_lost(db, item, object).0,
+            ..*item
+        })
+        .collect();
+    let mut result = gained;
+    for item in &acl {
         if matches!(item.grantee, Grantee::Public) || item.grantee == Grantee::Role(role) {
             result |= item.privileges & mask;
         }
     }
     let remaining = mask & !result;
     if remaining != 0 {
-        for item in acl.iter().copied() {
+        for item in &acl {
             let Grantee::Role(grantee) = item.grantee else {
                 continue;
             };
@@ -1062,6 +1089,7 @@ pub(crate) fn relation_created_dependent(db: &mut PgCatalog, relid: PgClassOid, 
 pub(crate) fn index_created(db: &mut PgCatalog, index: PgClassOid, table: PgClassOid) {
     let owner = db.owner_of(AclObject::Relation(table));
     db.dependent_object_created(AclObject::Relation(index), owner);
+    owner_inherited(db, AclObject::Relation(index), AclObject::Relation(table));
 }
 
 /// A new function / procedure / aggregate (`ProcedureCreate`).
@@ -1684,6 +1712,60 @@ fn apply_parameter_grant(
     Ok(())
 }
 
+/// A certain object-level `REVOKE` of `mask` on `object` settles what an
+/// uncertain change may have granted the grantees there (see
+/// [`super::uncertain::Uncertain::settle_privileges`]): only when it is
+/// made as the owner by a role certainly a superuser — the grantor an
+/// uncertain `GRANT` made as a superuser recorded. A `GRANT` settles
+/// nothing, and neither does a column-level `REVOKE`: an object-level one
+/// takes the columns' privileges too (`expand_all_col_privileges`), a
+/// column's doesn't take the object's.
+fn settle_uncertain(
+    interp: &mut PgCatalog,
+    object: AclObject,
+    stmt: &GrantStmt,
+    grantees: &[Grantee],
+    mask: u32,
+    grantor: RoleId,
+    owner: RoleId,
+) {
+    if stmt.is_grant
+        || interp.roles.uncertain.gained_privileges.is_empty()
+        || !interp.roles.same_real_role(grantor, owner)
+        || !super::symbolic::acts_as_superuser(interp)
+    {
+        return;
+    }
+    // `REVOKE GRANT OPTION FOR` keeps the privileges.
+    let privileges = if stmt.grant_option { 0 } else { mask };
+    let oid = object.oid().get();
+    for grantee in grantees {
+        if let Grantee::Role(role) = *grantee {
+            interp.roles.settle_privileges(oid, role, privileges, mask);
+        }
+    }
+}
+
+/// `object`, created now, takes its owner from `source` (`index_create`:
+/// the table's; a serial or identity column's sequence: the table's).
+/// When an uncertain change may have changed `source`'s owner, `object`'s
+/// may differ too: it counts as existing when that change ran.
+pub(crate) fn owner_inherited(db: &mut PgCatalog, object: AclObject, source: AclObject) {
+    let uncertain = &mut db.roles.uncertain;
+    if uncertain.owner_may_differ(source.oid().get()) {
+        uncertain.owner_inherited.insert(object.oid().get());
+    }
+}
+
+/// The OID by which uncertain changes reach `object`: `None` for one that
+/// took its owner from an object an owner change may have reached (see
+/// [`owner_inherited`]), which they reach as an object that always
+/// existed.
+fn stamped_oid(db: &PgCatalog, object: Option<AclObject>) -> Option<u32> {
+    let oid = object?.oid().get();
+    (!db.roles.uncertain.owner_inherited.contains(&oid)).then_some(oid)
+}
+
 /// Whether `role` has CREATE on the current database (`object_aclcheck`
 /// on it): its owner — the migrations' user — or a superuser does, and
 /// whoever a `GRANT CREATE ON DATABASE` reached; anyone once the
@@ -1692,7 +1774,7 @@ fn apply_parameter_grant(
 pub(crate) fn has_database_create(db: &PgCatalog, role: RoleId) -> bool {
     db.acls.database_unknown
         || db.roles.has_privs_of_role(role, db.roles.migrations_user)
-        || may_have_gained_privileges(db, role)
+        || maybe_gained_privileges(db, role, None).0 & bits::CREATE != 0
         || db.acls.database_create.iter().any(|g| match g {
             Grantee::Public => true,
             Grantee::Role(r) => db.roles.has_privs_of_role(role, *r),
@@ -1794,7 +1876,7 @@ fn apply_target_grant(
     if available == 0
         && !interp.roles.same_real_role(grantor, owner)
         && !interp.roles.is_superuser(grantor)
-        && aclmask_privileges(interp, grantor, owner, &old_acl, all) == 0
+        && aclmask_privileges(interp, grantor, owner, Some(object), &old_acl, all) == 0
         && grant_options_direct(grantor, owner, &old_acl, all) == 0
     {
         return Err(DdlError::UnsupportedDdl(format!(
@@ -1816,6 +1898,15 @@ fn apply_target_grant(
             owner,
         )?;
         interp.acls.items.insert(object, new_acl);
+        settle_uncertain(
+            interp,
+            object,
+            stmt,
+            grantees,
+            relation_mask,
+            grantor,
+            owner,
+        );
     }
     // Column privileges: the explicit lists, and a table-level REVOKE's
     // implicit revoke (`ExecGrant_Relation`, the SQL standard's rule). PG
@@ -2790,7 +2881,7 @@ impl PgCatalog {
         }
         let owner = self.owner_of(object);
         let acl = self.acl_of(object);
-        aclmask_privileges(self, role_id, owner, &acl, mask) & mask == mask
+        aclmask_privileges(self, role_id, owner, Some(object), &acl, mask) & mask == mask
     }
 
     /// The `WITH GRANT OPTION` form of [`Self::acl_kind_privilege`]
@@ -2814,7 +2905,7 @@ impl PgCatalog {
         }
         let owner = self.owner_of(object);
         let acl = self.acl_of(object);
-        grant_options_held(self, role_id, owner, &acl, mask) & mask == mask
+        grant_options_held(self, role_id, owner, Some(object), &acl, mask) & mask == mask
     }
 
     /// `has_table_privilege(role, relid, privilege)` (`pg_class_aclmask`):
@@ -2828,7 +2919,11 @@ impl PgCatalog {
         let Some(role_id) = self.known_role(role) else {
             return false;
         };
-        if self.roles.is_superuser(role_id) {
+        // A parameter always exists: an uncertain change may have granted
+        // on it whenever it ran.
+        if self.roles.is_superuser(role_id)
+            || maybe_gained_privileges(self, role_id, None).0 & bit != 0
+        {
             return true;
         }
         let Some((_, acl)) = self.acls.parameters.get(&name.to_ascii_lowercase()) else {
@@ -2869,7 +2964,7 @@ impl PgCatalog {
         let object = AclObject::Relation(relid);
         let owner = self.owner_of(object);
         let acl = self.acl_of(object);
-        let mut result = aclmask_privileges(self, role_id, owner, &acl, mask);
+        let mut result = aclmask_privileges(self, role_id, owner, Some(object), &acl, mask);
         if mask & bits::SELECT != 0
             && result & bits::SELECT == 0
             && self.has_predefined(role_id, "pg_read_all_data")
@@ -2914,7 +3009,7 @@ impl PgCatalog {
         let object = AclObject::Relation(relid);
         let owner = self.owner_of(object);
         let acl = self.acl_of(object);
-        let mut result = aclmask_privileges(self, role_id, owner, &acl, mask);
+        let mut result = aclmask_privileges(self, role_id, owner, Some(object), &acl, mask);
         if mask & bits::SELECT != 0
             && result & bits::SELECT == 0
             && self.has_predefined(role_id, "pg_read_all_data")
@@ -2955,7 +3050,15 @@ impl PgCatalog {
         }
         let owner = self.owner_of(AclObject::Relation(relid));
         let acl = self.column_acl_of(relid, attnum);
-        aclmask_privileges(self, role_id, owner, &acl, mask) & mask == mask
+        aclmask_privileges(
+            self,
+            role_id,
+            owner,
+            Some(AclObject::Relation(relid)),
+            &acl,
+            mask,
+        ) & mask
+            == mask
     }
 
     /// `has_any_column_privilege`: the privilege on the table or on any of
@@ -2985,7 +3088,15 @@ impl PgCatalog {
             .filter(|a| a.attnum > 0)
             .any(|a| {
                 let acl = self.column_acl_of(relid, a.attnum);
-                aclmask_privileges(self, role_id, owner, &acl, mask) & mask == mask
+                aclmask_privileges(
+                    self,
+                    role_id,
+                    owner,
+                    Some(AclObject::Relation(relid)),
+                    &acl,
+                    mask,
+                ) & mask
+                    == mask
             })
     }
 
@@ -3153,7 +3264,16 @@ impl PgCatalog {
         }
         let owner = self.owner_of(AclObject::Relation(relid));
         let acl = self.column_acl_of(relid, attnum);
-        if grant_options_held(self, role_id, owner, &acl, mask) & mask == mask {
+        if grant_options_held(
+            self,
+            role_id,
+            owner,
+            Some(AclObject::Relation(relid)),
+            &acl,
+            mask,
+        ) & mask
+            == mask
+        {
             return true;
         }
         self.has_table_privilege_with_grant_option(role, relid, privilege)
@@ -3185,7 +3305,15 @@ impl PgCatalog {
             .filter(|a| a.attnum > 0)
             .any(|a| {
                 let acl = self.column_acl_of(relid, a.attnum);
-                grant_options_held(self, role_id, owner, &acl, mask) & mask == mask
+                grant_options_held(
+                    self,
+                    role_id,
+                    owner,
+                    Some(AclObject::Relation(relid)),
+                    &acl,
+                    mask,
+                ) & mask
+                    == mask
             })
     }
 

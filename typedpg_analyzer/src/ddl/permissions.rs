@@ -80,7 +80,10 @@ pub(crate) fn restricted(db: &PgCatalog, role: RoleId) -> bool {
         return false;
     };
     let known = r.created || super::session::PREDEFINED_ROLES.contains(&r.name.as_str());
-    known && !r.superuser && !roles.uncertain.catalog && !roles.uncertain.roles.contains(&r.name)
+    known
+        && !r.superuser
+        && !roles.uncertain.catalog
+        && !roles.uncertain.roles.covers(roles.role_ref(role))
 }
 
 struct Checker<'a> {
@@ -112,9 +115,11 @@ fn relkind_word(relkind: RelKind) -> &'static str {
 }
 
 impl Checker<'_> {
-    /// `object_ownercheck` / `has_privs_of_role(role, owner)`.
+    /// `object_ownercheck` / `has_privs_of_role(role, owner)`. An object
+    /// that existed when an uncertain change may have changed owners may
+    /// be anyone's.
     fn owns(&self, object: AclObject) -> bool {
-        !self.db.roles.uncertain.owners.is_empty()
+        self.db.roles.uncertain.owner_may_differ(object.oid().get())
             || self
                 .db
                 .roles

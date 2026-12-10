@@ -398,3 +398,582 @@ fn triggers_toggled_over_unknown_tables_stay_defined() {
     )]);
     db.analyze("SELECT id FROM unc_trig_after").unwrap();
 }
+
+// ─── What an uncertain grant reaches (#329) ─────────────────────────────────
+
+/// A loop copying the table privileges of `{p}_old` to `{p}_new`, read
+/// from the catalog: what it grants, and on what, is uncertain.
+fn copy_grants(p: &str) -> String {
+    format!(
+        "DO $$
+         DECLARE grant_ record;
+         BEGIN
+           FOR grant_ IN
+             SELECT c.oid::regclass::text AS object, a.privilege_type AS privilege
+               FROM pg_class AS c, aclexplode(c.relacl) AS a
+              WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = '{p}_old')
+           LOOP
+             EXECUTE format('GRANT %s ON %s TO {p}_new', grant_.privilege, grant_.object);
+           END LOOP;
+         END $$;"
+    )
+}
+
+/// A loop making the roles a table names members of `{p}_new`: who is a
+/// member is uncertain.
+fn add_members(p: &str) -> String {
+    format!(
+        "DO $$
+         DECLARE m record;
+         BEGIN
+           FOR m IN SELECT db_role FROM {p}_machines WHERE db_role IS NOT NULL LOOP
+             EXECUTE format('GRANT {p}_new TO %I', m.db_role);
+           END LOOP;
+         END $$;"
+    )
+}
+
+/// The tables and roles of the #329 migrations that exist before the
+/// loops run: `{p}_machines`, `{p}_early_hits`, the groups, and
+/// `{p}_early`, a role that can read `{p}_early_hits`. (Not through a
+/// predefined role like `pg_read_all_data`: that role existed when the
+/// loops ran, so they may have made it a member of the group.)
+fn before_the_loops(p: &str) -> String {
+    format!(
+        "CREATE TABLE {p}_machines (db_role text);
+         CREATE TABLE {p}_early_hits (key text NOT NULL);
+         CREATE ROLE {p}_old NOLOGIN;
+         GRANT SELECT ON {p}_machines TO {p}_old;
+         GRANT DELETE ON {p}_early_hits TO {p}_old;
+         CREATE ROLE {p}_new NOLOGIN;
+         CREATE ROLE {p}_early;
+         GRANT SELECT ON {p}_early_hits TO {p}_early;"
+    )
+}
+
+#[track_caller]
+fn assert_denied(db: &PgCatalog, role: &str, sql: &str, table: &str) {
+    let err = db.analyze_as(sql, role).unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with(&format!("permission denied for table {table}")),
+        "{role} running {sql}: {err}"
+    );
+}
+
+#[test]
+fn grants_and_members_a_loop_may_add_reach_no_later_table_or_role() {
+    // The reproduction of #329: the loops ran before `hits` and the
+    // analysis role existed, so they can't have granted anything on that
+    // table, nor made that role a member of the group.
+    let p = "unc329a";
+    let db = build_db(&[
+        (
+            "0001.sql",
+            &format!(
+                "CREATE TABLE {p}_machines (db_role text);
+                 CREATE ROLE {p}_old NOLOGIN;
+                 GRANT SELECT ON {p}_machines TO {p}_old;"
+            ),
+        ),
+        (
+            "0002.sql",
+            &format!(
+                "CREATE ROLE {p}_new NOLOGIN;\n{}\n{}",
+                copy_grants(p),
+                add_members(p)
+            ),
+        ),
+        (
+            "0003.sql",
+            &format!("CREATE TABLE {p}_hits (key text NOT NULL, until timestamptz NOT NULL);"),
+        ),
+        (
+            "9000_roles.sql",
+            &format!(
+                "CREATE ROLE {p}_owner;
+                 GRANT pg_read_all_data TO {p}_owner;
+                 CREATE ROLE {p}_other;
+                 GRANT pg_read_all_data TO {p}_other;"
+            ),
+        ),
+    ]);
+    let hits = format!("{p}_hits");
+    let delete = format!("DELETE FROM {hits} WHERE key = $1");
+    assert_denied(&db, &format!("{p}_other"), &delete, &hits);
+    assert_denied(&db, &format!("{p}_owner"), &delete, &hits);
+    // What the role can read stays readable.
+    db.analyze_as(&format!("SELECT key FROM {hits}"), &format!("{p}_other"))
+        .unwrap();
+}
+
+#[test]
+fn an_uncertain_grant_reaches_the_tables_and_roles_that_existed_then() {
+    let p = "unc329b";
+    let db = build_db(&[
+        ("0001.sql", &before_the_loops(p)),
+        (
+            "0002.sql",
+            &format!("{}\n{}", copy_grants(p), add_members(p)),
+        ),
+        (
+            "0003.sql",
+            &format!(
+                "CREATE TABLE {p}_late_hits (key text NOT NULL);
+                 GRANT SELECT ON {p}_late_hits TO {p}_early;
+                 CREATE ROLE {p}_late;
+                 GRANT SELECT ON {p}_early_hits, {p}_late_hits TO {p}_late;
+                 CREATE ROLE {p}_late_reader;
+                 GRANT pg_read_all_data TO {p}_late_reader;"
+            ),
+        ),
+    ]);
+    let (early, late) = (format!("{p}_early"), format!("{p}_late"));
+    let delete = |table: &str| format!("DELETE FROM {p}_{table} WHERE key = $1");
+    // The early role may be a member of the group, which may delete from
+    // the early table: soundness keeps that allowed.
+    db.analyze_as(&delete("early_hits"), &early).unwrap();
+    // Nothing reaches the table created afterwards…
+    assert_denied(&db, &early, &delete("late_hits"), &format!("{p}_late_hits"));
+    // …nor the role created afterwards.
+    assert_denied(
+        &db,
+        &late,
+        &delete("early_hits"),
+        &format!("{p}_early_hits"),
+    );
+    assert_denied(&db, &late, &delete("late_hits"), &format!("{p}_late_hits"));
+    // But a role that existed may have been made a member, and a later
+    // role holding its privileges gets what it may have.
+    db.analyze_as(&delete("early_hits"), &format!("{p}_late_reader"))
+        .unwrap();
+}
+
+#[test]
+fn either_loop_alone_grants_nothing_a_role_can_use() {
+    // Without the members the group's privileges reach nobody; without
+    // the privileges the members gain nothing.
+    let p = "unc329c";
+    let early = format!("{p}_early");
+    let delete = format!("DELETE FROM {p}_early_hits WHERE key = $1");
+    let table = format!("{p}_early_hits");
+    for loop_ in [copy_grants(p), add_members(p)] {
+        let db = build_db(&[("0001.sql", &before_the_loops(p)), ("0002.sql", &loop_)]);
+        assert_denied(&db, &early, &delete, &table);
+    }
+}
+
+#[test]
+fn a_certain_revoke_settles_what_a_loop_may_have_granted() {
+    // A superuser's REVOKE after the loops takes whatever they granted as a
+    // superuser: the membership, or the group's privileges on every table.
+    let p = "unc329d";
+    let early = format!("{p}_early");
+    let delete = format!("DELETE FROM {p}_early_hits WHERE key = $1");
+    let table = format!("{p}_early_hits");
+    for revoke in [
+        format!("REVOKE {p}_new FROM {p}_early;"),
+        format!("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {p}_new;"),
+    ] {
+        let db = build_db(&[
+            ("0001.sql", &before_the_loops(p)),
+            (
+                "0002.sql",
+                &format!("{}\n{}", copy_grants(p), add_members(p)),
+            ),
+            ("0003.sql", &revoke),
+        ]);
+        assert_denied(&db, &early, &delete, &table);
+    }
+    // A REVOKE of only the grant option leaves the privileges uncertain.
+    let db = build_db(&[
+        ("0001.sql", &before_the_loops(p)),
+        (
+            "0002.sql",
+            &format!("{}\n{}", copy_grants(p), add_members(p)),
+        ),
+        (
+            "0003.sql",
+            &format!("REVOKE GRANT OPTION FOR ALL ON ALL TABLES IN SCHEMA public FROM {p}_new;"),
+        ),
+    ]);
+    db.analyze_as(&delete, &early).unwrap();
+}
+
+#[test]
+fn a_revoke_leaves_what_a_loop_granted_as_another_grantor() {
+    // The loops ran as a role that isn't a superuser: their grants are
+    // recorded as that role's, which a superuser's REVOKE doesn't take.
+    let p = "unc329e";
+    let early = format!("{p}_early");
+    let delete = format!("DELETE FROM {p}_early_hits WHERE key = $1");
+    let setup = format!(
+        "{}
+         CREATE ROLE {p}_adm;
+         GRANT SELECT ON {p}_machines TO {p}_adm;
+         GRANT {p}_new TO {p}_adm WITH ADMIN OPTION;
+         GRANT DELETE ON {p}_early_hits TO {p}_new;",
+        before_the_loops(p)
+    );
+    let db = build_db(&[
+        ("0001.sql", &setup),
+        (
+            "0002.sql",
+            &format!(
+                "SET ROLE {p}_adm;\n{}\nRESET ROLE;\nREVOKE {p}_new FROM {p}_early;",
+                add_members(p)
+            ),
+        ),
+    ]);
+    db.analyze_as(&delete, &early).unwrap();
+    // The roles live in the mirror's cluster: drop them before the next
+    // case creates them again.
+    drop(db);
+    // The same for privileges: the role granted what it holds the grant
+    // option of, as itself (and nothing of what it only holds).
+    let setup = format!(
+        "{}
+         CREATE ROLE {p}_adm;
+         GRANT SELECT ON {p}_machines TO {p}_adm;
+         GRANT DELETE ON {p}_early_hits TO {p}_adm WITH GRANT OPTION;
+         GRANT {p}_new TO {p}_early;",
+        before_the_loops(p)
+    );
+    let db = build_db(&[
+        ("0001.sql", &setup),
+        (
+            "0002.sql",
+            &format!(
+                "SET ROLE {p}_adm;\n{}\nRESET ROLE;
+                 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {p}_new;",
+                copy_grants(p)
+            ),
+        ),
+    ]);
+    db.analyze_as(&delete, &early).unwrap();
+    drop(db);
+    // A grant to PUBLIC reaches every role, and a REVOKE from one role
+    // doesn't take it.
+    let db = build_db(&[
+        ("0001.sql", &before_the_loops(p)),
+        (
+            "0002.sql",
+            &format!(
+                "DO $$
+                 DECLARE m record;
+                 BEGIN
+                   FOR m IN SELECT db_role FROM {p}_machines LOOP
+                     EXECUTE format('GRANT DELETE ON %I TO PUBLIC', m.db_role);
+                   END LOOP;
+                 END $$;
+                 REVOKE ALL ON {p}_early_hits FROM {p}_early;
+                 GRANT SELECT ON {p}_early_hits TO {p}_early;"
+            ),
+        ),
+    ]);
+    db.analyze_as(&delete, &early).unwrap();
+}
+
+#[test]
+fn what_a_loop_may_have_granted_follows_a_renamed_role() {
+    // The loop may have granted the group SELECT (PG's does); renamed
+    // afterwards, the group keeps it, and so does its member.
+    let p = "unc329f";
+    let db = build_db(&[
+        ("0001.sql", &before_the_loops(p)),
+        (
+            "0002.sql",
+            &format!(
+                "{}
+                 CREATE ROLE {p}_member;
+                 GRANT {p}_new TO {p}_member;
+                 ALTER ROLE {p}_new RENAME TO {p}_renamed;",
+                copy_grants(p)
+            ),
+        ),
+    ]);
+    db.analyze_as(
+        &format!("SELECT db_role FROM {p}_machines"),
+        &format!("{p}_member"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_role_created_after_a_loop_altering_roles_keeps_its_attributes() {
+    // The loop may have made any role then existing a superuser; one
+    // created afterwards is what its CREATE ROLE says.
+    let p = "unc329g";
+    let db = build_db(&[
+        (
+            "0001.sql",
+            &format!(
+                "CREATE TABLE {p}_t (k text);
+                 CREATE TABLE {p}_names (name text);
+                 DO $$
+                 DECLARE r record;
+                 BEGIN
+                   FOR r IN SELECT name FROM {p}_names LOOP
+                     EXECUTE format('ALTER ROLE %I SUPERUSER', r.name);
+                   END LOOP;
+                 END $$;"
+            ),
+        ),
+        ("0002.sql", &format!("CREATE ROLE {p}_late;")),
+    ]);
+    assert_denied(
+        &db,
+        &format!("{p}_late"),
+        &format!("DELETE FROM {p}_t"),
+        &format!("{p}_t"),
+    );
+}
+
+/// A loop over the names `{p}_names` holds, running `body` with the name in
+/// `r.name`.
+fn over_names(p: &str, body: &str) -> String {
+    format!(
+        "DO $$
+         DECLARE r record;
+         BEGIN
+           FOR r IN SELECT name FROM {p}_names LOOP
+             {body}
+           END LOOP;
+         END $$;"
+    )
+}
+
+#[test]
+fn a_grant_that_may_be_to_public_reaches_roles_created_later() {
+    // PUBLIC is every role, whenever created: the role stamp doesn't cut a
+    // grant whose grantee may be PUBLIC (`TO PUBLIC`, or `%I` of 'public',
+    // which parses as PUBLIC), nor default privileges granted that way.
+    let cases = [
+        (
+            "unc329h",
+            "'unc329h_t'",
+            "EXECUTE format('GRANT DELETE ON %I TO PUBLIC', r.name);",
+            false,
+        ),
+        (
+            "unc329i",
+            "'public'",
+            "EXECUTE format('GRANT DELETE ON unc329i_t TO %I', r.name);",
+            false,
+        ),
+        (
+            "unc329j",
+            "'public'",
+            "EXECUTE format('ALTER DEFAULT PRIVILEGES GRANT DELETE ON TABLES TO %I', r.name);",
+            true,
+        ),
+    ];
+    for (p, name, body, table_later) in cases {
+        let table = format!("CREATE TABLE {p}_t (k text);");
+        let (before, after) = if table_later {
+            (String::new(), table)
+        } else {
+            (table, String::new())
+        };
+        let db = build_db(&[
+            (
+                "0001.sql",
+                &format!(
+                    "{before}
+                     CREATE TABLE {p}_names (name text);
+                     INSERT INTO {p}_names VALUES ({name});
+                     {}",
+                    over_names(p, body)
+                ),
+            ),
+            ("0002.sql", &format!("{after}\nCREATE ROLE {p}_late;")),
+        ]);
+        db.analyze_as(&format!("DELETE FROM {p}_t"), &format!("{p}_late"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_certain_grant_settles_nothing_an_uncertain_one_of_another_grantor_did() {
+    // The certain grant is revoked again, by its own grantor: the uncertain
+    // one, recorded under another grantor, may remain.
+    let setup = |p: &str| {
+        format!(
+            "CREATE TABLE {p}_hits (key text);
+             CREATE TABLE {p}_machines (db_role text);
+             INSERT INTO {p}_machines VALUES ('{p}_early');
+             CREATE ROLE {p}_early;
+             CREATE ROLE {p}_adm;
+             GRANT SELECT ON {p}_machines TO {p}_adm;
+             GRANT DELETE ON {p}_hits TO {p}_adm WITH GRANT OPTION;"
+        )
+    };
+    let loop_ = |p: &str, grantee: &str| {
+        format!(
+            "DO $$
+             DECLARE m record;
+             BEGIN
+               FOR m IN SELECT db_role FROM {p}_machines LOOP
+                 EXECUTE format('GRANT DELETE ON {p}_hits TO %I', {grantee});
+               END LOOP;
+             END $$;"
+        )
+    };
+    // The loop grants as `adm`; the superuser grants and revokes its own.
+    let p = "unc329k";
+    let db = build_db(&[
+        ("0001.sql", &setup(p)),
+        (
+            "0002.sql",
+            &format!(
+                "SET ROLE {p}_adm;\n{}\nRESET ROLE;
+                 GRANT DELETE ON {p}_hits TO {p}_early;
+                 REVOKE DELETE ON {p}_hits FROM {p}_early;",
+                loop_(p, "m.db_role")
+            ),
+        ),
+    ]);
+    db.analyze_as(&format!("DELETE FROM {p}_hits"), &format!("{p}_early"))
+        .unwrap();
+    // The loop grants as the owner; `adm` grants and revokes its own.
+    let p = "unc329l";
+    let db = build_db(&[
+        ("0001.sql", &setup(p)),
+        (
+            "0002.sql",
+            &format!(
+                "{}
+                 SET ROLE {p}_adm;
+                 GRANT DELETE ON {p}_hits TO {p}_early;
+                 REVOKE DELETE ON {p}_hits FROM {p}_early;
+                 RESET ROLE;",
+                loop_(p, &format!("'{p}_early'"))
+            ),
+        ),
+    ]);
+    db.analyze_as(&format!("DELETE FROM {p}_hits"), &format!("{p}_early"))
+        .unwrap();
+}
+
+#[test]
+fn objects_created_later_take_the_owner_an_uncertain_change_may_have_set() {
+    // A serial column's sequence, created after the loop, is owned by the
+    // table's owner — whoever the loop may have made that.
+    let p = "unc329m";
+    let db = build_db(&[
+        (
+            "0001.sql",
+            &format!(
+                "CREATE TABLE {p}_t (k text);
+                 CREATE ROLE {p}_x;
+                 CREATE TABLE {p}_names (name text);
+                 INSERT INTO {p}_names VALUES ('{p}_x');
+                 {}",
+                over_names(
+                    p,
+                    &format!("EXECUTE format('ALTER TABLE {p}_t OWNER TO %I', r.name);")
+                )
+            ),
+        ),
+        (
+            "0002.sql",
+            &format!("ALTER TABLE {p}_t ADD COLUMN id serial;"),
+        ),
+    ]);
+    db.analyze_as(
+        &format!("SELECT nextval('{p}_t_id_seq')"),
+        &format!("{p}_x"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_role_a_loop_may_have_created_may_exist_before_it_is_created_again() {
+    // `CREATE ROLE` whose duplicate error a handler swallows: the role may
+    // be the one the loop created, a member of the group (or a superuser).
+    for (p, options) in [("unc329n", "IN ROLE unc329n_g"), ("unc329o", "SUPERUSER")] {
+        let db = build_db(&[
+            (
+                "0001.sql",
+                &format!(
+                    "CREATE TABLE {p}_t (k text);
+                     CREATE ROLE {p}_g;
+                     GRANT DELETE ON {p}_t TO {p}_g;
+                     CREATE TABLE {p}_names (name text);
+                     INSERT INTO {p}_names VALUES ('{p}_app');
+                     {}",
+                    over_names(
+                        p,
+                        &format!("EXECUTE format('CREATE ROLE %I {options}', r.name);")
+                    )
+                ),
+            ),
+            (
+                "0002.sql",
+                &format!(
+                    "DO $$
+                     BEGIN
+                       CREATE ROLE {p}_app;
+                     EXCEPTION WHEN duplicate_object THEN NULL;
+                     END $$;"
+                ),
+            ),
+        ]);
+        db.analyze_as(&format!("DELETE FROM {p}_t"), &format!("{p}_app"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_revoke_from_public_that_may_be_rolled_back_keeps_reaching_later_roles() {
+    // The block's subtransaction may roll back (here it does: the loop
+    // divides by zero), and with it a REVOKE of what PUBLIC holds — a
+    // plain one, or a CASCADE taking what a grantee passed on to PUBLIC.
+    // PUBLIC's grant then reaches every role: one that existed before the
+    // block, and one created afterwards.
+    for (p, setup, revoke) in [
+        (
+            "unc329p",
+            "GRANT DELETE ON unc329p_t TO PUBLIC;",
+            "REVOKE DELETE ON unc329p_t FROM PUBLIC;",
+        ),
+        (
+            "unc329q",
+            "CREATE ROLE unc329q_g;
+             GRANT DELETE ON unc329q_t TO unc329q_g WITH GRANT OPTION;
+             SET ROLE unc329q_g;
+             GRANT DELETE ON unc329q_t TO PUBLIC;
+             RESET ROLE;",
+            "REVOKE GRANT OPTION FOR DELETE ON unc329q_t FROM unc329q_g CASCADE;",
+        ),
+    ] {
+        let db = build_db(&[
+            (
+                "0001.sql",
+                &format!(
+                    "CREATE TABLE {p}_t (k text);
+                     {setup}
+                     CREATE ROLE {p}_early;
+                     CREATE TABLE {p}_names (name text);
+                     INSERT INTO {p}_names VALUES ('0');
+                     DO $$
+                     DECLARE r record;
+                     BEGIN
+                       BEGIN
+                         {revoke}
+                         FOR r IN SELECT name FROM {p}_names LOOP
+                           EXECUTE format('SELECT 1/%s', r.name);
+                         END LOOP;
+                       EXCEPTION WHEN OTHERS THEN NULL;
+                       END;
+                     END $$;"
+                ),
+            ),
+            ("0002.sql", &format!("CREATE ROLE {p}_late;")),
+        ]);
+        for role in ["early", "late"] {
+            db.analyze_as(&format!("DELETE FROM {p}_t"), &format!("{p}_{role}"))
+                .unwrap();
+        }
+    }
+}

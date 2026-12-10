@@ -11,6 +11,12 @@
 //! dropped, the routines it may have redefined — or, when even the kind of
 //! statement is unknown, the whole catalog.
 //!
+//! A change is recorded with when it ran ([`Stamp`]): a `GRANT` reaches only
+//! the objects and roles that existed then, never the ones created
+//! afterwards. A later, certain `GRANT` or `REVOKE` settles again what it
+//! names (see [`Uncertain::settle_privileges`],
+//! [`Uncertain::settle_membership`]).
+//!
 //! The rule is soundness: nothing the analyzer reports may depend on what
 //! is uncertain. Privilege checks read the catalog at its *upper bound*
 //! ([`Bound::Upper`]: every privilege and membership that may have been
@@ -19,6 +25,8 @@
 //! accept whatever PostgreSQL holds in between.
 
 use std::collections::BTreeSet;
+
+use super::roles::RoleId;
 
 /// A set of roles, by name: some roles, or every role.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,31 +71,296 @@ impl RoleScope {
             }
         }
     }
+
+    /// The role named `old` is named `new` now.
+    fn rename(&mut self, old: &str, new: &str) {
+        if self.names.remove(old) {
+            self.names.insert(new.to_owned());
+        }
+    }
+}
+
+/// When an uncertain change was recorded: the OID the next object would
+/// get, and the id the next role would. OIDs are never handed out twice,
+/// so an object with an OID at or above `objects` was created afterwards,
+/// as was a role the migrations created with an id at or above `roles`:
+/// the change can't have reached them. The default — a change not yet
+/// recorded — reaches everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) objects: u32,
+    pub(crate) roles: u32,
+}
+
+impl Default for Stamp {
+    fn default() -> Self {
+        Stamp {
+            objects: u32::MAX,
+            roles: u32::MAX,
+        }
+    }
+}
+
+impl Stamp {
+    /// The earlier of the two: a change already recorded keeps its stamp.
+    fn min(self, other: Stamp) -> Stamp {
+        Stamp {
+            objects: self.objects.min(other.objects),
+            roles: self.roles.min(other.roles),
+        }
+    }
+
+    /// The later of the two: what reaches whatever either reaches.
+    fn max(self, other: Stamp) -> Stamp {
+        Stamp {
+            objects: self.objects.max(other.objects),
+            roles: self.roles.max(other.roles),
+        }
+    }
+
+    /// Whether the object with OID `object` existed then. `None` is one
+    /// that always exists (the database, a configuration parameter).
+    pub(crate) fn object_existed(self, object: Option<u32>) -> bool {
+        object.is_none_or(|oid| oid < self.objects)
+    }
+
+    /// Whether `role` existed then: a role the migrations didn't create
+    /// (a predefined one, or one they only name) always did.
+    pub(crate) fn role_existed(self, role: RoleRef<'_>) -> bool {
+        !role.created || role.id.0 < self.roles
+    }
+}
+
+/// A role an uncertain change may reach: its name (what the change names),
+/// its id, and whether the migrations created it (see [`Stamp`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RoleRef<'a> {
+    pub(crate) id: RoleId,
+    pub(crate) name: &'a str,
+    pub(crate) created: bool,
+}
+
+/// Roles a change may have touched, and when it was recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StampedScope {
+    pub(crate) scope: RoleScope,
+    pub(crate) stamp: Stamp,
+}
+
+impl StampedScope {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.scope.is_empty()
+    }
+
+    /// Whether the scope names `name`, whenever that role was created.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.scope.contains(name)
+    }
+
+    /// Whether the change may have touched `role`: one it names that
+    /// existed when it was recorded.
+    pub(crate) fn covers(&self, role: RoleRef<'_>) -> bool {
+        self.scope.contains(role.name) && self.stamp.role_existed(role)
+    }
+
+    /// Whether the change may have touched the object with OID `object`:
+    /// one that existed when it was recorded.
+    pub(crate) fn covers_object(&self, object: Option<u32>) -> bool {
+        !self.scope.is_empty() && self.stamp.object_existed(object)
+    }
+
+    pub(crate) fn add_all(&mut self) {
+        self.scope.add_all();
+    }
+
+    pub(crate) fn merge_scope(&mut self, scope: &RoleScope) {
+        self.scope.merge(scope);
+    }
+
+    fn merge(&mut self, other: &StampedScope) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        self.scope.merge(&other.scope);
+        self.stamp = self.stamp.max(other.stamp);
+    }
+}
+
+/// Privileges code the analyzer couldn't follow may have granted (or, in
+/// [`Uncertain::lost_privileges`], revoked): on any object, with grant
+/// option, to the roles of `grantees`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MaybePrivileges {
+    pub(crate) grantees: RoleScope,
+    /// Objects created after the change may be reached too: default
+    /// privileges, a role that may have become a superuser. Otherwise only
+    /// the objects that existed when it ran are ([`Stamp`]).
+    pub(crate) later_objects: bool,
+    /// The grants are recorded as made by each object's owner (a superuser
+    /// ran the `GRANT`, without `GRANTED BY`; default privileges): a later
+    /// `REVOKE` made as the owner takes them.
+    pub(crate) by_owner: bool,
+    /// The grantees may include PUBLIC (a `GRANT` to any role): what it
+    /// granted reaches every role, the ones created later too, and a
+    /// `REVOKE` from one role doesn't take it.
+    pub(crate) public: bool,
+    pub(crate) stamp: Stamp,
+    /// What a later, certain `GRANT` or `REVOKE` settled: there, what the
+    /// catalog records holds again.
+    pub(crate) settled: Vec<Settled>,
+}
+
+/// Privileges and grant options of one role on one object a certain
+/// `GRANT` or `REVOKE` made known again, after an uncertain change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub(crate) object: u32,
+    pub(crate) role: RoleId,
+    pub(crate) privileges: u32,
+    pub(crate) options: u32,
+}
+
+impl MaybePrivileges {
+    pub(crate) fn new(grantees: RoleScope) -> Self {
+        MaybePrivileges {
+            grantees,
+            later_objects: false,
+            by_owner: false,
+            public: false,
+            stamp: Stamp::default(),
+            settled: Vec::new(),
+        }
+    }
+
+    /// The same change, whatever was settled since.
+    fn same_change(&self, other: &MaybePrivileges) -> bool {
+        self.grantees == other.grantees
+            && self.later_objects == other.later_objects
+            && self.by_owner == other.by_owner
+            && self.public == other.public
+            && self.stamp == other.stamp
+    }
+
+    fn reaches_object(&self, object: Option<u32>) -> bool {
+        self.later_objects || self.stamp.object_existed(object)
+    }
+
+    /// The privileges and grant options of `role` on `object` the change
+    /// may have reached: every one, but those settled since. `None` is an
+    /// object that always exists, which nothing settles.
+    pub(crate) fn reach(&self, role: RoleRef<'_>, object: Option<u32>) -> (u32, u32) {
+        // A grant that may be to PUBLIC reaches the roles created later too.
+        if !self.grantees.contains(role.name)
+            || (!self.public && !self.stamp.role_existed(role))
+            || !self.reaches_object(object)
+        {
+            return (0, 0);
+        }
+        let (mut privileges, mut options) = (u32::MAX, u32::MAX);
+        if let Some(object) = object {
+            for s in &self.settled {
+                if s.object == object && s.role == role.id {
+                    privileges &= !s.privileges;
+                    options &= !s.options;
+                }
+            }
+        }
+        (privileges, options)
+    }
+
+    /// Whether the change may have reached what `object` grants PUBLIC.
+    pub(crate) fn reaches_public(&self, object: Option<u32>) -> bool {
+        self.grantees.all && self.reaches_object(object)
+    }
+}
+
+/// Memberships code the analyzer couldn't follow may have granted (or, in
+/// [`Uncertain::lost_memberships`], revoked): every role of `members` in
+/// every role of `roles`, with every option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MaybeMemberships {
+    pub(crate) roles: RoleScope,
+    pub(crate) members: RoleScope,
+    /// The grants are recorded as made by the bootstrap superuser (a
+    /// superuser made them, without `GRANTED BY`): a superuser's later
+    /// `REVOKE` takes them.
+    pub(crate) by_bootstrap: bool,
+    pub(crate) stamp: Stamp,
+    /// `(role, member)` pairs a later, certain `REVOKE` settled.
+    pub(crate) settled: Vec<(RoleId, RoleId)>,
+}
+
+impl MaybeMemberships {
+    pub(crate) fn new(roles: RoleScope, members: RoleScope) -> Self {
+        MaybeMemberships {
+            roles,
+            members,
+            by_bootstrap: false,
+            stamp: Stamp::default(),
+            settled: Vec::new(),
+        }
+    }
+
+    /// The same change, whatever was settled since.
+    fn same_change(&self, other: &MaybeMemberships) -> bool {
+        self.roles == other.roles
+            && self.members == other.members
+            && self.by_bootstrap == other.by_bootstrap
+            && self.stamp == other.stamp
+    }
+
+    /// Whether the change may have made `member` a member of `role`: both
+    /// existed then, and no certain `REVOKE` settled it since.
+    pub(crate) fn reaches(&self, role: RoleRef<'_>, member: RoleRef<'_>) -> bool {
+        self.roles.contains(role.name)
+            && self.members.contains(member.name)
+            && self.stamp.role_existed(role)
+            && self.stamp.role_existed(member)
+            && !self.settled.contains(&(role.id, member.id))
+    }
+}
+
+/// Add `entry` to `list`, unless the same change is there already (with
+/// what was settled since: that still holds).
+fn push_change<T: Clone>(list: &mut Vec<T>, entry: &T, same: impl Fn(&T, &T) -> bool) {
+    if !list.iter().any(|e| same(e, entry)) {
+        list.push(entry.clone());
+    }
 }
 
 /// What code the analyzer couldn't follow may have changed. Empty when the
 /// catalog is certain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Uncertain {
-    /// Roles that may hold privileges (on any object, with grant option)
-    /// the catalog doesn't record: grantees of a `GRANT` that may have run,
-    /// new owners of an `ALTER ... OWNER` that may have run.
-    pub(crate) gained_privileges: RoleScope,
-    /// Roles whose recorded privileges may be gone: grantees of a `REVOKE`
-    /// that may have run.
-    pub(crate) lost_privileges: RoleScope,
-    /// Memberships that may exist although the catalog lacks them: `(role,
-    /// member)` scopes, every role of the first a member's of every role of
-    /// the second (with every option).
-    pub(crate) gained_memberships: Vec<(RoleScope, RoleScope)>,
-    /// Recorded memberships that may be gone, as `(role, member)` scopes.
-    pub(crate) lost_memberships: Vec<(RoleScope, RoleScope)>,
+    /// Privileges roles may hold (with grant option) the catalog doesn't
+    /// record: grantees of a `GRANT` that may have run, new owners of an
+    /// `ALTER ... OWNER` that may have run.
+    pub(crate) gained_privileges: Vec<MaybePrivileges>,
+    /// Recorded privileges that may be gone: grantees of a `REVOKE` that
+    /// may have run.
+    pub(crate) lost_privileges: Vec<MaybePrivileges>,
+    /// Memberships that may exist although the catalog lacks them.
+    pub(crate) gained_memberships: Vec<MaybeMemberships>,
+    /// Recorded memberships that may be gone.
+    pub(crate) lost_memberships: Vec<MaybeMemberships>,
     /// Roles that may exist, not exist, or have other attributes or
     /// settings than the catalog records.
-    pub(crate) roles: RoleScope,
+    pub(crate) roles: StampedScope,
     /// Roles that may own objects other than the ones the catalog says, or
-    /// may no longer own them.
-    pub(crate) owners: RoleScope,
+    /// may no longer own them (of the objects that existed then).
+    pub(crate) owners: StampedScope,
+    /// Objects created after an owner change, that took their owner from
+    /// an object it may have reached (an index's table, a serial column's
+    /// sequence), by OID: they count as existing then.
+    pub(crate) owner_inherited: BTreeSet<u32>,
+    /// Roles an uncertain `CREATE ROLE` (or a rename) may have created: one
+    /// the migrations create later under that name may have existed then
+    /// (a `CREATE ROLE` whose duplicate error a handler swallows).
+    pub(crate) created_roles: RoleScope,
     /// The default privileges (`pg_default_acl`) may differ.
     pub(crate) default_acls: bool,
     /// Existing routines may have been redefined (`CREATE OR REPLACE` of a
@@ -110,7 +383,6 @@ impl Uncertain {
 
     /// Whether what a privilege check reads may differ from the catalog:
     /// privileges, memberships, role attributes, owners, default ACLs.
-    #[cfg_attr(not(feature = "pg_sanity"), allow(dead_code))]
     pub(crate) fn privileges(&self) -> bool {
         !self.gained_privileges.is_empty()
             || !self.lost_privileges.is_empty()
@@ -122,20 +394,63 @@ impl Uncertain {
             || self.catalog
     }
 
-    pub(crate) fn merge(&mut self, other: &Uncertain) {
-        self.gained_privileges.merge(&other.gained_privileges);
-        self.lost_privileges.merge(&other.lost_privileges);
-        for pair in &other.gained_memberships {
-            if !self.gained_memberships.contains(pair) {
-                self.gained_memberships.push(pair.clone());
+    /// Record that the changes `self` holds ran by `stamp` (see [`Stamp`]):
+    /// one recorded before keeps its own.
+    pub(crate) fn stamp(&mut self, stamp: Stamp) {
+        for entry in self
+            .gained_privileges
+            .iter_mut()
+            .chain(self.lost_privileges.iter_mut())
+        {
+            entry.stamp = entry.stamp.min(stamp);
+        }
+        for entry in self
+            .gained_memberships
+            .iter_mut()
+            .chain(self.lost_memberships.iter_mut())
+        {
+            entry.stamp = entry.stamp.min(stamp);
+        }
+        for scope in [&mut self.roles, &mut self.owners] {
+            if !scope.is_empty() {
+                scope.stamp = scope.stamp.min(stamp);
             }
         }
-        for pair in &other.lost_memberships {
-            if !self.lost_memberships.contains(pair) {
-                self.lost_memberships.push(pair.clone());
-            }
+    }
+
+    pub(crate) fn merge(&mut self, other: &Uncertain) {
+        for entry in &other.gained_privileges {
+            push_change(
+                &mut self.gained_privileges,
+                entry,
+                MaybePrivileges::same_change,
+            );
+        }
+        for entry in &other.lost_privileges {
+            push_change(
+                &mut self.lost_privileges,
+                entry,
+                MaybePrivileges::same_change,
+            );
+        }
+        for entry in &other.gained_memberships {
+            push_change(
+                &mut self.gained_memberships,
+                entry,
+                MaybeMemberships::same_change,
+            );
+        }
+        for entry in &other.lost_memberships {
+            push_change(
+                &mut self.lost_memberships,
+                entry,
+                MaybeMemberships::same_change,
+            );
         }
         self.roles.merge(&other.roles);
+        self.owner_inherited
+            .extend(other.owner_inherited.iter().copied());
+        self.created_roles.merge(&other.created_roles);
         self.owners.merge(&other.owners);
         self.default_acls |= other.default_acls;
         self.routines |= other.routines;
@@ -145,19 +460,47 @@ impl Uncertain {
     }
 
     /// What may have been granted may also have been revoked, and the
-    /// other way round: changes that may have been rolled back.
+    /// other way round: changes that may have been rolled back. A revoke
+    /// rolled back leaves the grants it took, of any grantor.
     pub(crate) fn make_symmetric(&mut self) {
         let gained = self.gained_privileges.clone();
-        self.gained_privileges.merge(&self.lost_privileges.clone());
-        self.lost_privileges.merge(&gained);
-        let mut memberships = self.gained_memberships.clone();
-        for pair in &self.lost_memberships {
-            if !memberships.contains(pair) {
-                memberships.push(pair.clone());
-            }
+        for entry in &self.lost_privileges.clone() {
+            let entry = MaybePrivileges {
+                by_owner: false,
+                ..entry.clone()
+            };
+            push_change(
+                &mut self.gained_privileges,
+                &entry,
+                MaybePrivileges::same_change,
+            );
         }
-        self.gained_memberships = memberships.clone();
-        self.lost_memberships = memberships;
+        for entry in &gained {
+            push_change(
+                &mut self.lost_privileges,
+                entry,
+                MaybePrivileges::same_change,
+            );
+        }
+        let gained = self.gained_memberships.clone();
+        for entry in &self.lost_memberships.clone() {
+            let entry = MaybeMemberships {
+                by_bootstrap: false,
+                ..entry.clone()
+            };
+            push_change(
+                &mut self.gained_memberships,
+                &entry,
+                MaybeMemberships::same_change,
+            );
+        }
+        for entry in &gained {
+            push_change(
+                &mut self.lost_memberships,
+                entry,
+                MaybeMemberships::same_change,
+            );
+        }
     }
 
     /// Whether statement `stmt` failing may come from what is uncertain:
@@ -170,14 +513,7 @@ impl Uncertain {
         if self.catalog {
             return true;
         }
-        let privileges = !self.gained_privileges.is_empty()
-            || !self.lost_privileges.is_empty()
-            || !self.gained_memberships.is_empty()
-            || !self.lost_memberships.is_empty()
-            || !self.roles.is_empty()
-            || !self.owners.is_empty()
-            || self.default_acls;
-        privileges
+        self.privileges()
             && match stmt {
                 Node::GrantStmt(_)
                 | Node::GrantRoleStmt(_)
@@ -194,32 +530,107 @@ impl Uncertain {
             }
     }
 
-    /// Whether membership `member` → `role` may be gone.
-    pub(crate) fn membership_may_be_lost(&self, role: &str, member: &str) -> bool {
+    /// Whether the `pg_auth_members` row of `member` in `role` with OID
+    /// `row` may be gone: a revoke that may have run names them, and the
+    /// row was granted before it.
+    pub(crate) fn membership_may_be_lost(&self, role: &str, member: &str, row: u32) -> bool {
         self.lost_memberships
             .iter()
-            .any(|(r, m)| r.contains(role) && m.contains(member))
+            .any(|e| e.roles.contains(role) && e.members.contains(member) && row < e.stamp.objects)
     }
 
     /// Whether `member` may be a member of `role` without the catalog
     /// recording it.
-    pub(crate) fn membership_may_be_gained(&self, role: &str, member: &str) -> bool {
+    pub(crate) fn membership_may_be_gained(&self, role: RoleRef<'_>, member: RoleRef<'_>) -> bool {
         self.catalog
             || self
                 .gained_memberships
                 .iter()
-                .any(|(r, m)| r.contains(role) && m.contains(member))
+                .any(|e| e.reaches(role, member))
     }
 
     /// Whether `role`'s membership in other roles, or theirs in it, may
-    /// differ from the catalog's.
+    /// differ from the catalog's: whenever an uncertain change names them.
     #[cfg_attr(not(feature = "pg_sanity"), allow(dead_code))]
     pub(crate) fn memberships_may_differ(&self, role: &str, member: &str) -> bool {
+        let named = |e: &MaybeMemberships| e.roles.contains(role) && e.members.contains(member);
         self.catalog
             || self.roles.contains(role)
             || self.roles.contains(member)
-            || self.membership_may_be_gained(role, member)
-            || self.membership_may_be_lost(role, member)
+            || self.gained_memberships.iter().any(named)
+            || self.lost_memberships.iter().any(named)
+    }
+
+    /// A certain `REVOKE` of the `privileges` and grant `options` of
+    /// `role` on `object`, made as the object's owner (`ExecGrant_*`
+    /// removes only the grantor's entries), took what an uncertain change
+    /// granted that role as the owner. (A certain `GRANT` settles nothing:
+    /// the catalog records its bits only while that grant lasts, and the
+    /// uncertain one, of another grantor, may outlive it.)
+    pub(crate) fn settle_privileges(
+        &mut self,
+        object: u32,
+        role: RoleRef<'_>,
+        privileges: u32,
+        options: u32,
+    ) {
+        if privileges == 0 && options == 0 {
+            return;
+        }
+        let settled = Settled {
+            object,
+            role: role.id,
+            privileges,
+            options,
+        };
+        for entry in &mut self.gained_privileges {
+            // A grant that may be to PUBLIC isn't taken by a revoke from one
+            // role.
+            if !entry.by_owner || entry.public || entry.reach(role, Some(object)) == (0, 0) {
+                continue;
+            }
+            entry.settled.push(settled);
+        }
+    }
+
+    /// Whether the owner of the object with OID `object` may differ from
+    /// the catalog's.
+    pub(crate) fn owner_may_differ(&self, object: u32) -> bool {
+        self.owners.covers_object(Some(object)) || self.owner_inherited.contains(&object)
+    }
+
+    /// A superuser's certain `REVOKE` of `member`'s membership in `role`
+    /// took what an uncertain change granted as the bootstrap superuser
+    /// (`DelRoleMems` removes the grantor's row only).
+    pub(crate) fn settle_membership(&mut self, role: RoleRef<'_>, member: RoleRef<'_>) {
+        for entry in &mut self.gained_memberships {
+            if entry.by_bootstrap && entry.reaches(role, member) {
+                entry.settled.push((role.id, member.id));
+            }
+        }
+    }
+
+    /// A certain `ALTER ROLE old RENAME TO new`: the names the uncertain
+    /// changes recorded follow the role.
+    pub(crate) fn rename_role(&mut self, old: &str, new: &str) {
+        for entry in self
+            .gained_privileges
+            .iter_mut()
+            .chain(self.lost_privileges.iter_mut())
+        {
+            entry.grantees.rename(old, new);
+        }
+        for entry in self
+            .gained_memberships
+            .iter_mut()
+            .chain(self.lost_memberships.iter_mut())
+        {
+            entry.roles.rename(old, new);
+            entry.members.rename(old, new);
+        }
+        self.roles.scope.rename(old, new);
+        self.owners.scope.rename(old, new);
+        self.created_roles.rename(old, new);
     }
 }
 
