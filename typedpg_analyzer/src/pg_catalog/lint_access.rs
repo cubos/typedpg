@@ -463,30 +463,49 @@ impl PgCatalog {
         }
         let uncertain = &self.roles.uncertain;
         let mut out = Vec::new();
+        // The roles each kind of change may have reached, whenever it ran
+        // and whatever was settled since.
+        let union = |entries: &[crate::ddl::uncertain::MaybePrivileges]| {
+            let mut scope = crate::ddl::uncertain::RoleScope::default();
+            for entry in entries {
+                scope.merge(&entry.grantees);
+            }
+            scope
+        };
         let scoped = [
             (
-                &uncertain.gained_privileges,
+                union(&uncertain.gained_privileges),
                 LintUncertainty::GainedPrivileges as fn(_) -> _,
             ),
-            (&uncertain.lost_privileges, LintUncertainty::LostPrivileges),
-            (&uncertain.roles, LintUncertainty::Roles),
-            (&uncertain.owners, LintUncertainty::Owners),
+            (
+                union(&uncertain.lost_privileges),
+                LintUncertainty::LostPrivileges,
+            ),
+            (uncertain.roles.scope.clone(), LintUncertainty::Roles),
+            (uncertain.owners.scope.clone(), LintUncertainty::Owners),
         ];
         for (scope, kind) in scoped {
             if !scope.is_empty() {
-                out.push(kind(roles(scope)));
+                out.push(kind(roles(&scope)));
             }
         }
-        for (role, member) in &uncertain.gained_memberships {
-            out.push(LintUncertainty::GainedMembership {
-                role: roles(role),
-                member: roles(member),
-            });
+        let mut memberships = Vec::new();
+        for (entries, gained) in [
+            (&uncertain.gained_memberships, true),
+            (&uncertain.lost_memberships, false),
+        ] {
+            for entry in entries {
+                let pair = (gained, roles(&entry.roles), roles(&entry.members));
+                if !memberships.contains(&pair) {
+                    memberships.push(pair);
+                }
+            }
         }
-        for (role, member) in &uncertain.lost_memberships {
-            out.push(LintUncertainty::LostMembership {
-                role: roles(role),
-                member: roles(member),
+        for (gained, role, member) in memberships {
+            out.push(if gained {
+                LintUncertainty::GainedMembership { role, member }
+            } else {
+                LintUncertainty::LostMembership { role, member }
             });
         }
         let flags = [

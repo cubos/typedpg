@@ -728,3 +728,198 @@ fn a_role_created_after_a_loop_altering_roles_keeps_its_attributes() {
         &format!("{p}_t"),
     );
 }
+
+/// A loop over the names `{p}_names` holds, running `body` with the name in
+/// `r.name`.
+fn over_names(p: &str, body: &str) -> String {
+    format!(
+        "DO $$
+         DECLARE r record;
+         BEGIN
+           FOR r IN SELECT name FROM {p}_names LOOP
+             {body}
+           END LOOP;
+         END $$;"
+    )
+}
+
+#[test]
+fn a_grant_that_may_be_to_public_reaches_roles_created_later() {
+    // PUBLIC is every role, whenever created: the role stamp doesn't cut a
+    // grant whose grantee may be PUBLIC (`TO PUBLIC`, or `%I` of 'public',
+    // which parses as PUBLIC), nor default privileges granted that way.
+    let cases = [
+        (
+            "unc329h",
+            "'unc329h_t'",
+            "EXECUTE format('GRANT DELETE ON %I TO PUBLIC', r.name);",
+            false,
+        ),
+        (
+            "unc329i",
+            "'public'",
+            "EXECUTE format('GRANT DELETE ON unc329i_t TO %I', r.name);",
+            false,
+        ),
+        (
+            "unc329j",
+            "'public'",
+            "EXECUTE format('ALTER DEFAULT PRIVILEGES GRANT DELETE ON TABLES TO %I', r.name);",
+            true,
+        ),
+    ];
+    for (p, name, body, table_later) in cases {
+        let table = format!("CREATE TABLE {p}_t (k text);");
+        let (before, after) = if table_later {
+            (String::new(), table)
+        } else {
+            (table, String::new())
+        };
+        let db = build_db(&[
+            (
+                "0001.sql",
+                &format!(
+                    "{before}
+                     CREATE TABLE {p}_names (name text);
+                     INSERT INTO {p}_names VALUES ({name});
+                     {}",
+                    over_names(p, body)
+                ),
+            ),
+            ("0002.sql", &format!("{after}\nCREATE ROLE {p}_late;")),
+        ]);
+        db.analyze_as(&format!("DELETE FROM {p}_t"), &format!("{p}_late"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_certain_grant_settles_nothing_an_uncertain_one_of_another_grantor_did() {
+    // The certain grant is revoked again, by its own grantor: the uncertain
+    // one, recorded under another grantor, may remain.
+    let setup = |p: &str| {
+        format!(
+            "CREATE TABLE {p}_hits (key text);
+             CREATE TABLE {p}_machines (db_role text);
+             INSERT INTO {p}_machines VALUES ('{p}_early');
+             CREATE ROLE {p}_early;
+             CREATE ROLE {p}_adm;
+             GRANT SELECT ON {p}_machines TO {p}_adm;
+             GRANT DELETE ON {p}_hits TO {p}_adm WITH GRANT OPTION;"
+        )
+    };
+    let loop_ = |p: &str, grantee: &str| {
+        format!(
+            "DO $$
+             DECLARE m record;
+             BEGIN
+               FOR m IN SELECT db_role FROM {p}_machines LOOP
+                 EXECUTE format('GRANT DELETE ON {p}_hits TO %I', {grantee});
+               END LOOP;
+             END $$;"
+        )
+    };
+    // The loop grants as `adm`; the superuser grants and revokes its own.
+    let p = "unc329k";
+    let db = build_db(&[
+        ("0001.sql", &setup(p)),
+        (
+            "0002.sql",
+            &format!(
+                "SET ROLE {p}_adm;\n{}\nRESET ROLE;
+                 GRANT DELETE ON {p}_hits TO {p}_early;
+                 REVOKE DELETE ON {p}_hits FROM {p}_early;",
+                loop_(p, "m.db_role")
+            ),
+        ),
+    ]);
+    db.analyze_as(&format!("DELETE FROM {p}_hits"), &format!("{p}_early"))
+        .unwrap();
+    // The loop grants as the owner; `adm` grants and revokes its own.
+    let p = "unc329l";
+    let db = build_db(&[
+        ("0001.sql", &setup(p)),
+        (
+            "0002.sql",
+            &format!(
+                "{}
+                 SET ROLE {p}_adm;
+                 GRANT DELETE ON {p}_hits TO {p}_early;
+                 REVOKE DELETE ON {p}_hits FROM {p}_early;
+                 RESET ROLE;",
+                loop_(p, &format!("'{p}_early'"))
+            ),
+        ),
+    ]);
+    db.analyze_as(&format!("DELETE FROM {p}_hits"), &format!("{p}_early"))
+        .unwrap();
+}
+
+#[test]
+fn objects_created_later_take_the_owner_an_uncertain_change_may_have_set() {
+    // A serial column's sequence, created after the loop, is owned by the
+    // table's owner — whoever the loop may have made that.
+    let p = "unc329m";
+    let db = build_db(&[
+        (
+            "0001.sql",
+            &format!(
+                "CREATE TABLE {p}_t (k text);
+                 CREATE ROLE {p}_x;
+                 CREATE TABLE {p}_names (name text);
+                 INSERT INTO {p}_names VALUES ('{p}_x');
+                 {}",
+                over_names(
+                    p,
+                    &format!("EXECUTE format('ALTER TABLE {p}_t OWNER TO %I', r.name);")
+                )
+            ),
+        ),
+        (
+            "0002.sql",
+            &format!("ALTER TABLE {p}_t ADD COLUMN id serial;"),
+        ),
+    ]);
+    db.analyze_as(
+        &format!("SELECT nextval('{p}_t_id_seq')"),
+        &format!("{p}_x"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_role_a_loop_may_have_created_may_exist_before_it_is_created_again() {
+    // `CREATE ROLE` whose duplicate error a handler swallows: the role may
+    // be the one the loop created, a member of the group (or a superuser).
+    for (p, options) in [("unc329n", "IN ROLE unc329n_g"), ("unc329o", "SUPERUSER")] {
+        let db = build_db(&[
+            (
+                "0001.sql",
+                &format!(
+                    "CREATE TABLE {p}_t (k text);
+                     CREATE ROLE {p}_g;
+                     GRANT DELETE ON {p}_t TO {p}_g;
+                     CREATE TABLE {p}_names (name text);
+                     INSERT INTO {p}_names VALUES ('{p}_app');
+                     {}",
+                    over_names(
+                        p,
+                        &format!("EXECUTE format('CREATE ROLE %I {options}', r.name);")
+                    )
+                ),
+            ),
+            (
+                "0002.sql",
+                &format!(
+                    "DO $$
+                     BEGIN
+                       CREATE ROLE {p}_app;
+                     EXCEPTION WHEN duplicate_object THEN NULL;
+                     END $$;"
+                ),
+            ),
+        ]);
+        db.analyze_as(&format!("DELETE FROM {p}_t"), &format!("{p}_app"))
+            .unwrap();
+    }
+}

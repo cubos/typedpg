@@ -634,7 +634,7 @@ fn maybe_gained_privileges(db: &PgCatalog, role: RoleId, object: Option<AclObjec
     if uncertain.gained_privileges.is_empty() && uncertain.roles.is_empty() {
         return (0, 0);
     }
-    let object = object.map(|o| o.oid().get());
+    let object = stamped_oid(db, object);
     let (mut privileges, mut options) = (0, 0);
     for other in db.roles.roles_with_privs_of(role) {
         let other = db.roles.role_ref(other);
@@ -662,7 +662,7 @@ fn maybe_lost(db: &PgCatalog, item: &AclItem, object: Option<AclObject>) -> (u32
     if uncertain.catalog {
         return (u32::MAX, u32::MAX);
     }
-    let object = object.map(|o| o.oid().get());
+    let object = stamped_oid(db, object);
     let (mut privileges, mut options) = (0, 0);
     for entry in &uncertain.lost_privileges {
         let (p, o) = match item.grantee {
@@ -1089,6 +1089,7 @@ pub(crate) fn relation_created_dependent(db: &mut PgCatalog, relid: PgClassOid, 
 pub(crate) fn index_created(db: &mut PgCatalog, index: PgClassOid, table: PgClassOid) {
     let owner = db.owner_of(AclObject::Relation(table));
     db.dependent_object_created(AclObject::Relation(index), owner);
+    owner_inherited(db, AclObject::Relation(index), AclObject::Relation(table));
 }
 
 /// A new function / procedure / aggregate (`ProcedureCreate`).
@@ -1711,14 +1712,14 @@ fn apply_parameter_grant(
     Ok(())
 }
 
-/// A certain object-level `GRANT` or `REVOKE` of `mask` on `object` settles
-/// what an uncertain change may have done to the grantees' privileges there
-/// (see [`super::uncertain::Uncertain::settle_privileges`]). The bits a
-/// `GRANT` gave are held; a `REVOKE` settles only when it is made as the
-/// owner by a role certainly a superuser — the grantor an uncertain `GRANT`
-/// made as a superuser recorded. A column-level grant settles nothing: an
-/// object-level `REVOKE` takes the columns' privileges too
-/// (`expand_all_col_privileges`), a column's doesn't take the object's.
+/// A certain object-level `REVOKE` of `mask` on `object` settles what an
+/// uncertain change may have granted the grantees there (see
+/// [`super::uncertain::Uncertain::settle_privileges`]): only when it is
+/// made as the owner by a role certainly a superuser — the grantor an
+/// uncertain `GRANT` made as a superuser recorded. A `GRANT` settles
+/// nothing, and neither does a column-level `REVOKE`: an object-level one
+/// takes the columns' privileges too (`expand_all_col_privileges`), a
+/// column's doesn't take the object's.
 fn settle_uncertain(
     interp: &mut PgCatalog,
     object: AclObject,
@@ -1728,31 +1729,41 @@ fn settle_uncertain(
     grantor: RoleId,
     owner: RoleId,
 ) {
-    if interp.roles.uncertain.gained_privileges.is_empty()
-        && interp.roles.uncertain.lost_privileges.is_empty()
+    if stmt.is_grant
+        || interp.roles.uncertain.gained_privileges.is_empty()
+        || !interp.roles.same_real_role(grantor, owner)
+        || !super::symbolic::acts_as_superuser(interp)
     {
         return;
     }
-    let (privileges, options) = match (stmt.is_grant, stmt.grant_option) {
-        (true, with_grant_option) => (mask, if with_grant_option { mask } else { 0 }),
-        (false, _)
-            if !interp.roles.same_real_role(grantor, owner)
-                || !super::symbolic::acts_as_superuser(interp) =>
-        {
-            return;
-        }
-        // `REVOKE GRANT OPTION FOR` keeps the privileges.
-        (false, true) => (0, mask),
-        (false, false) => (mask, mask),
-    };
+    // `REVOKE GRANT OPTION FOR` keeps the privileges.
+    let privileges = if stmt.grant_option { 0 } else { mask };
     let oid = object.oid().get();
     for grantee in grantees {
         if let Grantee::Role(role) = *grantee {
-            interp
-                .roles
-                .settle_privileges(oid, role, privileges, options, !stmt.is_grant);
+            interp.roles.settle_privileges(oid, role, privileges, mask);
         }
     }
+}
+
+/// `object`, created now, takes its owner from `source` (`index_create`:
+/// the table's; a serial or identity column's sequence: the table's).
+/// When an uncertain change may have changed `source`'s owner, `object`'s
+/// may differ too: it counts as existing when that change ran.
+pub(crate) fn owner_inherited(db: &mut PgCatalog, object: AclObject, source: AclObject) {
+    let uncertain = &mut db.roles.uncertain;
+    if uncertain.owner_may_differ(source.oid().get()) {
+        uncertain.owner_inherited.insert(object.oid().get());
+    }
+}
+
+/// The OID by which uncertain changes reach `object`: `None` for one that
+/// took its owner from an object an owner change may have reached (see
+/// [`owner_inherited`]), which they reach as an object that always
+/// existed.
+fn stamped_oid(db: &PgCatalog, object: Option<AclObject>) -> Option<u32> {
+    let oid = object?.oid().get();
+    (!db.roles.uncertain.owner_inherited.contains(&oid)).then_some(oid)
 }
 
 /// Whether `role` has CREATE on the current database (`object_aclcheck`

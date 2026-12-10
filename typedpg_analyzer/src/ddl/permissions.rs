@@ -119,11 +119,7 @@ impl Checker<'_> {
     /// that existed when an uncertain change may have changed owners may
     /// be anyone's.
     fn owns(&self, object: AclObject) -> bool {
-        self.db
-            .roles
-            .uncertain
-            .owners
-            .covers_object(Some(object.oid().get()))
+        self.db.roles.uncertain.owner_may_differ(object.oid().get())
             || self
                 .db
                 .roles

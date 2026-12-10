@@ -1119,7 +1119,8 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
             if g.is_grant {
                 // On the objects that exist: a GRANT creates none.
                 let by_owner = superuser && g.grantor.is_none();
-                gain(uncertain, grantees, false, by_owner);
+                let public = grantees.all;
+                gain(uncertain, grantees, false, by_owner, public);
             } else if g.behavior == ast::DropBehavior::DropCascade {
                 // A cascade takes what the grantees granted on, from anyone.
                 lose(uncertain, RoleScope::every(), false);
@@ -1149,6 +1150,7 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
         Node::CreateRoleStmt(c) => {
             let role = named(&c.role);
             uncertain.roles.merge_scope(&role);
+            uncertain.created_roles.merge(&role);
             for option in &c.options {
                 let Some(Node::DefElem(d)) = option.as_ref() else {
                     continue;
@@ -1179,7 +1181,7 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
                 None => role.add_all(),
             }
             uncertain.roles.merge_scope(&role);
-            gain(uncertain, role.clone(), true, false);
+            gain(uncertain, role.clone(), true, false, false);
             lose(uncertain, role, true);
         }
         Node::AlterRoleSetStmt(a) => {
@@ -1204,7 +1206,9 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
             let mut roles = named(&r.subname);
             roles.merge(&named(&r.newname));
             uncertain.roles.merge_scope(&roles);
-            gain(uncertain, roles.clone(), true, false);
+            // A role may now exist under the new name.
+            uncertain.created_roles.merge(&named(&r.newname));
+            gain(uncertain, roles.clone(), true, false, false);
             lose(uncertain, roles.clone(), true);
             gain_memberships(uncertain, roles.clone(), RoleScope::every(), false);
             gain_memberships(uncertain, RoleScope::every(), roles.clone(), false);
@@ -1252,7 +1256,8 @@ pub(crate) fn classify_statement(stmt: &Node, superuser: bool, uncertain: &mut U
                 Some(g) => role_scope(&g.grantees, &mut grantees),
                 None => grantees.add_all(),
             }
-            gain(uncertain, grantees.clone(), true, true);
+            let public = grantees.all;
+            gain(uncertain, grantees.clone(), true, true, public);
             lose(uncertain, grantees, true);
         }
         _ => uncertain.catalog = true,
@@ -1268,21 +1273,30 @@ fn owner_change(new_owner: Option<&ast::RoleSpec>, uncertain: &mut Uncertain) {
         Some(spec) => role_spec(spec, &mut owner),
         None => owner.add_all(),
     }
-    gain(uncertain, owner, false, false);
+    gain(uncertain, owner, false, false, false);
     lose(uncertain, RoleScope::every(), false);
     uncertain.owners.add_all();
 }
 
 /// `grantees` may have been granted privileges: on the objects that exist,
 /// or on the ones created later too (`later_objects`); `by_owner`: see
-/// [`MaybePrivileges::by_owner`].
-fn gain(uncertain: &mut Uncertain, grantees: RoleScope, later_objects: bool, by_owner: bool) {
+/// [`MaybePrivileges::by_owner`]; `public`: see [`MaybePrivileges::public`]
+/// (any grantee of a `GRANT` may be PUBLIC; an owner or a role an `ALTER
+/// ROLE` names never is).
+fn gain(
+    uncertain: &mut Uncertain,
+    grantees: RoleScope,
+    later_objects: bool,
+    by_owner: bool,
+    public: bool,
+) {
     if grantees.is_empty() {
         return;
     }
     let entry = MaybePrivileges {
         later_objects,
         by_owner,
+        public,
         ..MaybePrivileges::new(grantees)
     };
     uncertain.merge(&Uncertain {

@@ -204,6 +204,10 @@ pub(crate) struct MaybePrivileges {
     /// ran the `GRANT`, without `GRANTED BY`; default privileges): a later
     /// `REVOKE` made as the owner takes them.
     pub(crate) by_owner: bool,
+    /// The grantees may include PUBLIC (a `GRANT` to any role): what it
+    /// granted reaches every role, the ones created later too, and a
+    /// `REVOKE` from one role doesn't take it.
+    pub(crate) public: bool,
     pub(crate) stamp: Stamp,
     /// What a later, certain `GRANT` or `REVOKE` settled: there, what the
     /// catalog records holds again.
@@ -226,6 +230,7 @@ impl MaybePrivileges {
             grantees,
             later_objects: false,
             by_owner: false,
+            public: false,
             stamp: Stamp::default(),
             settled: Vec::new(),
         }
@@ -236,6 +241,7 @@ impl MaybePrivileges {
         self.grantees == other.grantees
             && self.later_objects == other.later_objects
             && self.by_owner == other.by_owner
+            && self.public == other.public
             && self.stamp == other.stamp
     }
 
@@ -247,8 +253,9 @@ impl MaybePrivileges {
     /// may have reached: every one, but those settled since. `None` is an
     /// object that always exists, which nothing settles.
     pub(crate) fn reach(&self, role: RoleRef<'_>, object: Option<u32>) -> (u32, u32) {
+        // A grant that may be to PUBLIC reaches the roles created later too.
         if !self.grantees.contains(role.name)
-            || !self.stamp.role_existed(role)
+            || (!self.public && !self.stamp.role_existed(role))
             || !self.reaches_object(object)
         {
             return (0, 0);
@@ -346,6 +353,14 @@ pub(crate) struct Uncertain {
     /// Roles that may own objects other than the ones the catalog says, or
     /// may no longer own them (of the objects that existed then).
     pub(crate) owners: StampedScope,
+    /// Objects created after an owner change, that took their owner from
+    /// an object it may have reached (an index's table, a serial column's
+    /// sequence), by OID: they count as existing then.
+    pub(crate) owner_inherited: BTreeSet<u32>,
+    /// Roles an uncertain `CREATE ROLE` (or a rename) may have created: one
+    /// the migrations create later under that name may have existed then
+    /// (a `CREATE ROLE` whose duplicate error a handler swallows).
+    pub(crate) created_roles: RoleScope,
     /// The default privileges (`pg_default_acl`) may differ.
     pub(crate) default_acls: bool,
     /// Existing routines may have been redefined (`CREATE OR REPLACE` of a
@@ -433,6 +448,9 @@ impl Uncertain {
             );
         }
         self.roles.merge(&other.roles);
+        self.owner_inherited
+            .extend(other.owner_inherited.iter().copied());
+        self.created_roles.merge(&other.created_roles);
         self.owners.merge(&other.owners);
         self.default_acls |= other.default_acls;
         self.routines |= other.routines;
@@ -543,19 +561,18 @@ impl Uncertain {
             || self.lost_memberships.iter().any(named)
     }
 
-    /// A certain `GRANT` (`revoke` false) or `REVOKE` settled the
-    /// `privileges` and grant `options` of `role` on `object`. What a
-    /// `GRANT` gave is held, whatever an uncertain change did; a `REVOKE`
-    /// made as the object's owner (`ExecGrant_*` removes only the
-    /// grantor's entries) took what an uncertain change granted as the
-    /// owner.
+    /// A certain `REVOKE` of the `privileges` and grant `options` of
+    /// `role` on `object`, made as the object's owner (`ExecGrant_*`
+    /// removes only the grantor's entries), took what an uncertain change
+    /// granted that role as the owner. (A certain `GRANT` settles nothing:
+    /// the catalog records its bits only while that grant lasts, and the
+    /// uncertain one, of another grantor, may outlive it.)
     pub(crate) fn settle_privileges(
         &mut self,
         object: u32,
         role: RoleRef<'_>,
         privileges: u32,
         options: u32,
-        revoke: bool,
     ) {
         if privileges == 0 && options == 0 {
             return;
@@ -566,21 +583,20 @@ impl Uncertain {
             privileges,
             options,
         };
-        let mut lists = vec![&mut self.gained_privileges];
-        if !revoke {
-            lists.push(&mut self.lost_privileges);
-        }
-        for list in lists {
-            for entry in list.iter_mut() {
-                // A grant to any role may have been to PUBLIC, which a
-                // revoke from one role doesn't take.
-                let kept = !entry.by_owner || entry.grantees.all;
-                if (revoke && kept) || entry.reach(role, Some(object)) == (0, 0) {
-                    continue;
-                }
-                entry.settled.push(settled);
+        for entry in &mut self.gained_privileges {
+            // A grant that may be to PUBLIC isn't taken by a revoke from one
+            // role.
+            if !entry.by_owner || entry.public || entry.reach(role, Some(object)) == (0, 0) {
+                continue;
             }
+            entry.settled.push(settled);
         }
+    }
+
+    /// Whether the owner of the object with OID `object` may differ from
+    /// the catalog's.
+    pub(crate) fn owner_may_differ(&self, object: u32) -> bool {
+        self.owners.covers_object(Some(object)) || self.owner_inherited.contains(&object)
     }
 
     /// A superuser's certain `REVOKE` of `member`'s membership in `role`
@@ -614,6 +630,7 @@ impl Uncertain {
         }
         self.roles.scope.rename(old, new);
         self.owners.scope.rename(old, new);
+        self.created_roles.rename(old, new);
     }
 }
 

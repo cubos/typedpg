@@ -235,10 +235,14 @@ memberships possibly granted or revoked, roles, owners, routine definitions,
 trigger states, or — for a statement of unknown kind — the whole catalog.
 Each change is stamped with when it ran (the next OID and role id): a grant,
 membership or owner change reaches only the objects and roles that existed
-then (default privileges and a role that may be a superuser reach later
-objects too), and a later certain `GRANT` / `REVOKE` settles again what it
-names — a `REVOKE` only what the uncertain grant recorded under the same
-grantor (both made as a superuser).
+then. The exceptions reach later ones too: default privileges and a role
+that may be a superuser (later objects), a grant that may be to PUBLIC
+(later roles), an object that takes its owner from one whose owner may
+differ (an index, a serial column's sequence), and a role an uncertain
+`CREATE ROLE` may have created first. A later certain `REVOKE` settles what
+the uncertain grant recorded under the same grantor (both made as a
+superuser, to a named role); a `GRANT` settles nothing, since the uncertain
+grant of another grantor may outlive it.
 Nothing reported afterwards may depend on it: privilege checks read the
 catalog's upper bound, and a failing statement that may fail only because of
 it becomes uncertain itself. The oracles compare everything still known and

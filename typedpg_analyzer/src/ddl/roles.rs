@@ -42,6 +42,15 @@ pub(crate) struct Role {
     pub(crate) created: bool,
 }
 
+/// A role from [`Roles::owned_role_ref`], borrowed again.
+fn as_ref(role: &(RoleId, String, bool)) -> super::uncertain::RoleRef<'_> {
+    super::uncertain::RoleRef {
+        id: role.0,
+        name: &role.1,
+        created: role.2,
+    }
+}
+
 /// One `pg_auth_members` row: `member` is a member of `role`, granted by
 /// `grantor`. The options are PG 16+'s per-membership flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,12 +219,16 @@ impl Roles {
     }
 
     /// Role `id` as an uncertain change reaches it (see
-    /// [`super::uncertain::RoleRef`]).
+    /// [`super::uncertain::RoleRef`]). A role the migrations created under a
+    /// name an uncertain `CREATE ROLE` may have taken first may have existed
+    /// before: it doesn't count as created then.
     pub(crate) fn role_ref(&self, id: RoleId) -> super::uncertain::RoleRef<'_> {
+        let name = self.name(id);
         super::uncertain::RoleRef {
             id,
-            name: self.name(id),
-            created: self.roles.get(&id).is_some_and(|r| r.created),
+            name,
+            created: self.roles.get(&id).is_some_and(|r| r.created)
+                && !self.uncertain.created_roles.contains(name),
         }
     }
 
@@ -225,23 +238,17 @@ impl Roles {
         self.next_id
     }
 
+    /// [`Self::role_ref`], owned: to change `self.uncertain` with it.
+    fn owned_role_ref(&self, id: RoleId) -> (RoleId, String, bool) {
+        let role = self.role_ref(id);
+        (role.id, role.name.to_owned(), role.created)
+    }
+
     /// See [`super::uncertain::Uncertain::settle_membership`].
     fn settle_membership(&mut self, role: RoleId, member: RoleId) {
-        let (role_name, member_name) = (self.name(role).to_owned(), self.name(member).to_owned());
-        let created = |id: RoleId| self.roles.get(&id).is_some_and(|r| r.created);
-        let (role_created, member_created) = (created(role), created(member));
-        self.uncertain.settle_membership(
-            super::uncertain::RoleRef {
-                id: role,
-                name: &role_name,
-                created: role_created,
-            },
-            super::uncertain::RoleRef {
-                id: member,
-                name: &member_name,
-                created: member_created,
-            },
-        );
+        let (role, member) = (self.owned_role_ref(role), self.owned_role_ref(member));
+        self.uncertain
+            .settle_membership(as_ref(&role), as_ref(&member));
     }
 
     /// See [`super::uncertain::Uncertain::settle_privileges`].
@@ -251,21 +258,10 @@ impl Roles {
         role: RoleId,
         privileges: u32,
         options: u32,
-        revoke: bool,
     ) {
-        let name = self.name(role).to_owned();
-        let created = self.roles.get(&role).is_some_and(|r| r.created);
-        self.uncertain.settle_privileges(
-            object,
-            super::uncertain::RoleRef {
-                id: role,
-                name: &name,
-                created,
-            },
-            privileges,
-            options,
-            revoke,
-        );
+        let role = self.owned_role_ref(role);
+        self.uncertain
+            .settle_privileges(object, as_ref(&role), privileges, options);
     }
 
     pub(crate) fn exists(&self, name: &str) -> bool {
