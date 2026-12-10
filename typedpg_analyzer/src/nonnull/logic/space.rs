@@ -264,6 +264,23 @@ impl Space {
         }
     }
 
+    /// Literal `l` as a value the ground evaluator computes with
+    /// ([`crate::nonnull::subst::Val`]): an integer, a boolean, or a string
+    /// whose equal values are the same text (an enum, text under a
+    /// deterministic collation). `None` for anything else.
+    pub(in crate::nonnull) fn ground_value(
+        &self,
+        l: &Literal,
+    ) -> Option<crate::nonnull::subst::Val> {
+        use crate::nonnull::subst::Val;
+        match self.value(l)? {
+            Value::Int(i) => i64::try_from(i).ok().map(Val::Int),
+            Value::Bool(b) => Some(Val::Bool(b)),
+            Value::Str(s) if self.distinct_strings => Some(Val::Text(s)),
+            _ => None,
+        }
+    }
+
     /// `a` and `b` are surely the same value.
     fn same(&self, a: &Literal, b: &Literal) -> bool {
         matches!((self.value(a), self.value(b)), (Some(x), Some(y)) if x == y)

@@ -81,6 +81,23 @@ impl TruthSet {
         self.0 == 0
     }
 
+    /// No truth value.
+    pub(in crate::nonnull) const NONE: TruthSet = TruthSet(0);
+
+    /// The truth value a ground evaluation gave (see
+    /// [`super::solver::ClauseSet::ground_atoms`]).
+    pub(in crate::nonnull) fn of_bool(value: Option<bool>) -> TruthSet {
+        TruthSet(match value {
+            Some(true) => TruthSet::TRUE,
+            Some(false) => TruthSet::FALSE,
+            None => TruthSet::NULL,
+        })
+    }
+
+    pub(in crate::nonnull) fn union(self, other: TruthSet) -> TruthSet {
+        TruthSet(self.0 | other.0)
+    }
+
     /// Whether it leaves no value `truth` admits.
     pub(in crate::nonnull) fn contradicts(self, truth: Truth) -> bool {
         self.0 & truth.mask() == 0

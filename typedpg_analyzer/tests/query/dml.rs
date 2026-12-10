@@ -3141,6 +3141,55 @@ fn constant_row_check_violations_follow_execution_order() {
     }
 }
 
+/// A CHECK the analyzer reads only as an opaque condition — two columns
+/// compared, a built-in text function — is evaluated over the constants a
+/// row writes: the INSERT is rejected when every row it writes fails it,
+/// and accepted when each passes (or is NULL for it), as PostgreSQL does
+/// on every execution.
+#[test]
+fn constant_row_check_violations_evaluate_opaque_conditions() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE r (id int PRIMARY KEY, lo int, hi int, name text,
+             CONSTRAINT r_lo_hi CHECK (lo <= hi),
+             CONSTRAINT r_name CHECK (length(name) > 1));
+         CREATE DOMAIN code3 AS text CHECK (length(VALUE) = 3);
+         CREATE TABLE d (id int, c code3);",
+    )
+    .unwrap();
+    for (sql, msg) in [
+        (
+            "INSERT INTO r (id, lo, hi) VALUES (1, 3, 2)",
+            "new row for relation \"r\" violates check constraint \"r_lo_hi\"",
+        ),
+        (
+            "INSERT INTO r (id, name) VALUES (1, 'a')",
+            "new row for relation \"r\" violates check constraint \"r_name\"",
+        ),
+        (
+            "INSERT INTO d VALUES (1, 'ab')",
+            "value for domain code3 violates check constraint \"code3_check\"",
+        ),
+    ] {
+        match db.analyze(sql) {
+            Ok(a) => panic!("{sql}: expected {msg:?}, got Ok: {a:?}"),
+            Err(e) => assert!(e.to_string().starts_with(msg), "{sql}\n  got: {e}"),
+        }
+    }
+    for sql in [
+        "INSERT INTO r (id, lo, hi) VALUES (1, 1, 2)",
+        "INSERT INTO r (id, lo, hi) VALUES (1, NULL, 2)",
+        "INSERT INTO r (id, name) VALUES (1, 'ab')",
+        "INSERT INTO r (id, lo, hi) VALUES (1, $lo, 2)",
+        "UPDATE r SET lo = 3, hi = 2 WHERE id = $id",
+        "INSERT INTO d VALUES (1, 'abc')",
+    ] {
+        if let Err(e) = db.analyze(sql) {
+            panic!("{sql}: {e}");
+        }
+    }
+}
+
 /// Neighbours PG accepts, or that fail only on some executions: a CHECK
 /// is NULL (so passes) for a NULL; a BEFORE ROW trigger (on the table, or
 /// a partition the row may land in) may change the row; an INSTEAD OF

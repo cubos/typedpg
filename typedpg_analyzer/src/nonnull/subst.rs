@@ -177,6 +177,7 @@ impl Subst<'_> {
             column: &column,
             trust: self.log,
             snapshot: self.snapshot,
+            stored: false,
         }
         .eval(n)
     }
@@ -192,6 +193,13 @@ pub(crate) struct Eval<'a> {
     pub column: &'a dyn Fn(&ast::Node) -> Val,
     pub trust: &'a dyn Trust,
     pub snapshot: &'a PgCatalog,
+    /// `n` is a stored expression (a CHECK constraint's): its names were
+    /// resolved when it was created, and `trust` records the routines its
+    /// calls resolved to. Nothing is resolved by name again — that would
+    /// read the current search path and make the reading statement need
+    /// USAGE on the schemas it looks through (see `crate::privileges`) —
+    /// so a cast, whose type is only named, is unknown.
+    pub stored: bool,
 }
 
 impl Eval<'_> {
@@ -225,6 +233,9 @@ impl Eval<'_> {
                 }
                 // Not through a type modifier, which may change the value
                 // (`15::numeric(1,-1)` is 20).
+                if self.stored {
+                    return Val::Unknown;
+                }
                 let target = super::cast_target(tc, self.snapshot);
                 use crate::pg_catalog::oid;
                 match (v, target) {
@@ -507,13 +518,32 @@ impl Eval<'_> {
         if !matches!(name, "concat" | "num_nulls" | "num_nonnulls") {
             return Val::Unknown;
         }
+        // A stored expression's call is the routine it resolved to.
+        if self.stored {
+            let builtin = self
+                .trust
+                .call(f.location)
+                .and_then(|p| self.snapshot.pg_proc.get(&p))
+                .is_some_and(|p| {
+                    p.proname == name
+                        && self.snapshot.namespace_name(p.pronamespace) == Some("pg_catalog")
+                });
+            if !builtin {
+                return Val::Unknown;
+            }
+        }
         // Only the built-in one: no other function of the name anywhere
         // on the path could win the call.
-        let candidates = self.snapshot.find_functions(schema, name);
-        if candidates.is_empty()
-            || candidates
-                .iter()
-                .any(|p| self.snapshot.namespace_name(p.pronamespace) != Some("pg_catalog"))
+        let candidates = if self.stored {
+            Vec::new()
+        } else {
+            self.snapshot.find_functions(schema, name)
+        };
+        if !self.stored
+            && (candidates.is_empty()
+                || candidates
+                    .iter()
+                    .any(|p| self.snapshot.namespace_name(p.pronamespace) != Some("pg_catalog")))
         {
             return Val::Unknown;
         }
