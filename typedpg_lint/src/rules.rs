@@ -101,6 +101,7 @@ pub(crate) fn findings(rule: Rule, ctx: &Ctx<'_>) -> Vec<RawFinding> {
         | Rule::DetachPartitionBlocking
         | Rule::ValidateConstraintBlocking
         | Rule::AttachPartitionScan
+        | Rule::UncertainSchemaChange
         | Rule::TableWithoutPrimaryKey
         | Rule::PolicyWithoutRls
         | Rule::RlsWithoutPolicy

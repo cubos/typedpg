@@ -88,6 +88,7 @@ Rules over each migration statement. A table created by an earlier file is assum
 | [`detach_partition_blocking`](detach_partition_blocking.md) | locking | warning | `DETACH PARTITION` without `CONCURRENTLY` on a table that already has rows. |
 | [`validate_constraint_blocking`](validate_constraint_blocking.md) | locking | warning | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID`. |
 | [`attach_partition_scan`](attach_partition_scan.md) | locking | warning | `ATTACH PARTITION` scanning the partition because its constraints don't imply its bound, or scanning the default partition. |
+| [`uncertain_schema_change`](uncertain_schema_change.md) | suspicious | warning | A statement whose effect typedpg can't follow (a `DO` block or routine looping over rows or running `EXECUTE`), after which role checks assume the most permissive outcome. |
 | [`deployed_query_breakage`](deployed_query_breakage.md) | correctness | error | With `--previous-deployment <ref>` only: a migration that breaks a query of the code deployed at that ref. |
 
 ## Final schema

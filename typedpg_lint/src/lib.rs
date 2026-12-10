@@ -327,6 +327,10 @@ pub enum Rule {
     OrdinalReference,
     /// A comparison of a boolean value with the literal `true` or `false`.
     BooleanComparison,
+    /// A migration statement whose effect the analyzer can't follow: what it
+    /// may have changed (privileges, memberships, roles, …) is no longer
+    /// checked.
+    UncertainSchemaChange,
     /// A malformed or unknown rule name in an allow comment. Never
     /// configurable and never suppressible: it is always an error.
     InvalidAllow,
@@ -338,7 +342,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every configurable rule.
-    pub const ALL: [Rule; 63] = [
+    pub const ALL: [Rule; 64] = [
         Rule::NullComparison,
         Rule::UnboundedWrite,
         Rule::NotInNullable,
@@ -402,6 +406,7 @@ impl Rule {
         Rule::CommaJoin,
         Rule::OrdinalReference,
         Rule::BooleanComparison,
+        Rule::UncertainSchemaChange,
     ];
 
     /// The rule's configuration key (`[package.metadata.typedpg.lint]`, and
@@ -471,6 +476,7 @@ impl Rule {
             Rule::CommaJoin => "comma_join",
             Rule::OrdinalReference => "ordinal_reference",
             Rule::BooleanComparison => "boolean_comparison",
+            Rule::UncertainSchemaChange => "uncertain_schema_change",
             Rule::InvalidAllow => "invalid_allow",
             Rule::InternalError => "internal_error",
         }
@@ -621,6 +627,10 @@ impl Rule {
             Rule::BooleanComparison => {
                 "a comparison of a boolean value with the literal true or false"
             }
+            Rule::UncertainSchemaChange => {
+                "a migration statement whose effect the analyzer can't follow, so what it may have \
+                 changed is no longer checked"
+            }
             Rule::InvalidAllow => "a malformed or unknown rule name in a typedpg-lint comment",
             Rule::InternalError => "a typedpg bug: a fix that would have changed the query",
         }
@@ -659,7 +669,8 @@ impl Rule {
             | Rule::SelfAssignment
             | Rule::UnboundedWrite
             | Rule::InsertWithoutColumns
-            | Rule::TableWithoutPrimaryKey => Some(Category::Suspicious),
+            | Rule::TableWithoutPrimaryKey
+            | Rule::UncertainSchemaChange => Some(Category::Suspicious),
             Rule::LockWithoutTimeout
             | Rule::CreateIndexBlocking
             | Rule::DropIndexBlocking
@@ -3629,6 +3640,7 @@ mod tests {
             (Rule::PolicyWithoutRls, Severity::Error),
             (Rule::RlsWithoutPolicy, Severity::Error),
             (Rule::SecurityDefinerWithoutSearchPath, Severity::Error),
+            (Rule::UncertainSchemaChange, Severity::Warning),
         ] {
             assert_eq!(rule.default_severity(), severity, "{rule}");
         }
