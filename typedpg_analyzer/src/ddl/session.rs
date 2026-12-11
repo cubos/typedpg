@@ -47,21 +47,6 @@ pub(crate) const PREDEFINED_ROLES: &[&str] = &[
     "pg_write_server_files",
 ];
 
-/// Whether role `name` exists, as far as the catalog can tell. Roles are
-/// cluster objects the analyzer doesn't see, so a name is assumed to exist
-/// unless no role can bear it: `public` and `none` are reserved role names,
-/// and so is every `pg_` name but the predefined roles. Nor can a name with
-/// a newline or carriage return: CreateRole and RenameRole (PostgreSQL 19)
-/// refuse one.
-pub(crate) fn role_may_exist(name: &str) -> bool {
-    match name {
-        "public" | "none" => false,
-        _ if name.contains(['\n', '\r']) => false,
-        _ if name.starts_with("pg_") => PREDEFINED_ROLES.contains(&name),
-        _ => true,
-    }
-}
-
 /// The session's user identity: the session user (`SET SESSION
 /// AUTHORIZATION`) and the role on top of it (`SET ROLE`). `None` is the
 /// connecting user — unknown to the analyzer — or no role.
@@ -83,11 +68,6 @@ pub(crate) struct SessionIdentity {
     /// The current database's name, when the caller told it
     /// ([`PgCatalog::set_database_name`]).
     database: Option<String>,
-    /// A schema named after the connecting user, whose name is unknown, was
-    /// created (`CREATE SCHEMA AUTHORIZATION CURRENT_USER`): the first
-    /// schema a statement names that doesn't exist is taken to be it
-    /// (see `schema_stmt::materialize_user_schema`).
-    pub(crate) pending_user_schema: bool,
 }
 
 impl SessionIdentity {
@@ -127,7 +107,6 @@ impl SessionIdentity {
     /// pending.
     pub(crate) fn set_connecting_user(&mut self, name: String) {
         self.connecting_user = Some(name);
-        self.pending_user_schema = false;
     }
 
     fn update(&mut self, is_local: bool, f: impl FnOnce(&mut Identity)) {
@@ -368,16 +347,19 @@ impl RoutineSettings {
 impl PgCatalog {
     /// Re-derive [`PgCatalog::search_path`] from the textual setting: every
     /// entry naming an existing schema, in order, without duplicates.
-    /// `$user` and `pg_temp` never name a schema the analyzer models.
+    /// Entries naming a schema that does not exist are skipped, as
+    /// PostgreSQL skips them — a `search_path` is never an error for that.
     ///
     /// Outside the migrations the setting is a new session's — the server's,
     /// or the database's (`ALTER DATABASE ... SET`): the application's
     /// queries run in sessions of their own, which a migration's `SET
     /// search_path` doesn't reach.
+    ///
     /// Tell the catalog the connecting user's name — the role the
     /// migrations run as (see [`PgCatalog::MIGRATIONS_USER`]) — which
     /// `CURRENT_USER` / `SESSION_USER` name in `CREATE SCHEMA AUTHORIZATION`
-    /// and `$user` names in the search path. Unknown by default.
+    /// and `$user` names in the search path. Unknown by default: the
+    /// migrations' user is then the bootstrap superuser.
     pub fn set_connecting_user(&mut self, name: &str) {
         self.session_identity.set_connecting_user(name.to_owned());
         self.refresh_search_path();
@@ -415,8 +397,10 @@ impl PgCatalog {
             // `$user` is the schema named after current_user: in the
             // migrations' session the role they named, else the connecting
             // user; the application's queries are analyzed as the
-            // connecting user. While that user's name is unknown, its
-            // schema is the pending one (`schema_stmt::PENDING_USER_SCHEMA`).
+            // connecting user. The connecting user is the bootstrap
+            // superuser when its name is otherwise unknown
+            // (`PgCatalog::MIGRATIONS_USER` is that same role), so `$user`
+            // then names the schema named after the bootstrap superuser.
             let name = match name.as_str() {
                 "pg_temp" => {
                     match self.temp_namespace.filter(|_| self.in_migration) {
@@ -426,19 +410,12 @@ impl PgCatalog {
                     }
                     continue;
                 }
-                "$user" => match self
+                "$user" => self
                     .session_identity
                     .current_user()
                     .filter(|_| self.in_migration)
                     .or(self.session_identity.connecting_user())
-                    .or(self
-                        .session_identity
-                        .pending_user_schema
-                        .then_some(super::schema_stmt::PENDING_USER_SCHEMA))
-                {
-                    Some(user) => user,
-                    None => continue,
-                },
+                    .unwrap_or_else(|| self.roles.name(self.roles.bootstrap)),
                 other => other,
             };
             if let Some(oid) = self.namespace_oid(name)
@@ -573,9 +550,9 @@ fn set_identity(
     // SET ROLE NONE (or 'none') is RESET ROLE.
     let value = value.filter(|v| session_authorization || *v != "none");
     if let Some(name) = value
-        && !role_may_exist(name)
+        && !super::roles::role_is_known(interp, name)
     {
-        return Err(DdlError::Parse(format!("role \"{name}\" does not exist")));
+        return Err(DdlError::TypeNotFound(super::role_not_exist_message(name)));
     }
     let value = value.map(str::to_owned);
     interp.session_identity.update(is_local, |id| {

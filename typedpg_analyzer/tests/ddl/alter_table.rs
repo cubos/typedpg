@@ -484,7 +484,7 @@ fn missing_relations_are_reported_like_pg() {
     assert_ddl_err!(
         try_apply(&[("0001.sql", "ALTER TABLE nosuch.t ADD COLUMN a int;")]),
         DdlError::TableNotFound(_),
-        "schema \"nosuch\" does not exist",
+        "schema \"nosuch\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)",
     );
     assert_ddl_err!(
         try_apply(&[("0001.sql", "ALTER INDEX nosuch2 SET (fillfactor = 50);")]),
@@ -5636,18 +5636,29 @@ const REWRITE_CASES: &[(&str, Option<&str>)] = &[
 ];
 
 #[test]
-fn tablespaces_named_for_placement_are_assumed_to_exist() {
-    // Tablespaces are cluster objects, created by a DBA outside the
-    // migrations (CREATE TABLESPACE can't even run in a transaction
-    // block): a name a relation or index is placed in is taken to exist,
-    // as role names are. Only pg_global's rule, which PG enforces whatever
-    // the cluster, is checked. The pg_sanity mirror can't follow — its
-    // server has pg_default and pg_global only — so it is left out.
+fn tablespaces_named_for_placement_must_exist() {
+    // get_tablespace_oid: a tablespace a relation or index is placed in
+    // must exist — `pg_default` / `pg_global`, or one a migration created —
+    // and pg_global's rule holds whatever the cluster. (CREATE TABLESPACE
+    // can't run in a transaction block, so it is applied here outside the
+    // migration text, as the misc tablespace test does; the pg_sanity
+    // mirror is left out because its server shares the cluster's
+    // tablespaces with every other catalog.)
     let mut db = build_db(&[(
         "0001.sql",
         "CREATE TABLE t (a int, b text); CREATE INDEX ti ON t (a);",
     )]);
     db.skip_pg_sanity();
+    let err = db
+        .apply_sql("CREATE TABLE u0 (a int) TABLESPACE fast;")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("tablespace \"fast\" does not exist"),
+        "{err}"
+    );
+    db.apply_sql("CREATE TABLESPACE fast LOCATION '/var/lib/postgresql/fast';")
+        .unwrap();
     db.apply_sql(
         "CREATE TABLE u1 (a int) TABLESPACE fast;
          CREATE TABLE u2 (a int UNIQUE USING INDEX TABLESPACE fast);
@@ -5663,12 +5674,35 @@ fn tablespaces_named_for_placement_are_assumed_to_exist() {
     .unwrap();
     for sql in [
         "REINDEX (TABLESPACE fast) TABLE t;",
-        "REINDEX (TABLESPACE 5) TABLE t;",
         "REINDEX (TABLESPACE pg_default, TABLESPACE fast) INDEX ti;",
     ] {
         if let Err(err) = db.apply_sql(sql) {
             panic!("{sql}\n  rejected: {err}");
         }
+    }
+    for (sql, message) in [
+        (
+            "REINDEX (TABLESPACE 5) TABLE t;",
+            "tablespace \"5\" does not exist",
+        ),
+        (
+            "CREATE TABLE u7 (a int) TABLESPACE nosuch;",
+            "tablespace \"nosuch\" does not exist",
+        ),
+        (
+            "ALTER TABLE t SET TABLESPACE nosuch;",
+            "tablespace \"nosuch\" does not exist",
+        ),
+        (
+            "REINDEX (TABLESPACE nosuch) TABLE t;",
+            "tablespace \"nosuch\" does not exist",
+        ),
+    ] {
+        let err = db.apply_sql(sql).expect_err(sql);
+        assert!(
+            err.to_string().starts_with(message),
+            "{sql}\n  expected: {message}\n       got: {err}"
+        );
     }
     for (sql, message) in [
         (

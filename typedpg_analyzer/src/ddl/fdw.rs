@@ -643,11 +643,30 @@ fn role_display(user: &str) -> &str {
     }
 }
 
+/// `CREATE / ALTER / DROP USER MAPPING FOR name` (get_rolespec_oid): a
+/// named user must be a role the catalog knows — PUBLIC and the
+/// session-relative specs always resolve.
+fn check_user_role(
+    interp: &PgCatalog,
+    role: Option<&typedpg_pg_query::ast::RoleSpec>,
+) -> Result<(), DdlError> {
+    if let Some(spec) = role
+        && spec.roletype == RoleSpecType::RolespecCstring
+        && !super::roles::role_is_known(interp, &spec.rolename)
+    {
+        return Err(DdlError::TypeNotFound(super::role_not_exist_message(
+            &spec.rolename,
+        )));
+    }
+    Ok(())
+}
+
 pub fn create_user_mapping(
     interp: &mut PgCatalog,
     stmt: &CreateUserMappingStmt,
 ) -> Result<(), DdlError> {
     check_server(interp, &stmt.servername)?;
+    check_user_role(interp, stmt.user.as_deref())?;
     let user = role_name(interp, stmt.user.as_deref());
     let key = (user.clone(), stmt.servername.clone());
     if interp.foreign_data.user_mappings.contains(&key) {
@@ -674,6 +693,7 @@ pub fn alter_user_mapping(
     stmt: &typedpg_pg_query::ast::AlterUserMappingStmt,
 ) -> Result<(), DdlError> {
     check_server(interp, &stmt.servername)?;
+    check_user_role(interp, stmt.user.as_deref())?;
     let user = role_name(interp, stmt.user.as_deref());
     if !interp
         .foreign_data
@@ -703,6 +723,9 @@ pub fn drop_user_mapping(
         }
         return Err(server_missing(&stmt.servername));
     }
+    if !stmt.missing_ok {
+        check_user_role(interp, stmt.user.as_deref())?;
+    }
     let user = role_name(interp, stmt.user.as_deref());
     let key = (user.clone(), stmt.servername.clone());
     let before = interp.foreign_data.user_mappings.len();
@@ -730,9 +753,8 @@ pub fn import_foreign_schema(
 ) -> Result<(), DdlError> {
     check_server(interp, &stmt.server_name)?;
     if interp.namespace_oid(&stmt.local_schema).is_none() {
-        return Err(DdlError::TableNotFound(format!(
-            "schema \"{}\" does not exist",
-            stmt.local_schema
+        return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+            &stmt.local_schema,
         )));
     }
     // ImportForeignSchema: the wrapper's handler, then its

@@ -230,7 +230,7 @@ fn third_party_postgis_topology_installs_in_its_schema() {
             "CREATE EXTENSION postgis; CREATE EXTENSION postgis_topology SCHEMA topology;",
         )]),
         DdlError::TableNotFound(_),
-        "schema \"topology\" does not exist",
+        "schema \"topology\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)",
     );
     assert_ddl_err!(
         try_apply(&[(

@@ -435,19 +435,19 @@ fn errors_follow_postgres_order_and_wording() {
             "CREATE TABLE t (a int);",
             "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION nos.f()"
         ),
-        "schema \"nos\" does not exist"
+        "schema \"nos\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)"
     );
     assert_eq!(
         err("", "CREATE TABLE c (x text) INHERITS (nos.t)"),
-        "schema \"nos\" does not exist"
+        "schema \"nos\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)"
     );
     assert_eq!(
         err("", "ALTER DOMAIN nos.d DROP NOT NULL"),
-        "schema \"nos\" does not exist"
+        "schema \"nos\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)"
     );
     assert_eq!(
         err("", "CREATE TABLE f (r int REFERENCES nos.t)"),
-        "schema \"nos\" does not exist"
+        "schema \"nos\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)"
     );
     assert_eq!(
         err(

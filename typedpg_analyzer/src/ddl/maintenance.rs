@@ -519,9 +519,12 @@ pub fn reindex(interp: &mut PgCatalog, stmt: &ReindexStmt) -> Result<(), DdlErro
         }
         Ok(())
     };
-    // The tablespace the indexes move to (any name is taken to exist, see
-    // check_tablespace_placement).
+    // The tablespace the indexes move to: parse_reindex_options looks it
+    // up (get_tablespace_oid), so it must exist.
     let tablespace = super::txblock::reindex_tablespace(&stmt.params);
+    if let Some(name) = &tablespace {
+        super::cluster::check_tablespace(interp, name)?;
+    }
     match stmt.kind {
         ReindexObjectType::ReindexObjectIndex => {
             let Some(rv) = stmt.relation.as_ref() else {
@@ -571,9 +574,8 @@ pub fn reindex(interp: &mut PgCatalog, stmt: &ReindexStmt) -> Result<(), DdlErro
         ReindexObjectType::ReindexObjectSchema
             if stmt.name == "pg_temp" || interp.namespace_oid(&stmt.name).is_none() =>
         {
-            return Err(DdlError::TableNotFound(format!(
-                "schema \"{}\" does not exist",
-                stmt.name
+            return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                &stmt.name,
             )));
         }
         ReindexObjectType::ReindexObjectSystem if concurrently => {

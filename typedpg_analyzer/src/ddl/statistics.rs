@@ -77,7 +77,7 @@ pub(crate) fn not_found(
     if let [schema, _] = parts.as_slice()
         && interp.namespace_oid(schema).is_none()
     {
-        return DdlError::TableNotFound(format!("schema \"{schema}\" does not exist"));
+        return DdlError::TableNotFound(super::schema_not_exist_message(schema));
     }
     DdlError::TypeNotFound(format!(
         "statistics object \"{}\" does not exist",
@@ -126,9 +126,9 @@ pub fn create_statistics(interp: &mut PgCatalog, stmt: &CreateStatsStmt) -> Resu
     // schema.
     let explicit = (!stmt.defnames.is_empty()).then(|| split(&stmt.defnames));
     let namespace = match explicit.as_ref().and_then(|(s, _)| s.as_deref()) {
-        Some(schema) => interp.namespace_oid(schema).ok_or_else(|| {
-            DdlError::TableNotFound(format!("schema \"{schema}\" does not exist"))
-        })?,
+        Some(schema) => interp
+            .namespace_oid(schema)
+            .ok_or_else(|| DdlError::TableNotFound(super::schema_not_exist_message(schema)))?,
         None if explicit.is_some() => {
             let schema = super::util::creation_schema(interp)?;
             interp.namespace_oid(&schema).unwrap_or(class.relnamespace)

@@ -6772,8 +6772,11 @@ mod tests {
             "{findings:?}"
         );
 
+        // `pg_default`: a fresh PostgreSQL's only non-global tablespace —
+        // a migration naming any other must create it first, and CREATE
+        // TABLESPACE cannot run in the transaction these files apply in.
         let found = only(
-            &second("ALTER TABLE users SET TABLESPACE fast;"),
+            &second("ALTER TABLE users SET TABLESPACE pg_default;"),
             Rule::AlterTableRewrite,
         );
         assert_eq!(found.len(), 1, "{found:?}");
@@ -6788,7 +6791,7 @@ mod tests {
                 ("001_base.sql", PARTITIONED, MigrationLint::All),
                 (
                     "002_move.sql",
-                    "ALTER TABLE measurements SET TABLESPACE fast;",
+                    "ALTER TABLE measurements SET TABLESPACE pg_default;",
                     MigrationLint::All,
                 ),
             ],
@@ -6837,7 +6840,7 @@ mod tests {
         // A table created in the same file has no rows to rewrite.
         let findings = second(
             "CREATE TABLE fresh (id integer PRIMARY KEY);
-             ALTER TABLE fresh ADD COLUMN seq serial, SET UNLOGGED, SET TABLESPACE fast;",
+             ALTER TABLE fresh ADD COLUMN seq serial, SET UNLOGGED, SET TABLESPACE pg_default;",
         );
         assert!(
             only(&findings, Rule::AlterTableRewrite).is_empty(),

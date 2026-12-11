@@ -261,9 +261,8 @@ fn resolve_objects<'a>(
             }
             PublicationObjSpecType::PublicationobjTablesInSchema => {
                 let Some(ns) = interp.namespace_oid(&spec.name) else {
-                    return Err(DdlError::TableNotFound(format!(
-                        "schema \"{}\" does not exist",
-                        spec.name
+                    return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                        &spec.name,
                     )));
                 };
                 out.push(Object::Schema(ns));

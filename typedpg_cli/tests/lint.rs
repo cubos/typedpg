@@ -1712,8 +1712,9 @@ fn lint_analyzes_each_query_as_its_roles() {
         "error: permission denied for table users\n   ╭─[src/lib.rs:6:21]",
         "help: grant it in a migration: GRANT INSERT (id, email, name, status) ON public.users \
          TO app;",
-        "error: role \"nobody\" does not exist (typedpg can check only the roles the migrations \
-         create)\n   ╭─[src/lib.rs:7:38]",
+        "error: role \"nobody\" does not exist (typedpg knows only a fresh PostgreSQL's objects \
+         and what the migrations create; declare an object created outside them in the \
+         database's `extra_migrations`)\n   ╭─[src/lib.rs:7:38]",
         "failed: 3 analysis errors",
     ] {
         assert!(all.contains(expected), "{expected}\n{all}");

@@ -3,14 +3,17 @@
 //! roles: CREATE / ALTER / DROP ROLE, GRANT / REVOKE role, REASSIGN OWNED and
 //! DROP OWNED.
 //!
-//! Roles live in the cluster, not in a database, and the migrations see only
-//! the ones they created themselves: a role they merely name (the connecting
-//! user included) is *external* — assumed to exist, but the analyzer knows
-//! only the grants made to and among it. The migrations' own user is
-//! [`PgCatalog::MIGRATIONS_USER`]: it is unknown, but it is taken to be
-//! superuser-equivalent and to own every object created while no `SET ROLE` /
-//! `SET SESSION AUTHORIZATION` is active (like PostgreSQL's connecting user
-//! when the migration runner is the database owner).
+//! Roles live in the cluster, not in a database. Only a fresh PostgreSQL's
+//! roles (the bootstrap superuser and the predefined `pg_*` roles, from the
+//! seed) and the ones the migrations themselves create exist for the
+//! analyzer: naming any other role is the error PostgreSQL raises, with a
+//! hint to declare a role created outside the migrations (a role the
+//! infrastructure creates, say) in the database's `extra_migrations`. The
+//! migrations' own user is [`PgCatalog::MIGRATIONS_USER`]: it is unknown, but
+//! it is taken to be superuser-equivalent and to own every object created
+//! while no `SET ROLE` / `SET SESSION AUTHORIZATION` is active (like
+//! PostgreSQL's connecting user when the migration runner is the database
+//! owner).
 
 use typedpg_pg_query::ast::{self, DropBehavior, RoleSpecType, RoleStmtType};
 
@@ -195,8 +198,11 @@ impl Roles {
         self.roles.get(&id)
     }
 
-    /// The id of the role named `name`: a role the catalog knows, or an
-    /// external one it interns now.
+    /// The id of the role named `name`, interning it if the catalog does
+    /// not know it yet. Only for names whose existence is already
+    /// established by something other than a statement naming them: a seed
+    /// ACL's grantee, a role code the analyzer couldn't follow may have
+    /// created, the session's own identity.
     pub(crate) fn id_or_intern(&mut self, name: &str) -> RoleId {
         if let Some(&id) = self.by_name.get(name) {
             return id;
@@ -509,6 +515,48 @@ pub(crate) fn role_spec_name(
     }
 }
 
+/// The id of the role named `name` in the catalog: one of the seed's roles
+/// (the bootstrap superuser, a predefined `pg_*` role, a role a seed ACL
+/// names) or one a migration created. `PgCatalog::MIGRATIONS_USER` is the
+/// migrations' own user, kept apart from the bootstrap superuser it really
+/// is.
+pub(crate) fn catalog_role_id(interp: &PgCatalog, name: &str) -> Option<RoleId> {
+    if name == PgCatalog::MIGRATIONS_USER {
+        Some(interp.roles.migrations_user)
+    } else {
+        interp.roles.id(name)
+    }
+}
+
+/// Whether a role named `name` may exist without the catalog holding it:
+/// code the analyzer couldn't follow may have created it (see
+/// [`super::uncertain`]), or it is the connecting user the caller named —
+/// a session cannot run as a role that does not exist.
+fn role_may_be_unseen(interp: &PgCatalog, name: &str) -> bool {
+    interp.roles.uncertain.created_roles.contains(name)
+        || interp.session_identity.connecting_user() == Some(name)
+}
+
+/// Whether `name` names a role the catalog knows exists (see
+/// [`catalog_role_id`] and [`role_may_be_unseen`]).
+pub(crate) fn role_is_known(interp: &PgCatalog, name: &str) -> bool {
+    catalog_role_id(interp, name).is_some() || role_may_be_unseen(interp, name)
+}
+
+/// The role named `name` (`get_rolespec_oid(..., false)`): it must exist in
+/// the catalog, or be one code the analyzer couldn't follow may have
+/// created — naming any other role is PG's `role "x" does not exist`, with
+/// the `extra_migrations` hint.
+pub(crate) fn role_id_by_name(interp: &mut PgCatalog, name: &str) -> Result<RoleId, DdlError> {
+    if let Some(id) = catalog_role_id(interp, name) {
+        return Ok(id);
+    }
+    if role_may_be_unseen(interp, name) {
+        return Ok(interp.roles.id_or_intern(name));
+    }
+    Err(DdlError::TypeNotFound(super::role_not_exist_message(name)))
+}
+
 /// `get_rolespec_oid(..., false)` for a role a statement needs to exist.
 pub(crate) fn resolve_role_spec(
     interp: &mut PgCatalog,
@@ -521,19 +569,9 @@ pub(crate) fn resolve_role_spec(
         } else {
             &spec.rolename
         };
-        return Err(DdlError::TypeNotFound(format!(
-            "role \"{shown}\" does not exist"
-        )));
+        return Err(DdlError::TypeNotFound(super::role_not_exist_message(shown)));
     };
-    if !session::role_may_exist(&name) && name != PgCatalog::MIGRATIONS_USER {
-        return Err(DdlError::TypeNotFound(format!(
-            "role \"{name}\" does not exist"
-        )));
-    }
-    if name == PgCatalog::MIGRATIONS_USER {
-        return Ok(interp.roles.migrations_user);
-    }
-    Ok(interp.roles.id_or_intern(&name))
+    role_id_by_name(interp, &name)
 }
 
 /// `ALTER ROLE { r | ALL } [IN DATABASE d] SET / RESET ...`
@@ -886,36 +924,16 @@ pub fn create_role(
         }
     }
     for spec in add_to {
-        let Some(granted_name) = role_spec_name(interp, spec) else {
-            return Err(DdlError::TypeNotFound(
-                "role \"public\" does not exist".into(),
-            ));
-        };
-        if !session::role_may_exist(&granted_name) {
-            return Err(DdlError::TypeNotFound(format!(
-                "role \"{granted_name}\" does not exist"
-            )));
-        }
-        let granted = interp.roles.id_or_intern(&granted_name);
-        // `IN ROLE g`: the new role is a member of g.
+        // `IN ROLE g`: the new role is a member of g, which must exist.
+        let granted = resolve_role_spec(interp, spec)?;
         add_membership(interp, granted, id, grantor, None, None, None)?;
     }
     for spec in admin_of {
-        let Some(member_name) = role_spec_name(interp, spec) else {
-            return Err(DdlError::TypeNotFound(
-                "role \"public\" does not exist".into(),
-            ));
-        };
-        let member = interp.roles.id_or_intern(&member_name);
+        let member = resolve_role_spec(interp, spec)?;
         add_membership(interp, id, member, grantor, Some(true), None, None)?;
     }
     for spec in members {
-        let Some(member_name) = role_spec_name(interp, spec) else {
-            return Err(DdlError::TypeNotFound(
-                "role \"public\" does not exist".into(),
-            ));
-        };
-        let member = interp.roles.id_or_intern(&member_name);
+        let member = resolve_role_spec(interp, spec)?;
         add_membership(interp, id, member, grantor, None, None, None)?;
     }
     Ok(())
@@ -1021,15 +1039,18 @@ pub fn grant_role(
     };
     let mut granted = Vec::new();
     for node in &stmt.granted_roles {
-        let Some(name) = node.as_ref().and_then(granted_role_name) else {
-            continue;
-        };
-        if !session::role_may_exist(&name) {
-            return Err(DdlError::TypeNotFound(format!(
-                "role \"{name}\" does not exist"
-            )));
+        match node.as_ref() {
+            Some(ast::Node::RoleSpec(spec)) => {
+                granted.push(resolve_role_spec(interp, spec)?);
+            }
+            Some(node) => {
+                let Some(name) = granted_role_name(node) else {
+                    continue;
+                };
+                granted.push(role_id_by_name(interp, &name)?);
+            }
+            None => {}
         }
-        granted.push(interp.roles.id_or_intern(&name));
     }
     let mut members = Vec::new();
     for node in &stmt.grantee_roles {
@@ -1298,14 +1319,12 @@ pub fn drop_role(
             ));
         };
         let Some(id) = interp.roles.id(&name).map(|id| interp.roles.canonical(id)) else {
-            if stmt.missing_ok || session::role_may_exist(&name) {
-                // A name the migrations never created is an external role:
-                // taken to exist, with nothing the model knows how to drop.
+            if stmt.missing_ok || role_may_be_unseen(interp, &name) {
+                // `IF EXISTS`, or a role code the analyzer couldn't follow
+                // may have created: nothing the model knows how to drop.
                 continue;
             }
-            return Err(DdlError::TypeNotFound(format!(
-                "role \"{name}\" does not exist"
-            )));
+            return Err(DdlError::TypeNotFound(super::role_not_exist_message(&name)));
         };
         if id == interp.roles.bootstrap && interp.session_identity.current_user().is_none() {
             // The mirror's session user is the bootstrap superuser.
@@ -1327,7 +1346,8 @@ pub fn drop_role(
                     "role \"{name}\" cannot be dropped because some objects depend on it"
                 )));
             }
-            // An external role: accepted, nothing known to drop.
+            // A role known only from a seed ACL or from code the analyzer
+            // couldn't follow: accepted, nothing known to drop.
             continue;
         }
         if let Some(details) = super::acl::role_dependency_details(interp, id) {
@@ -1353,10 +1373,8 @@ pub fn rename_role(interp: &mut PgCatalog, old: &str, new_name: &str) -> Result<
     } else {
         old.to_owned()
     };
-    if !session::role_may_exist(&old) && old != PgCatalog::MIGRATIONS_USER {
-        return Err(DdlError::TypeNotFound(format!(
-            "role \"{old}\" does not exist"
-        )));
+    if !role_is_known(interp, &old) {
+        return Err(DdlError::TypeNotFound(super::role_not_exist_message(&old)));
     }
     check_new_role_name(new_name)?;
     if interp.roles.exists(new_name) && new_name != old {
@@ -1471,12 +1489,10 @@ pub fn drop_owned(
 }
 
 impl PgCatalog {
-    /// Whether `name` is a role the catalog knows: one a migration created,
-    /// a predefined one, the bootstrap superuser, or the migrations' own
-    /// user. Roles the migrations only mention (a grant to `app_role` that no
-    /// `CREATE ROLE` introduces) are external and not *known*: the model
-    /// holds their grants, but cannot simulate their attributes or
-    /// membership.
+    /// Whether `name` is a role the catalog can check as: one a migration
+    /// created, a predefined one, the bootstrap superuser, or the
+    /// migrations' own user. A statement naming any other role fails
+    /// before this is consulted (see [`resolve_role_spec`]).
     pub fn role_exists(&self, name: &str) -> bool {
         let Some(id) = self.roles.id(name) else {
             return false;

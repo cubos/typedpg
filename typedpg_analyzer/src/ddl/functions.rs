@@ -1328,9 +1328,7 @@ fn funcname_get_candidates(
         if missing_ok {
             return Ok(Vec::new());
         }
-        return Err(DdlError::TypeNotFound(format!(
-            "schema \"{s}\" does not exist"
-        )));
+        return Err(DdlError::TypeNotFound(super::schema_not_exist_message(s)));
     }
     let mut out: Vec<FuncCandidate> = Vec::new();
     for nsoid in interp.schemas_for_function_lookup(schema) {

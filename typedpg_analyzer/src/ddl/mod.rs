@@ -102,6 +102,70 @@ pub enum DdlError {
     Internal(String),
 }
 
+/// The hint appended to a `… does not exist` error for an object the
+/// analyzer never saw created: PG's message comes first, verbatim, and the
+/// hint follows it. Only a fresh PostgreSQL's objects (the seed) and what
+/// the migrations — plus the database's `extra_migrations`, which build the
+/// compile-time schema without running — create exist for the analyzer, so
+/// an object created outside them (a role the infrastructure creates, a
+/// tablespace a DBA made) is declared there.
+pub(crate) const EXTERNAL_OBJECT_HINT: &str = " (typedpg knows only a fresh PostgreSQL's objects \
+     and what the migrations create; declare an object created outside them in the database's \
+     `extra_migrations`)";
+
+/// `role "x" does not exist` plus [`EXTERNAL_OBJECT_HINT`] when `x` is a
+/// name a migration could create the role under (not `public` / `none`, not
+/// a reserved `pg_` name, no newline).
+pub(crate) fn role_not_exist_message(name: &str) -> String {
+    let hint = if !name.is_empty()
+        && name != "public"
+        && name != "none"
+        && !name.starts_with("pg_")
+        && !name.contains(['\n', '\r'])
+    {
+        EXTERNAL_OBJECT_HINT
+    } else {
+        ""
+    };
+    format!("role \"{name}\" does not exist{hint}")
+}
+
+/// `schema "x" does not exist` plus [`EXTERNAL_OBJECT_HINT`] when `x` is a
+/// schema a migration could create (not a reserved `pg_` name, not the
+/// session's `pg_temp`).
+pub(crate) fn schema_not_exist_message(name: &str) -> String {
+    let hint = if !name.is_empty() && name != "pg_temp" && !name.starts_with("pg_") {
+        EXTERNAL_OBJECT_HINT
+    } else {
+        ""
+    };
+    format!("schema \"{name}\" does not exist{hint}")
+}
+
+/// `tablespace "x" does not exist` plus [`EXTERNAL_OBJECT_HINT`] when `x`
+/// is a name a migration could create the tablespace under (not a reserved
+/// `pg_` name).
+pub(crate) fn tablespace_not_exist_message(name: &str) -> String {
+    let hint = if !name.is_empty() && !name.starts_with("pg_") {
+        EXTERNAL_OBJECT_HINT
+    } else {
+        ""
+    };
+    format!("tablespace \"{name}\" does not exist{hint}")
+}
+
+/// `collation "x" for encoding "UTF8" does not exist` plus
+/// [`EXTERNAL_OBJECT_HINT`] unless `x` is qualified into a system schema
+/// (`pg_catalog.` / `pg_temp.`), where no migration could create it.
+pub(crate) fn collation_not_exist_message(name: &str) -> String {
+    let hint = if name.starts_with("pg_catalog.") || name.starts_with("pg_temp.") {
+        ""
+    } else {
+        EXTERNAL_OBJECT_HINT
+    };
+    format!("collation \"{name}\" for encoding \"UTF8\" does not exist{hint}")
+}
+
 impl std::fmt::Display for DdlError {
     /// Display emits the variant's stored message verbatim — variants are for
     /// pattern matching on the kind of failure, not for adding a prefix to
@@ -601,7 +665,6 @@ pub(super) fn note_user_code(db: &mut PgCatalog) {
 /// Apply a single parsed statement, noting what it does to foreign-key
 /// checks (`fk_bypass`).
 fn apply_statement(db: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlError> {
-    schema_stmt::materialize_user_schema(db, stmt);
     // Under a role the privilege checks apply to, the search path holds
     // only the schemas it may use, which the previous statement may have
     // changed.
@@ -833,6 +896,7 @@ fn dispatch_statement(db: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlErr
         ast::Node::ExplainStmt(s) => session::explain(db, s),
         ast::Node::CreateTableSpaceStmt(s) => cluster::create_tablespace(db, s),
         ast::Node::DropTableSpaceStmt(s) => cluster::drop_tablespace(db, s),
+        ast::Node::AlterTableSpaceOptionsStmt(s) => cluster::alter_tablespace_options(db, s),
         ast::Node::CreateSubscriptionStmt(s) => cluster::create_subscription(db, s),
         ast::Node::AlterSubscriptionStmt(s) => cluster::alter_subscription(db, s),
         ast::Node::DropSubscriptionStmt(s) => cluster::drop_subscription(db, s),
@@ -852,8 +916,7 @@ fn dispatch_statement(db: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlErr
         | ast::Node::LoadStmt(_)
         | ast::Node::AlterDatabaseStmt(_)
         | ast::Node::AlterDatabaseRefreshCollStmt(_)
-        | ast::Node::AlterSystemStmt(_)
-        | ast::Node::AlterTableSpaceOptionsStmt(_) => Ok(()),
+        | ast::Node::AlterSystemStmt(_) => Ok(()),
         ast::Node::CheckPointStmt(s) => maintenance::checkpoint(db, s),
         ast::Node::WaitStmt(s) => maintenance::wait_for_lsn(s),
         ast::Node::AlterObjectDependsStmt(s) => extensions::alter_object_depends(db, s),

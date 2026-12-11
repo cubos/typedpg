@@ -36,9 +36,7 @@ pub(crate) fn find(interp: &PgCatalog, kind: &str, names: &[&str]) -> Result<(),
     if let Some(s) = schema.as_deref()
         && interp.namespace_oid(s).is_none()
     {
-        return Err(DdlError::TableNotFound(format!(
-            "schema \"{s}\" does not exist"
-        )));
+        return Err(DdlError::TableNotFound(super::schema_not_exist_message(s)));
     }
     let found = interp
         .schemas_for_lookup(schema.as_deref())

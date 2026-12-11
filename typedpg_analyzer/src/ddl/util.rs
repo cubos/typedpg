@@ -54,7 +54,7 @@ pub fn lookup_relation(
         return Err(if rv.schemaname.is_empty() {
             DdlError::TableNotFound(format!("relation \"{name}\" does not exist"))
         } else {
-            DdlError::TableNotFound(format!("schema \"{schema}\" does not exist"))
+            DdlError::TableNotFound(super::schema_not_exist_message(&schema))
         });
     };
     match snapshot.class_by_qname.get(&(nsoid, name.clone())) {
@@ -137,13 +137,11 @@ pub fn extract_names(names: &[Option<Node>], snapshot: &PgCatalog) -> (String, S
     }
 }
 
-/// Look up (or implicitly create) the OID of the named namespace.
-///
-/// PG would error on a missing schema, but the analyzer historically tolerates
-/// `CREATE TABLE my_schema.foo` without a prior `CREATE SCHEMA my_schema`. We
-/// keep that leniency by registering the schema on demand, allocating a fresh
-/// OID. Callers that *need* strict checks (e.g. `ALTER … RENAME TO`) should
-/// look at [`PgCatalog::namespace_oid`] directly and surface their own errors.
+/// Look up (or create) the OID of the named namespace. Only the statements
+/// PG itself creates a schema for may use this: `CREATE SCHEMA`, and an
+/// extension whose control file names a fixed schema. Every other statement
+/// that needs a schema goes through [`existing_namespace`] and fails with
+/// PG's `schema "x" does not exist` when it is missing.
 pub fn ensure_namespace(interp: &mut PgCatalog, name: &str) -> Result<PgNamespaceOid, DdlError> {
     if let Some(oid) = interp.namespace_oid(name) {
         return Ok(oid);
@@ -268,7 +266,7 @@ pub fn check_set_namespace(
 pub fn existing_namespace(interp: &PgCatalog, name: &str) -> Result<PgNamespaceOid, DdlError> {
     interp
         .namespace_oid(name)
-        .ok_or_else(|| DdlError::TableNotFound(format!("schema \"{name}\" does not exist")))
+        .ok_or_else(|| DdlError::TableNotFound(super::schema_not_exist_message(name)))
 }
 
 /// The `(nspoid, name)` a new object is created as
@@ -376,8 +374,8 @@ pub fn lookup_type_name(tn: &TypeName, snapshot: &PgCatalog) -> Result<PgTypeOid
         if let Some(schema) = schema
             && snapshot.namespace_oid(schema).is_none()
         {
-            return Err(DdlError::TypeNotFound(format!(
-                "schema \"{schema}\" does not exist"
+            return Err(DdlError::TypeNotFound(super::schema_not_exist_message(
+                schema,
             )));
         }
         match snapshot.resolve_type_by_name(schema, name) {
@@ -423,8 +421,8 @@ fn lookup_pct_type(parts: &[&str], snapshot: &PgCatalog) -> Result<PgTypeOid, Dd
     if let Some(schema) = schema
         && snapshot.namespace_oid(schema).is_none()
     {
-        return Err(DdlError::TypeNotFound(format!(
-            "schema \"{schema}\" does not exist"
+        return Err(DdlError::TypeNotFound(super::schema_not_exist_message(
+            schema,
         )));
     }
     let class = snapshot.resolve_table(schema, rel).ok_or_else(|| {

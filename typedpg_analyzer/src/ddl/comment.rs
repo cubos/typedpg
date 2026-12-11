@@ -54,9 +54,10 @@ pub fn comment_on(interp: &PgCatalog, stmt: &CommentStmt) -> Result<(), DdlError
 }
 
 /// `ALTER <object> ... OWNER TO role` (ExecAlterOwnerStmt): the target must
-/// exist and the new owner is recorded. Roles live in the cluster, outside
-/// what the migrations build, so a role the catalog doesn't know is taken to
-/// exist (see `ddl::session::role_may_exist`).
+/// exist and the new owner is recorded. The new owner role must exist too
+/// (`get_rolespec_oid` in `resolve_role_spec`): a role the migrations didn't
+/// create is PG's `role "x" does not exist`, with the `extra_migrations`
+/// hint.
 pub fn alter_owner(interp: &mut PgCatalog, stmt: &AlterOwnerStmt) -> Result<(), DdlError> {
     let objtype = stmt.object_type;
     let new_owner = match stmt.newowner.as_ref() {
@@ -212,9 +213,7 @@ pub(crate) fn resolve_object(
         if let Some(s) = schema
             && interp.namespace_oid(s).is_none()
         {
-            return Err(DdlError::TableNotFound(format!(
-                "schema \"{s}\" does not exist"
-            )));
+            return Err(DdlError::TableNotFound(super::schema_not_exist_message(s)));
         }
         interp
             .resolve_table(schema, name)
@@ -318,9 +317,8 @@ pub(crate) fn resolve_object(
             if let ast::Node::String(s) = object
                 && interp.namespace_oid(&s.sval).is_none()
             {
-                return Err(DdlError::TableNotFound(format!(
-                    "schema \"{}\" does not exist",
-                    s.sval
+                return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                    &s.sval,
                 )));
             }
         }
@@ -471,9 +469,8 @@ pub(crate) fn resolve_object(
             if let ast::Node::String(s) = object
                 && !super::cluster::tablespace_exists(interp, &s.sval)
             {
-                return Err(DdlError::TypeNotFound(format!(
-                    "tablespace \"{}\" does not exist",
-                    s.sval
+                return Err(DdlError::TypeNotFound(super::tablespace_not_exist_message(
+                    &s.sval,
                 )));
             }
         }

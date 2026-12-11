@@ -930,8 +930,8 @@ fn resolve_am_object(
         if missing_ok {
             return Ok(None);
         }
-        return Err(DdlError::TypeNotFound(format!(
-            "schema \"{schema}\" does not exist"
+        return Err(DdlError::TypeNotFound(super::schema_not_exist_message(
+            schema,
         )));
     }
     let found = if is_class {

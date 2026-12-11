@@ -950,7 +950,7 @@ fn unknown_column_type_is_rejected() {
     assert_ddl_err!(
         try_apply(&[("0001.sql", "CREATE TABLE t (a nosch.typ);")]),
         DdlError::TypeNotFound(_),
-        "schema \"nosch\" does not exist",
+        "schema \"nosch\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)",
     );
     // A quoted keyword spelling is a plain identifier, not the int4 alias.
     assert_ddl_err!(

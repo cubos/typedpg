@@ -203,6 +203,22 @@ post_status = "crate::PostStatus"                     # enum
 "public.address" = "crate::Address"                   # composite type
 ```
 
+**Only a fresh PostgreSQL and the migrations exist.** The catalog starts
+from the seed — what initdb creates: `pg_default` / `pg_global`, the
+bootstrap superuser and the predefined `pg_*` roles, the seed's schemas,
+collations and text-search objects — and adds what the migrations and a
+database's `extra_migrations` create. Naming anything else (a role the
+infrastructure creates, a DBA's tablespace, a schema from outside) is the
+error PostgreSQL raises — `role "x" does not exist` (42704),
+`schema "x" does not exist` (3F000), `tablespace "x" does not exist`
+(42704), `collation "x" for encoding "UTF8" does not exist` (42704) —
+followed by a hint to declare the object in the database's
+`extra_migrations`. Forms PostgreSQL accepts for a missing object
+(`DROP ROLE IF EXISTS`, `CREATE SCHEMA IF NOT EXISTS`, …) still behave as
+PostgreSQL's, and a `search_path` entry naming a missing schema is
+skipped, never an error. The migrations' connecting user remains the
+bootstrap superuser (`PgCatalog::MIGRATIONS_USER`).
+
 ## Implementation Status
 
 The `sql!` macro is wired end-to-end with static analysis (no Docker needed at compile time). For high-level context see `PROJECT_GOAL.md` and `README.md`.

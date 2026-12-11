@@ -233,7 +233,7 @@ fn collate_unknown_collation_should_error() {
     assert_ddl_err!(
         result,
         DdlError::TypeNotFound(_),
-        "collation \"definitely_not_a_real_collation\" for encoding \"UTF8\" does not exist"
+        "collation \"definitely_not_a_real_collation\" for encoding \"UTF8\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)"
     );
 }
 
@@ -271,7 +271,7 @@ fn create_collation_from_unknown_errors() {
     assert_ddl_err!(
         result,
         DdlError::DependencyError(_),
-        "collation \"definitely_not_a_real_one\" for encoding \"UTF8\" does not exist"
+        "collation \"definitely_not_a_real_one\" for encoding \"UTF8\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)"
     );
 }
 

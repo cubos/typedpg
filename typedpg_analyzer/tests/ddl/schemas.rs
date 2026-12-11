@@ -67,12 +67,37 @@ fn drop_schema_if_exists_no_error() {
 }
 
 #[test]
+fn a_schema_nobody_created_does_not_exist() {
+    // Only the seed's schemas and the ones the migrations (or a database's
+    // `extra_migrations`) create exist: creating into any other schema is
+    // PG's `schema "x" does not exist` (3F000), with the hint after it. A
+    // `search_path` entry naming a missing schema is not an error — PG
+    // skips it.
+    assert_ddl_err!(
+        try_apply(&[("0001.sql", "CREATE TABLE ext_nosch.t (id int);")]),
+        DdlError::TableNotFound(_),
+        "schema \"ext_nosch\" does not exist (typedpg knows only a fresh PostgreSQL's \
+         objects and what the migrations create; declare an object created outside them in \
+         the database's `extra_migrations`)"
+    );
+    build_db(&[
+        ("0000_extra.sql", "CREATE SCHEMA ext_nosch;"),
+        ("0001.sql", "CREATE TABLE ext_nosch.t (id int);"),
+    ]);
+    let db = build_db(&[(
+        "0001.sql",
+        "SET search_path = ext_nosch, public; CREATE TABLE ext_t (id int);",
+    )]);
+    assert!(db.resolve_table(Some("public"), "ext_t").is_some());
+}
+
+#[test]
 fn drop_schema_missing_errors_without_if_exists() {
     let result = try_apply(&[("0001.sql", "DROP SCHEMA nonexistent;")]);
     assert_ddl_err!(
         result,
         DdlError::DependencyError(_),
-        "schema \"nonexistent\" does not exist"
+        "schema \"nonexistent\" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)"
     );
 }
 
@@ -496,14 +521,18 @@ fn user_in_search_path_follows_the_migration_role() {
 }
 
 #[test]
-fn unverifiable_role_names_are_assumed_to_exist() {
-    // Roles live in the cluster, not in the catalog the migrations build:
-    // a name that could be a role is taken as one (PG would reject it only
-    // if the cluster has no such role, or the session may not take it).
+fn set_role_to_a_created_role_drives_the_user_schema() {
+    // `SET ROLE` / `SET SESSION AUTHORIZATION` name a role that must exist
+    // in the catalog (created by the migrations, or a seed role): the
+    // session identity then drives `$user` and `CREATE SCHEMA
+    // AUTHORIZATION CURRENT_USER` / `SESSION_USER`.
     let mut db = PgCatalog::new().unwrap();
     db.skip_pg_sanity();
+    // Superusers, so the privilege checks that apply to a created role
+    // don't mask the identity behavior under test.
     db.apply_sql(
-        "CREATE SCHEMA app_owner;
+        "CREATE ROLE app_owner SUPERUSER;
+         CREATE SCHEMA app_owner;
          SET ROLE app_owner;
          CREATE TABLE t (a int);",
     )
@@ -518,7 +547,8 @@ fn unverifiable_role_names_are_assumed_to_exist() {
         "{err}"
     );
     db.apply_sql(
-        "SET SESSION AUTHORIZATION app_admin;
+        "CREATE ROLE app_admin SUPERUSER;
+         SET SESSION AUTHORIZATION app_admin;
          CREATE SCHEMA AUTHORIZATION SESSION_USER;
          SET ROLE app_owner;
          CREATE TABLE t2 (a int);",

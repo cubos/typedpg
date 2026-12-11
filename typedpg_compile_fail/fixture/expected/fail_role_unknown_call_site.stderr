@@ -1,4 +1,4 @@
-error: role "nobody" does not exist (typedpg can check only the roles the migrations create)
+error: role "nobody" does not exist (typedpg knows only a fresh PostgreSQL's objects and what the migrations create; declare an object created outside them in the database's `extra_migrations`)
  --> src/bin/fail_role_unknown_call_site.rs:5:38
   |
 5 |     typedpg::sql!(db = roles, role = "nobody", db, "SELECT id FROM machines")
