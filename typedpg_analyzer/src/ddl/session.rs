@@ -491,7 +491,9 @@ impl PgCatalog {
         self.indexes_with_new_relfilenode.clear();
         self.tables_with_new_relfilenode.clear();
         self.transaction_oid_floor = self.next_oid_value();
-        // ON COMMIT DROP temporary tables go.
+        // ON COMMIT DROP temporary tables go — those code the analyzer
+        // couldn't follow may have created too.
+        self.roles.uncertain.temporary_tables = Default::default();
         for table in std::mem::take(&mut self.on_commit_drop).into_inner() {
             crate::ddl::drop::drop_relation_by_oid(self, table);
         }
@@ -864,10 +866,27 @@ pub(crate) fn transaction(interp: &mut PgCatalog, stmt: &TransactionStmt) -> Res
 /// `SELECT [pg_catalog.]set_config('search_path', '<list>', <is_local>)` —
 /// the form `pg_dump` emits — changes the session's search path. Apply it
 /// when all three arguments are constants (anything else can't be known
-/// statically).
+/// statically). A PL/pgSQL function such a `SELECT` calls runs (see
+/// [`super::do_block::select_call`]); what every other routine it calls
+/// may change — one called per row of its `FROM`, or that the analyzer
+/// can't run — is recorded as uncertain ([`super::calls`]).
 pub(crate) fn select_side_effects(
     interp: &mut PgCatalog,
+    node: &ast::Node,
     stmt: &SelectStmt,
+) -> Result<(), DdlError> {
+    let mut ran = Vec::new();
+    constant_calls(interp, stmt, &mut ran)?;
+    super::calls::record_statement(interp, node, &ran);
+    Ok(())
+}
+
+/// The calls of [`select_side_effects`]'s `SELECT` without `FROM` or
+/// `WHERE`: those it ran go to `ran`.
+fn constant_calls(
+    interp: &mut PgCatalog,
+    stmt: &SelectStmt,
+    ran: &mut Vec<*const FuncCall>,
 ) -> Result<(), DdlError> {
     if !stmt.from_clause.is_empty() || stmt.where_clause.is_some() {
         return Ok(());
@@ -880,10 +899,34 @@ pub(crate) fn select_side_effects(
             continue;
         };
         super::cluster::large_object_calls(interp, fc);
+        let call: &FuncCall = fc;
         if postgis_add_to_search_path(interp, fc) {
+            ran.push(std::ptr::from_ref(call));
             continue;
         }
-        super::do_block::select_call(interp, fc)?;
+        if super::do_block::select_call(interp, fc)? {
+            ran.push(std::ptr::from_ref(call));
+        }
+        // A `set_config` over constants is followed below (what it sets
+        // that the analyzer reads).
+        let constant_args = fc.args.iter().all(|a| match a {
+            Some(ast::Node::AConst(_)) => true,
+            Some(ast::Node::TypeCast(c)) => matches!(c.arg, Some(ast::Node::AConst(_))),
+            _ => false,
+        });
+        let names: Vec<&str> = fc
+            .funcname
+            .iter()
+            .filter_map(|n| super::util::node_string(n.as_ref()))
+            .collect();
+        if constant_args
+            && matches!(
+                names.as_slice(),
+                ["set_config"] | ["pg_catalog", "set_config"]
+            )
+        {
+            ran.push(std::ptr::from_ref(call));
+        }
         if let Some((setting, value, is_local)) = constant_identity_set_config(fc) {
             set_identity(interp, &setting, Some(&value), is_local)?;
             continue;

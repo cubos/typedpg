@@ -1110,6 +1110,7 @@ impl PgSanityServer {
         // transform, a SQL-standard body's objects); triggers it may have
         // enabled or disabled, but for their state; default privileges it
         // may have altered, but for what their rows depend on.
+        let row_security_uncertain = db.roles.uncertain.row_security.is_some();
         let routines_uncertain = db.roles.uncertain.routines;
         let triggers_uncertain = db.roles.uncertain.triggers;
         let default_acls_uncertain = db.roles.uncertain.default_acls;
@@ -1127,6 +1128,7 @@ impl PgSanityServer {
                         && line.contains(": tgenabled is "))
                     && !(default_acls_uncertain
                         && line.starts_with("pg_depend default privileges of "))
+                    && !(row_security_uncertain && line.contains("rowsecurity"))
             })
             .collect();
         if differences.is_empty() {

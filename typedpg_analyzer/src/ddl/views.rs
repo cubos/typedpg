@@ -726,7 +726,7 @@ pub fn refresh_materialized_view(
         Some(c) => {
             let oid = c.oid;
             if stmt.concurrent {
-                if interp.unpopulated_matviews.contains(&oid) {
+                if interp.matview_unpopulated(oid) {
                     return Err(DdlError::UnsupportedDdl(
                         "CONCURRENTLY cannot be used when the materialized view is not populated"
                             .into(),

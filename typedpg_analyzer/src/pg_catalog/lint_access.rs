@@ -66,8 +66,16 @@ impl PgCatalog {
             .map(|c| c.conname.as_str())
     }
 
+    /// Whether row-level security may be on for `relid`: the catalog says
+    /// so, or code the analyzer couldn't follow may have turned it on.
     pub fn lint_relation_has_row_security(&self, relid: PgClassOid) -> bool {
-        self.row_security.contains(&relid)
+        self.may_have_row_security(&relid)
+    }
+
+    /// Whether code the analyzer couldn't follow may have turned row-level
+    /// security on or off for `relid` (see [`Self::lint_relation_has_row_security`]).
+    pub fn lint_relation_row_security_uncertain(&self, relid: PgClassOid) -> bool {
+        self.roles.uncertain.row_security_may_differ(relid.get())
     }
 
     /// Whether `relid` has a rewrite rule (`CREATE RULE`): a statement on it
@@ -330,7 +338,7 @@ impl PgCatalog {
     /// Whether `relid` is a materialized view created `WITH NO DATA` (or
     /// refreshed so) and not refreshed since.
     pub fn lint_matview_unpopulated(&self, relid: PgClassOid) -> bool {
-        self.unpopulated_matviews.contains(&relid)
+        self.matview_unpopulated(relid)
     }
 
     /// The names of the triggers on `relid`.
@@ -510,10 +518,12 @@ impl PgCatalog {
         }
         let flags = [
             (uncertain.default_acls, LintUncertainty::DefaultPrivileges),
-            (uncertain.routines, LintUncertainty::Routines),
             (uncertain.triggers, LintUncertainty::Triggers),
             (uncertain.settings, LintUncertainty::Settings),
-            (uncertain.catalog, LintUncertainty::Catalog),
+            (
+                uncertain.row_security.is_some(),
+                LintUncertainty::RowSecurity,
+            ),
         ];
         out.extend(
             flags
@@ -552,14 +562,13 @@ pub enum LintUncertainty {
     Owners(LintRoles),
     /// The default privileges may differ.
     DefaultPrivileges,
-    /// Existing routines may have been redefined.
-    Routines,
     /// Triggers may have been enabled or disabled.
     Triggers,
     /// Custom settings may hold values the analyzer doesn't know.
     Settings,
-    /// Anything may differ: a statement of unknown kind may have run.
-    Catalog,
+    /// Row-level security may have been turned on or off for the tables
+    /// that existed then.
+    RowSecurity,
 }
 
 /// An enforced foreign key (see [`PgCatalog::lint_foreign_keys`]).

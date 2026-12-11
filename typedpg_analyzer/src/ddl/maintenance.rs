@@ -149,7 +149,7 @@ fn heap_rewrites(interp: &mut PgCatalog, relid: PgClassOid, inheritors: bool) {
         if matches!(
             relkind(interp, table),
             Some(RelKind::Table | RelKind::MaterializedView | RelKind::ToastTable)
-        ) && !interp.unpopulated_matviews.contains(&table)
+        ) && !interp.matview_unpopulated(table)
         {
             super::indexes::table_rewritten(interp, table);
             super::tables::toast::heap_rewritten(interp, table);
@@ -431,7 +431,7 @@ fn repack_rel(
             )));
         }
     }
-    if interp.unpopulated_matviews.contains(&relid) {
+    if interp.matview_unpopulated(relid) {
         return Ok(());
     }
     if let Some(index) = index {
@@ -1086,7 +1086,7 @@ pub fn copy(interp: &PgCatalog, stmt: &typedpg_pg_query::ast::CopyStmt) -> Resul
                 );
             }
             Some(RelKind::MaterializedView) => {
-                if interp.unpopulated_matviews.contains(&relid) {
+                if interp.matview_unpopulated(relid) {
                     return refuse(
                         "cannot copy from unpopulated materialized view",
                         " (Use the REFRESH MATERIALIZED VIEW command.)",

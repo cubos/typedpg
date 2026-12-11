@@ -330,12 +330,13 @@ fn search_path_saved_and_restored_through_variables() {
 }
 
 #[test]
-fn a_fully_unknown_execute_makes_later_failures_uncertain() {
-    // The string comes from a table: it may have created anything, so a
-    // later statement failing on what it may have created is no error.
-    try_apply(&[
-        (
-            "0001.sql",
+fn a_fully_unknown_execute_fails_the_migration() {
+    // The string comes from a table: it may have created anything — a
+    // later statement on what it may have created can't be checked. The
+    // DO block fails.
+    fails_structurally(
+        &[(
+            "0001_any.sql",
             "CREATE TABLE unc_any_stmts (sql text);
              DO $$
              DECLARE r record;
@@ -344,35 +345,38 @@ fn a_fully_unknown_execute_makes_later_failures_uncertain() {
                  EXECUTE r.sql;
                END LOOP;
              END $$;",
-        ),
-        ("0002.sql", "ALTER TABLE unc_any_maybe ADD COLUMN x int;"),
-    ])
-    .unwrap();
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
 }
 
 #[test]
-fn routines_redefined_from_their_definition_stay_defined() {
+fn routines_redefined_from_their_definition_fail_the_migration() {
     // `pg_get_functiondef`, rewritten and executed: the routine's
-    // definition is uncertain, its existence is not.
-    let db = build_db(&[(
-        "0001.sql",
-        "CREATE FUNCTION unc_def_f() RETURNS text LANGUAGE sql AS $$ SELECT 'old' $$;
-         DO $$
-         DECLARE f record; rewritten text;
-         BEGIN
-           FOR f IN SELECT pg_get_functiondef(p.oid) AS definition
-                      FROM pg_proc AS p WHERE p.proname = 'unc_def_f' LOOP
-             rewritten := replace(f.definition, '''old''', '''new''');
-             IF rewritten = f.definition THEN
-               RAISE EXCEPTION 'nothing to rewrite';
-             END IF;
-             EXECUTE rewritten;
-           END LOOP;
-         END $$;
-         CREATE TABLE unc_def_t (id int);",
-    )]);
-    db.analyze("SELECT unc_def_f()").unwrap();
-    db.analyze("SELECT id FROM unc_def_t").unwrap();
+    // definition is unknown (a query calling it, a default running it,
+    // would see a body the analyzer doesn't know). The DO block fails.
+    fails_structurally(
+        &[(
+            "0001_redefine.sql",
+            "CREATE FUNCTION unc_def_f() RETURNS text LANGUAGE sql AS $$ SELECT 'old' $$;
+             DO $$
+             DECLARE f record; rewritten text;
+             BEGIN
+               FOR f IN SELECT pg_get_functiondef(p.oid) AS definition
+                          FROM pg_proc AS p WHERE p.proname = 'unc_def_f' LOOP
+                 rewritten := replace(f.definition, '''old''', '''new''');
+                 IF rewritten = f.definition THEN
+                   RAISE EXCEPTION 'nothing to rewrite';
+                 END IF;
+                 EXECUTE rewritten;
+               END LOOP;
+             END $$;
+             CREATE TABLE unc_def_t (id int);",
+        )],
+        "this DO block",
+        "it may redefine existing functions or procedures",
+    );
 }
 
 #[test]
@@ -976,4 +980,1173 @@ fn a_revoke_from_public_that_may_be_rolled_back_keeps_reaching_later_roles() {
                 .unwrap();
         }
     }
+}
+
+// ─── User code the analyzer doesn't run ─────────────────────────────────────
+
+/// `{p}_grant(name)`: a PL/pgSQL function granting SELECT on `{p}_t` to the
+/// role it is given, through `EXECUTE` (`options`: its own clauses, as
+/// `SECURITY DEFINER`).
+fn granting_function(p: &str, options: &str) -> String {
+    format!(
+        "CREATE FUNCTION {p}_grant(name text) RETURNS void LANGUAGE plpgsql {options} AS $$
+         BEGIN
+           EXECUTE format('GRANT SELECT ON {p}_t TO %I', name);
+         END $$;"
+    )
+}
+
+/// The tables and roles of the tests below: `{p}_t`, the table code may
+/// grant on, `{p}_names`, naming `{p}_app`, and `{p}_app`.
+fn granted_setup(p: &str) -> String {
+    format!(
+        "CREATE ROLE {p}_app;
+         CREATE TABLE {p}_t (id int);
+         CREATE TABLE {p}_names (name text);
+         INSERT INTO {p}_names VALUES ('{p}_app');"
+    )
+}
+
+#[test]
+fn a_function_a_select_calls_per_row_may_grant() {
+    // `SELECT f(x) FROM t` runs the function once per row: what it may do
+    // is uncertain (PG grants, the table's one row naming the role). A
+    // table created afterwards is out of its reach.
+    let p = "uncsel";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             {}
+             SELECT {p}_grant(name) FROM {p}_names;
+             CREATE TABLE {p}_later (id int);",
+            granted_setup(p),
+            granting_function(p, "")
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+    assert_denied(
+        &db,
+        &format!("{p}_app"),
+        &format!("SELECT id FROM {p}_later"),
+        &format!("{p}_later"),
+    );
+}
+
+#[test]
+fn a_function_a_select_calls_in_its_where_clause_may_grant() {
+    let p = "uncwhr";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             {}
+             SELECT name FROM {p}_names WHERE {p}_grant(name) IS NULL;",
+            granted_setup(p),
+            granting_function(p, "")
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+}
+
+#[test]
+fn a_function_a_dml_statement_calls_may_grant() {
+    let p = "uncdml";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             {}
+             CREATE TABLE {p}_log (done text);
+             INSERT INTO {p}_log SELECT {p}_grant(name)::text FROM {p}_names;",
+            granted_setup(p),
+            granting_function(p, "")
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+}
+
+#[test]
+fn a_function_performed_in_a_loop_over_rows_may_grant() {
+    let p = "uncprf";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             {}
+             {}",
+            granted_setup(p),
+            granting_function(p, ""),
+            over_names(p, &format!("PERFORM {p}_grant(r.name);"))
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+}
+
+#[test]
+fn a_function_called_in_an_expression_may_grant() {
+    // An assignment, a condition: PG runs the function; the analyzer only
+    // computes its value (on a copy of the catalog).
+    for (p, statement) in [
+        ("uncasg", "v := uncasg_check(r.name);"),
+        ("uncif", "IF uncif_check(r.name) THEN NULL; END IF;"),
+        ("uncasc", "v := uncasc_check('uncasc_app');"),
+    ] {
+        let db = build_db(&[(
+            "0001.sql",
+            &format!(
+                "{}
+                 CREATE FUNCTION {p}_check(name text) RETURNS boolean LANGUAGE plpgsql AS $$
+                 BEGIN
+                   EXECUTE format('GRANT SELECT ON {p}_t TO %I', name);
+                   RETURN true;
+                 END $$;
+                 DO $$
+                 DECLARE r record; v boolean;
+                 BEGIN
+                   FOR r IN SELECT name FROM {p}_names LOOP
+                     {statement}
+                   END LOOP;
+                 END $$;",
+                granted_setup(p),
+            ),
+        )]);
+        db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_security_definer_or_set_routine_may_grant() {
+    // Its body runs as its owner, or under its settings: the analyzer
+    // doesn't run it, it records what it may do.
+    let p = "uncsdf";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             {}
+             SELECT {p}_grant('{p}_app');",
+            granted_setup(p),
+            granting_function(p, "SECURITY DEFINER")
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+    let p = "uncset";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             CREATE PROCEDURE {p}_grant() LANGUAGE plpgsql SET work_mem = '8MB' AS $$
+             BEGIN
+               GRANT SELECT ON {p}_t TO {p}_app;
+             END $$;
+             CALL {p}_grant();",
+            granted_setup(p),
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+    // Called from a body the analyzer runs, too.
+    let p = "uncsdc";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             CREATE PROCEDURE {p}_grant() LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+               GRANT SELECT ON {p}_t TO {p}_app;
+             END $$;
+             DO $$ BEGIN CALL {p}_grant(); END $$;",
+            granted_setup(p),
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+}
+
+#[test]
+fn a_trigger_a_write_fires_may_grant() {
+    let p = "unctrg";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}
+             CREATE FUNCTION {p}_on_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               EXECUTE format('GRANT SELECT ON {p}_t TO %I', NEW.name);
+               RETURN NEW;
+             END $$;
+             CREATE TABLE {p}_members (name text);
+             CREATE TRIGGER {p}_grant AFTER INSERT ON {p}_members
+               FOR EACH ROW EXECUTE FUNCTION {p}_on_insert();
+             INSERT INTO {p}_members VALUES ('{p}_app');",
+            granted_setup(p),
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+}
+
+#[test]
+fn an_event_trigger_may_grant_on_every_table_created_while_it_exists() {
+    // The event trigger grants on each table created: one created while it
+    // exists may be readable; once it is dropped, a new table isn't.
+    let p = "uncevt";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "CREATE ROLE {p}_app;
+             CREATE FUNCTION {p}_on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+             DECLARE obj record;
+             BEGIN
+               FOR obj IN SELECT * FROM pg_event_trigger_ddl_commands()
+                          WHERE command_tag = 'CREATE TABLE' LOOP
+                 EXECUTE format('GRANT SELECT ON %s TO {p}_app', obj.object_identity);
+               END LOOP;
+             END $$;
+             CREATE EVENT TRIGGER {p}_grant ON ddl_command_end
+               EXECUTE FUNCTION {p}_on_ddl();
+             CREATE TABLE {p}_t (id int);
+             DROP EVENT TRIGGER {p}_grant;
+             CREATE TABLE {p}_after (id int);"
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+    assert_denied(
+        &db,
+        &format!("{p}_app"),
+        &format!("SELECT id FROM {p}_after"),
+        &format!("{p}_after"),
+    );
+}
+
+#[test]
+fn an_uncertain_owner_may_reset_the_sequences_a_truncate_restarts() {
+    // `TRUNCATE … RESTART IDENTITY` needs the sequences' ownership, which
+    // the loop may have given the role (with the table's).
+    let p = "unctrn";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "CREATE ROLE {p}_app;
+             CREATE TABLE {p}_t (id serial);
+             CREATE TABLE {p}_names (name text);
+             INSERT INTO {p}_names VALUES ('{p}_t');
+             {}",
+            over_names(
+                p,
+                &format!("EXECUTE format('ALTER TABLE %I OWNER TO {p}_app', r.name);")
+            )
+        ),
+    )]);
+    db.analyze_as(
+        &format!("TRUNCATE {p}_t RESTART IDENTITY"),
+        &format!("{p}_app"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_uncertain_owner_may_be_exempt_from_row_security() {
+    // The table's owner isn't subject to its row-level security (but under
+    // FORCE): with `row_security` off, a role that may own the table isn't
+    // refused.
+    let p = "uncrls";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "CREATE ROLE {p}_app;
+             CREATE TABLE {p}_t (id int);
+             ALTER TABLE {p}_t ENABLE ROW LEVEL SECURITY;
+             CREATE TABLE {p}_names (name text);
+             INSERT INTO {p}_names VALUES ('{p}_t');
+             {}
+             ALTER ROLE {p}_app SET row_security = off;",
+            over_names(
+                p,
+                &format!("EXECUTE format('ALTER TABLE %I OWNER TO {p}_app', r.name);")
+            )
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap();
+}
+
+#[test]
+fn checks_made_as_an_uncertain_owner_pass_what_its_new_owner_may() {
+    // A view's query is checked as its owner, a SECURITY DEFINER body runs
+    // as its owner: the loop may have given both to `{p}_rich`, who can
+    // read the table their recorded owner can't.
+    let p = "uncown";
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "CREATE ROLE {p}_app;
+             CREATE ROLE {p}_poor;
+             CREATE ROLE {p}_rich;
+             CREATE TABLE {p}_t (id int);
+             GRANT SELECT ON {p}_t TO {p}_rich;
+             CREATE VIEW {p}_v AS SELECT id FROM {p}_t;
+             ALTER VIEW {p}_v OWNER TO {p}_poor;
+             GRANT SELECT ON {p}_v TO {p}_app;
+             CREATE FUNCTION {p}_f() RETURNS bigint LANGUAGE sql SECURITY DEFINER
+               AS $$ SELECT count(*) FROM public.{p}_t $$;
+             ALTER FUNCTION {p}_f() OWNER TO {p}_poor;
+             CREATE TABLE {p}_names (view text, function text);
+             INSERT INTO {p}_names VALUES ('{p}_v', '{p}_f');
+             DO $$
+             DECLARE r record;
+             BEGIN
+               FOR r IN SELECT view, function FROM {p}_names LOOP
+                 EXECUTE format('ALTER VIEW %I OWNER TO {p}_rich', r.view);
+                 EXECUTE format('ALTER FUNCTION %I() OWNER TO {p}_rich', r.function);
+               END LOOP;
+             END $$;"
+        ),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_v"), &format!("{p}_app"))
+        .unwrap();
+    db.analyze_as(&format!("SELECT {p}_f()"), &format!("{p}_app"))
+        .unwrap();
+}
+
+#[test]
+fn bundled_extensions_leave_the_catalog_certain() {
+    // Their scripts call their own routines (some per row) and fire their
+    // own triggers: none of that is code that may grant or alter roles.
+    // (Off the oracle: the server under test lacks the third-party ones.)
+    const EXTENSIONS: &[&str] = &[
+        "amcheck",
+        "autoinc",
+        "bloom",
+        "btree_gin",
+        "btree_gist",
+        "citext",
+        "cube",
+        "dblink",
+        "dict_int",
+        "dict_xsyn",
+        "earthdistance",
+        "file_fdw",
+        "fuzzystrmatch",
+        "hstore",
+        "insert_username",
+        "intagg",
+        "intarray",
+        "isn",
+        "lo",
+        "ltree",
+        "moddatetime",
+        "pageinspect",
+        "pg_buffercache",
+        "pg_cron",
+        "pg_freespacemap",
+        "pg_jsonschema",
+        "pg_prewarm",
+        "pg_stat_statements",
+        "pg_surgery",
+        "pg_trgm",
+        "pg_visibility",
+        "pg_walinspect",
+        "pgcrypto",
+        "pgmq",
+        "pgrowlocks",
+        "pgstattuple",
+        "postgis",
+        "postgis_raster",
+        "postgis_sfcgal",
+        "postgis_topology",
+        "postgres_fdw",
+        "refint",
+        "seg",
+        "sslinfo",
+        "tablefunc",
+        "tcn",
+        "tsm_system_rows",
+        "tsm_system_time",
+        "unaccent",
+        "uuid-ossp",
+        "vector",
+        "xml2",
+    ];
+    for name in EXTENSIONS {
+        let mut db = PgCatalog::new().unwrap();
+        db.skip_pg_sanity();
+        db.apply_sql(&format!("CREATE EXTENSION \"{name}\" CASCADE;"))
+            .unwrap();
+        assert!(
+            db.lint_uncertainty().is_empty(),
+            "{name}: {:?}",
+            db.lint_uncertainty()
+        );
+    }
+}
+
+// ─── What a statement reaches indirectly ───────────────────────────────────
+
+/// `{p}_app`, `{p}_t` (what the code may grant it), `{p}_names` naming
+/// `{p}_app`, and `{p}_fn(n text) RETURNS text`, granting SELECT on `{p}_t`
+/// to `n` through `EXECUTE`.
+fn indirect_setup(p: &str) -> String {
+    format!(
+        "CREATE ROLE {p}_app;
+         CREATE TABLE {p}_t (id int);
+         CREATE TABLE {p}_names (name text);
+         INSERT INTO {p}_names VALUES ('{p}_app');
+         CREATE FUNCTION {p}_fn(n text) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           EXECUTE format('GRANT SELECT ON {p}_t TO %I', n);
+           RETURN n;
+         END $$;"
+    )
+}
+
+/// Build [`indirect_setup`], `setup`, then `statement`: `{p}_app` may read
+/// `{p}_t` (PG grants it).
+#[track_caller]
+fn reaches_the_grant(p: &str, setup: &str, statement: &str) {
+    let db = build_db(&[(
+        "0001.sql",
+        &format!("{}\n{setup}\n{statement}", indirect_setup(p)),
+    )]);
+    db.analyze_as(&format!("SELECT id FROM {p}_t"), &format!("{p}_app"))
+        .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    // Through what the function grants, not a catalog anything may have
+    // changed in.
+    assert_eq!(
+        db.lint_uncertainty(),
+        [typedpg_analyzer::LintUncertainty::GainedPrivileges(
+            typedpg_analyzer::LintRoles::Every
+        )],
+        "{statement}"
+    );
+}
+
+#[test]
+fn an_aggregates_transition_function_may_grant() {
+    let p = "uncagg";
+    reaches_the_grant(
+        p,
+        &format!(
+            "CREATE FUNCTION {p}_sf(s text, n text) RETURNS text LANGUAGE sql
+               AS $$ SELECT {p}_fn(n) $$;
+             CREATE AGGREGATE {p}_agg(text) (sfunc = {p}_sf, stype = text);"
+        ),
+        &format!("SELECT {p}_agg(name) FROM {p}_names;"),
+    );
+}
+
+#[test]
+fn a_write_through_a_view_fires_its_base_tables_triggers() {
+    let p = "uncvbt";
+    reaches_the_grant(
+        p,
+        &format!(
+            "CREATE TABLE {p}_b (n text);
+             CREATE VIEW {p}_bv AS SELECT n FROM {p}_b;
+             CREATE FUNCTION {p}_on_b() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM {p}_fn(NEW.n); RETURN NEW; END $$;
+             CREATE TRIGGER {p}_on_b AFTER INSERT ON {p}_b
+               FOR EACH ROW EXECUTE FUNCTION {p}_on_b();"
+        ),
+        &format!("INSERT INTO {p}_bv SELECT name FROM {p}_names;"),
+    );
+}
+
+#[test]
+fn a_role_set_per_row_fails_the_migration() {
+    // `set_config('role', …)` the analyzer can't follow: every later
+    // statement may run as any role (PG: `{p}_app` owns the table created
+    // next). The statement fails.
+    for (p, statement) in [
+        (
+            "uncsrs",
+            "SELECT set_config('role', name, false) FROM uncsrs_names LIMIT 1;",
+        ),
+        (
+            "uncsru",
+            "UPDATE uncsru_names SET name = set_config('role', name, false);",
+        ),
+    ] {
+        fails_structurally(
+            &[(
+                "0001_role.sql",
+                &format!(
+                    "CREATE ROLE {p}_app;
+                     GRANT CREATE ON SCHEMA public TO {p}_app;
+                     CREATE TABLE {p}_names (name text);
+                     INSERT INTO {p}_names VALUES ('{p}_app');
+                     {statement}
+                     CREATE TABLE {p}_owned (id int);
+                     RESET ROLE;"
+                ),
+            )],
+            "the code this statement runs",
+            ANY_STRUCTURE,
+        );
+    }
+}
+
+#[test]
+fn a_column_default_may_grant() {
+    let p = "uncdef";
+    reaches_the_grant(
+        p,
+        &format!("CREATE TABLE {p}_log (n text, d text DEFAULT {p}_fn('{p}_app'));"),
+        &format!("INSERT INTO {p}_log (n) SELECT name FROM {p}_names;"),
+    );
+}
+
+#[test]
+fn an_operators_function_may_grant() {
+    let p = "uncopr";
+    reaches_the_grant(
+        p,
+        &format!(
+            "CREATE FUNCTION {p}_op(a text, b text) RETURNS boolean LANGUAGE sql
+               AS $$ SELECT {p}_fn(b) IS NOT NULL $$;
+             CREATE OPERATOR ##> (LEFTARG = text, RIGHTARG = text, FUNCTION = {p}_op);"
+        ),
+        &format!("SELECT 1 FROM {p}_names WHERE name ##> name;"),
+    );
+}
+
+#[test]
+fn a_casts_function_may_grant() {
+    let p = "unccst";
+    reaches_the_grant(
+        p,
+        &format!(
+            "CREATE TYPE {p}_mood AS ENUM ('x');
+             CREATE FUNCTION {p}_to_mood(n text) RETURNS {p}_mood LANGUAGE sql
+               AS $$ SELECT {p}_fn(n); SELECT 'x'::{p}_mood $$;
+             CREATE CAST (text AS {p}_mood) WITH FUNCTION {p}_to_mood(text);"
+        ),
+        &format!("SELECT name::{p}_mood FROM {p}_names;"),
+    );
+}
+
+#[test]
+fn a_views_function_may_grant() {
+    let p = "uncvfn";
+    reaches_the_grant(
+        p,
+        &format!("CREATE VIEW {p}_v AS SELECT {p}_fn(name) AS x FROM {p}_names;"),
+        &format!("SELECT * FROM {p}_v;"),
+    );
+}
+
+#[test]
+fn a_rules_action_may_grant() {
+    let p = "uncrul";
+    reaches_the_grant(
+        p,
+        &format!(
+            "CREATE TABLE {p}_log (n text);
+             CREATE RULE {p}_rule AS ON INSERT TO {p}_log DO ALSO SELECT {p}_fn(NEW.n);"
+        ),
+        &format!("INSERT INTO {p}_log VALUES ('{p}_app');"),
+    );
+}
+
+#[test]
+fn a_foreign_key_cascade_fires_the_referencing_tables_triggers() {
+    let p = "uncfkc";
+    reaches_the_grant(
+        p,
+        &format!(
+            "CREATE TABLE {p}_p (id int PRIMARY KEY);
+             CREATE TABLE {p}_c (p int REFERENCES {p}_p ON DELETE CASCADE, n text);
+             INSERT INTO {p}_p VALUES (1);
+             INSERT INTO {p}_c VALUES (1, '{p}_app');
+             CREATE FUNCTION {p}_on_c() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM {p}_fn(OLD.n); RETURN OLD; END $$;
+             CREATE TRIGGER {p}_on_c AFTER DELETE ON {p}_c
+               FOR EACH ROW EXECUTE FUNCTION {p}_on_c();"
+        ),
+        &format!("DELETE FROM {p}_p;"),
+    );
+}
+
+// ─── What doesn't widen the uncertainty ────────────────────────────────────
+
+/// Build `sql`, then check `{p}_app` is still denied `{p}_secret`.
+#[track_caller]
+fn stays_denied(p: &str, sql: &str) -> PgCatalog {
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "CREATE ROLE {p}_app;
+             CREATE TABLE {p}_secret (id int);
+             {sql}"
+        ),
+    )]);
+    assert_denied(
+        &db,
+        &format!("{p}_app"),
+        &format!("SELECT id FROM {p}_secret"),
+        &format!("{p}_secret"),
+    );
+    db
+}
+
+#[test]
+fn a_trigger_fires_only_for_its_events() {
+    // An AFTER DELETE trigger that grants: an INSERT doesn't fire it.
+    let p = "uncevf";
+    let db = stays_denied(
+        p,
+        &format!(
+            "CREATE TABLE {p}_b (n text);
+             CREATE FUNCTION {p}_on_del() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               EXECUTE format('GRANT SELECT ON {p}_secret TO %I', OLD.n);
+               RETURN OLD;
+             END $$;
+             CREATE TRIGGER {p}_on_del AFTER DELETE ON {p}_b
+               FOR EACH ROW EXECUTE FUNCTION {p}_on_del();
+             INSERT INTO {p}_b VALUES ('{p}_app');"
+        ),
+    );
+    assert!(
+        db.lint_uncertainty().is_empty(),
+        "{:?}",
+        db.lint_uncertainty()
+    );
+}
+
+#[test]
+fn a_materialized_view_created_with_no_data_runs_nothing() {
+    let p = "uncmnd";
+    let db = stays_denied(
+        p,
+        &format!(
+            "CREATE TABLE {p}_names (name text);
+             INSERT INTO {p}_names VALUES ('{p}_app');
+             CREATE FUNCTION {p}_fn(n text) RETURNS text LANGUAGE plpgsql AS $$
+             BEGIN
+               EXECUTE format('GRANT SELECT ON {p}_secret TO %I', n);
+               RETURN n;
+             END $$;
+             CREATE MATERIALIZED VIEW {p}_mv AS SELECT {p}_fn(name) FROM {p}_names
+               WITH NO DATA;"
+        ),
+    );
+    assert!(
+        db.lint_uncertainty().is_empty(),
+        "{:?}",
+        db.lint_uncertainty()
+    );
+}
+
+#[test]
+fn benign_code_run_out_of_sight_leaves_role_checks_certain() {
+    // A trigger refreshing a materialized view, one truncating a staging
+    // table, a function creating a temporary table `ON COMMIT DROP` per
+    // row: none of it touches roles, privileges or the schema's structure.
+    for (p, sql) in [
+        (
+            "uncb23",
+            "CREATE TABLE uncb23_t (id int);
+             CREATE MATERIALIZED VIEW uncb23_mv AS SELECT count(*) FROM uncb23_t;
+             CREATE FUNCTION uncb23_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN REFRESH MATERIALIZED VIEW uncb23_mv; RETURN NULL; END $$;
+             CREATE TRIGGER uncb23_refresh AFTER INSERT OR UPDATE ON uncb23_t
+               FOR EACH STATEMENT EXECUTE FUNCTION uncb23_refresh();
+             INSERT INTO uncb23_t VALUES (1);",
+        ),
+        (
+            "uncb26",
+            "CREATE TABLE uncb26_staging (id int);
+             CREATE TABLE uncb26_t (id int);
+             CREATE FUNCTION uncb26_trunc() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN TRUNCATE uncb26_staging; RETURN NULL; END $$;
+             CREATE TRIGGER uncb26_trunc AFTER INSERT ON uncb26_t
+               FOR EACH STATEMENT EXECUTE FUNCTION uncb26_trunc();
+             INSERT INTO uncb26_t VALUES (1);",
+        ),
+        (
+            "uncb24",
+            "CREATE TABLE uncb24_t (id int, x text);
+             INSERT INTO uncb24_t VALUES (1, 'a');
+             CREATE FUNCTION uncb24_tmp(n text) RETURNS text LANGUAGE plpgsql AS $$
+             BEGIN
+               CREATE TEMP TABLE IF NOT EXISTS uncb24_scratch (v text) ON COMMIT DROP;
+               RETURN n;
+             END $$;
+             UPDATE uncb24_t SET x = uncb24_tmp(x);",
+        ),
+    ] {
+        let db = stays_denied(p, sql);
+        assert!(
+            db.lint_uncertainty().is_empty(),
+            "{p}: {:?}",
+            db.lint_uncertainty()
+        );
+    }
+}
+
+#[test]
+fn an_event_trigger_enabling_row_security_leaves_only_it_uncertain() {
+    // Common in Supabase projects: every new table gets row-level security.
+    // Role checks stay certain but for it.
+    let db = stays_denied(
+        "uncb25",
+        "CREATE FUNCTION uncb25_rls() RETURNS event_trigger LANGUAGE plpgsql AS $$
+         DECLARE r record;
+         BEGIN
+           FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()
+                    WHERE command_tag = 'CREATE TABLE' LOOP
+             EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', r.object_identity);
+           END LOOP;
+         END $$;
+         CREATE EVENT TRIGGER uncb25_rls ON ddl_command_end EXECUTE FUNCTION uncb25_rls();
+         CREATE TABLE uncb25_t (id int);
+         DROP EVENT TRIGGER uncb25_rls;",
+    );
+    assert_eq!(
+        db.lint_uncertainty(),
+        [typedpg_analyzer::LintUncertainty::RowSecurity]
+    );
+}
+
+#[test]
+fn pgmq_queues_created_per_row_fail_the_migration() {
+    // Queues created per row: tables the analyzer can't name (a queue
+    // created by a top-level `SELECT pgmq.create('q')` is followed).
+    fails_structurally(
+        &[(
+            "0001_queues.sql",
+            "CREATE EXTENSION pgmq;
+             SELECT pgmq.create(q) FROM (VALUES ('a'), ('b')) v(q);",
+        )],
+        "the code this statement runs",
+        ANY_STRUCTURE,
+    );
+}
+
+#[test]
+fn relations_created_out_of_sight_fail_the_migration() {
+    // Partitions, a unique index, a temporary table that outlives its
+    // transaction, tables whose quoted names hold an unknown part: a later
+    // statement may route a row to them, use them as an `ON CONFLICT`
+    // arbiter, resolve a name to them (PG accepts all of it). The
+    // statement creating them fails.
+    for (setup, statement, code) in [
+        (
+            "CREATE TABLE uncrel_ev (at date) PARTITION BY RANGE (at);
+             CREATE TABLE uncrel_months (d date);
+             INSERT INTO uncrel_months VALUES ('2026-03-01');",
+            "DO $$
+             DECLARE r record;
+             BEGIN
+               FOR r IN SELECT d FROM uncrel_months LOOP
+                 EXECUTE format(
+                   'CREATE TABLE %I PARTITION OF uncrel_ev FOR VALUES FROM (%L) TO (%L)',
+                   'uncrel_ev_' || to_char(r.d, 'YYYYMM'), r.d, r.d + interval '1 month');
+               END LOOP;
+             END $$;",
+            "this DO block",
+        ),
+        (
+            "CREATE TABLE uncrel_ev (d date) PARTITION BY RANGE (d);
+             CREATE FUNCTION uncrel_mkpart(d date) RETURNS void LANGUAGE plpgsql AS $$
+             BEGIN
+               EXECUTE format(
+                 'CREATE TABLE IF NOT EXISTS %I PARTITION OF uncrel_ev FOR VALUES FROM (%L) TO (%L)',
+                 'uncrel_ev_' || to_char(d, 'YYYYMMDD'), d, d + 1);
+             END $$;",
+            "SELECT uncrel_mkpart(d::date)
+               FROM generate_series('2026-01-01'::date, '2026-01-03'::date, '1 day') d;",
+            "the code this statement runs",
+        ),
+        (
+            "CREATE TABLE uncrel_post (slug text, n int);
+             CREATE TABLE uncrel_cols (c text);
+             INSERT INTO uncrel_cols VALUES ('slug');",
+            "DO $$
+             DECLARE r record;
+             BEGIN
+               FOR r IN SELECT c FROM uncrel_cols LOOP
+                 EXECUTE format('CREATE UNIQUE INDEX ON uncrel_post (%I)', r.c);
+               END LOOP;
+             END $$;",
+            "this DO block",
+        ),
+        (
+            "CREATE TABLE uncrel_scratch (id int);
+             CREATE TABLE uncrel_cols (c text);
+             INSERT INTO uncrel_cols VALUES ('x');
+             CREATE FUNCTION uncrel_tmp(n text) RETURNS text LANGUAGE plpgsql AS $$
+             BEGIN CREATE TEMP TABLE IF NOT EXISTS uncrel_scratch (v text); RETURN n; END $$;",
+            "SELECT uncrel_tmp(c) FROM uncrel_cols;",
+            "the code this statement runs",
+        ),
+        (
+            "CREATE TABLE uncrel_sfx (s text);
+             INSERT INTO uncrel_sfx VALUES ('x');",
+            "DO $$
+             DECLARE r record;
+             BEGIN
+               FOR r IN SELECT s FROM uncrel_sfx LOOP
+                 EXECUTE 'CREATE TABLE \"uncrel_q_' || r.s || '\" (id int)';
+               END LOOP;
+             END $$;",
+            "this DO block",
+        ),
+        (
+            "CREATE SCHEMA uncrel_logs;
+             CREATE TABLE uncrel_u (id int, x text);
+             INSERT INTO uncrel_u VALUES (1, 'a');
+             CREATE FUNCTION uncrel_mk(v text) RETURNS text LANGUAGE plpgsql
+               SET search_path = uncrel_logs AS $$
+             BEGIN CREATE TABLE IF NOT EXISTS uncrel_audit (v text); RETURN v; END $$;",
+            "UPDATE uncrel_u SET x = uncrel_mk(x);",
+            "the code this statement runs",
+        ),
+    ] {
+        fails_structurally(
+            &[("0001_setup.sql", setup), ("0002_create.sql", statement)],
+            code,
+            ANY_STRUCTURE,
+        );
+    }
+}
+
+#[test]
+fn a_procedure_creating_a_table_on_a_branch_fails_the_migration() {
+    // The branch depends on the argument: the table may be created (here
+    // the branch then raises — what the analyzer doesn't look past).
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE PROCEDURE unc_maybe(x int) LANGUAGE plpgsql AS $$
+         BEGIN
+           IF x > 0 THEN
+             CREATE TABLE unc_maybe_z (a int);
+           END IF;
+         END $$;",
+    )
+    .unwrap();
+    let err = db
+        .apply_migration("0002_call.sql", "CALL unc_maybe(0);")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "typedpg can't follow what the procedure this CALL runs does to the schema: "
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_update_of_a_column_only_the_code_names_may_fire_update_of_triggers() {
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE ROLE uncuof_app;
+         CREATE TABLE uncuof_t (id int, x int);
+         CREATE TABLE uncuof_secret (id int);
+         INSERT INTO uncuof_t VALUES (1, 0);
+         CREATE FUNCTION uncuof_tg() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN GRANT SELECT ON uncuof_secret TO uncuof_app; RETURN NULL; END $$;
+         CREATE TRIGGER uncuof_t_x AFTER UPDATE OF x ON uncuof_t
+           FOR EACH STATEMENT EXECUTE FUNCTION uncuof_tg();
+         CREATE FUNCTION uncuof_upd(c text) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN EXECUTE format('UPDATE uncuof_t SET %I = 1', c); END $$;
+         CREATE TABLE uncuof_cols (c text);
+         INSERT INTO uncuof_cols VALUES ('x');
+         SELECT uncuof_upd(c) FROM uncuof_cols;",
+    )]);
+    db.analyze_as("SELECT id FROM uncuof_secret", "uncuof_app")
+        .unwrap();
+}
+
+#[test]
+fn a_policys_function_may_grant() {
+    // Row-level security applies to the writer: its policy's WITH CHECK
+    // runs the function (which the superuser analysis walk bypasses).
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE ROLE uncpol_writer;
+         CREATE ROLE uncpol_app;
+         CREATE TABLE uncpol_t (id int);
+         CREATE TABLE uncpol_names (name text);
+         INSERT INTO uncpol_names VALUES ('uncpol_app');
+         CREATE FUNCTION uncpol_g(n text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN EXECUTE format('GRANT SELECT ON uncpol_t TO %I', n); RETURN n; END $$;
+         CREATE TABLE uncpol_rt (n text);
+         ALTER TABLE uncpol_rt ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY uncpol_p ON uncpol_rt WITH CHECK (uncpol_g(n) IS NOT NULL);
+         GRANT INSERT ON uncpol_rt TO uncpol_writer;
+         GRANT SELECT ON uncpol_names TO uncpol_writer;
+         SET ROLE uncpol_writer;
+         INSERT INTO uncpol_rt SELECT name FROM uncpol_names;
+         RESET ROLE;",
+    )]);
+    db.analyze_as("SELECT id FROM uncpol_t", "uncpol_app")
+        .unwrap();
+}
+
+#[test]
+fn a_setting_set_per_row_leaves_only_the_settings_uncertain() {
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE TABLE uncstm_names (name text);
+         INSERT INTO uncstm_names VALUES ('a');
+         SELECT set_config('statement_timeout', (count(*) * 1000)::text, true)
+           FROM uncstm_names;",
+    )]);
+    assert_eq!(
+        db.lint_uncertainty(),
+        [typedpg_analyzer::LintUncertainty::Settings]
+    );
+}
+
+#[test]
+fn temporary_tables_dropped_on_commit_leave_the_migration_certain() {
+    // Temporary tables created per row, `ON COMMIT DROP` (of names only the
+    // code knows): gone with the transaction. What follows — in it and
+    // after — is certain, and real errors stay errors.
+    const SETUP: &str = "CREATE ROLE uncocd_app;
+         CREATE TABLE uncocd_t (id int, x text);
+         INSERT INTO uncocd_t VALUES (1, 'a');
+         CREATE FUNCTION uncocd_tmp(v text) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           EXECUTE format('CREATE TEMP TABLE IF NOT EXISTS %I (v text) ON COMMIT DROP',
+                          'scratch_' || v);
+           CREATE TEMP TABLE IF NOT EXISTS uncocd_scratch (v text) ON COMMIT DROP;
+           RETURN v;
+         END $$;
+         UPDATE uncocd_t SET x = uncocd_tmp(x);";
+    let db = build_db(&[
+        ("0001.sql", SETUP),
+        (
+            "0002.sql",
+            "ALTER TABLE uncocd_t ADD COLUMN z int;
+             GRANT SELECT ON uncocd_t TO uncocd_app;",
+        ),
+    ]);
+    db.analyze_as("SELECT z FROM uncocd_t", "uncocd_app")
+        .unwrap();
+    assert!(
+        db.lint_uncertainty().is_empty(),
+        "{:?}",
+        db.lint_uncertainty()
+    );
+    drop(db);
+    for (statement, error) in [
+        (
+            "INSERT INTO uncocd_tpyo VALUES (1);",
+            "relation \"uncocd_tpyo\" does not exist",
+        ),
+        (
+            "DROP INDEX uncocd_idx_tpyo;",
+            "index \"uncocd_idx_tpyo\" does not exist",
+        ),
+        (
+            "CREATE FUNCTION uncocd_f(r uncocd_nosuchtype) RETURNS int LANGUAGE sql \
+             AS 'SELECT 1';",
+            "type",
+        ),
+    ] {
+        let mut db = build_db(&[("0001.sql", SETUP)]);
+        let err = db.apply_sql(statement).unwrap_err().to_string();
+        assert!(err.starts_with(error), "{statement}: {err}");
+        assert!(err.contains("does not exist"), "{statement}: {err}");
+    }
+}
+
+#[test]
+fn a_role_quoted_around_an_unknown_part_may_be_any() {
+    // `'GRANT … TO "' || r.name || '"'`: the grantee may be any role.
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE ROLE uncqtd_app;
+         CREATE TABLE uncqtd_t (id int);
+         CREATE TABLE uncqtd_roles (name text);
+         INSERT INTO uncqtd_roles VALUES ('uncqtd_app');
+         DO $$
+         DECLARE r record;
+         BEGIN
+           FOR r IN SELECT name FROM uncqtd_roles LOOP
+             EXECUTE 'GRANT SELECT ON uncqtd_t TO \"' || r.name || '\"';
+           END LOOP;
+         END $$;",
+    )]);
+    db.analyze_as("SELECT id FROM uncqtd_t", "uncqtd_app")
+        .unwrap();
+}
+
+/// Apply `migrations` in order: one fails with the error of code that may
+/// change the schema's structure out of the analyzer's sight — `code` (how
+/// the error names it) may do `what` — whose advice names that migration.
+/// The error, as `apply_migration` reports it.
+#[track_caller]
+fn fails_structurally(migrations: &[(&str, &str)], code: &str, what: &str) -> String {
+    let mut db = PgCatalog::new().unwrap();
+    for (name, sql) in migrations {
+        if let Err(err) = db.apply_migration(name, sql) {
+            let err = err.to_string();
+            let stem = name.trim_end_matches(".sql");
+            assert!(
+                err.starts_with(&format!(
+                    "typedpg can't follow what {code} does to the schema: {what}. Rewrite it as \
+                     plain statements typedpg can follow; if this migration has already run, \
+                     rewrite it equivalently and record it without running it: `cargo typedpg \
+                     migrate accept {stem}` (`npx typedpg migrate accept {stem}`)"
+                )),
+                "{err}"
+            );
+            return err;
+        }
+    }
+    panic!("no migration failed");
+}
+
+/// What [`fails_structurally`] expects of code that may create, alter or
+/// drop relations (or do anything to the schema).
+const ANY_STRUCTURE: &str = "it may create, alter or drop tables, types, routines, triggers or \
+                             other objects, or run statements of a kind typedpg can't tell";
+
+#[test]
+fn what_code_out_of_sight_may_do_to_the_structure_fails_the_migration() {
+    // Each statement runs once per row of a table: on objects only running
+    // the code names. One that changes the schema's structure fails the DO
+    // block; one that changes privileges, owners, trigger states, row-level
+    // security or rows leaves the migration to go on, uncertain.
+    let over_rows = |body: &str| {
+        format!(
+            "DO $$
+             DECLARE r record;
+             BEGIN
+               FOR r IN SELECT name FROM unckind_names LOOP
+                 {body}
+               END LOOP;
+             END $$;"
+        )
+    };
+    const SETUP: &str = "CREATE ROLE unckind_app;
+         CREATE TABLE unckind_t (id int);
+         CREATE SEQUENCE unckind_t_seq;
+         CREATE INDEX unckind_t_idx ON unckind_t (id);
+         ALTER TABLE unckind_t ADD CONSTRAINT unckind_c CHECK (id > 0) NOT VALID;
+         CREATE MATERIALIZED VIEW unckind_t_mv AS SELECT 1 AS one;
+         CREATE TABLE unckind_names (name text);
+         INSERT INTO unckind_names VALUES ('unckind_t');";
+    for body in [
+        "EXECUTE format('CREATE TABLE %I (id int)', r.name);",
+        "EXECUTE format('ALTER TABLE %I ADD COLUMN x int', r.name);",
+        "EXECUTE format('DROP TABLE %I', r.name);",
+        "EXECUTE format('ALTER TABLE %I RENAME TO x', r.name);",
+        "EXECUTE format('CREATE INDEX ON %I (id)', r.name);",
+        "EXECUTE format('CREATE VIEW %I AS SELECT 1', r.name);",
+        "EXECUTE format('CREATE TRIGGER t AFTER INSERT ON %I \
+             FOR EACH ROW EXECUTE FUNCTION f()', r.name);",
+        "EXECUTE format('CREATE POLICY p ON %I USING (true)', r.name);",
+        "EXECUTE format('CREATE EXTENSION %I', r.name);",
+        "EXECUTE format('CREATE SCHEMA %I', r.name);",
+        "EXECUTE format('CREATE TYPE %I AS (a int)', r.name);",
+        "EXECUTE format('CREATE FUNCTION %I() RETURNS int LANGUAGE sql AS ''SELECT 1''', \
+             r.name);",
+        "EXECUTE format('CREATE TEMP TABLE %I (id int)', r.name);",
+        "EXECUTE r.name;",
+        // Which constraints are validated decides what later DDL accepts
+        // (an incompatible NOT VALID constraint).
+        "EXECUTE format('ALTER TABLE %I VALIDATE CONSTRAINT unckind_c', r.name);",
+        // Which index clusters the table decides what a later CLUSTER does.
+        "EXECUTE format('CLUSTER %I USING unckind_t_idx', r.name);",
+        // Without a schema, a lasting table may be dropped.
+        "EXECUTE format('DROP TABLE IF EXISTS %I', r.name);",
+    ] {
+        fails_structurally(
+            &[
+                ("0001_setup.sql", SETUP),
+                ("0002_loop.sql", &over_rows(body)),
+            ],
+            "this DO block",
+            ANY_STRUCTURE,
+        );
+    }
+    for body in [
+        "EXECUTE format('GRANT SELECT ON %I TO unckind_app', r.name);",
+        "EXECUTE format('REVOKE SELECT ON %I FROM unckind_app', r.name);",
+        "EXECUTE format('ALTER TABLE %I OWNER TO unckind_app', r.name);",
+        "EXECUTE format('ALTER TABLE %I DISABLE TRIGGER USER', r.name);",
+        "EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', r.name);",
+        "EXECUTE format('TRUNCATE %I', r.name);",
+        "EXECUTE format('INSERT INTO %I VALUES (1)', r.name);",
+        "EXECUTE format('REFRESH MATERIALIZED VIEW %I', r.name || '_mv');",
+        "EXECUTE format('CREATE TEMP TABLE %I (id int) ON COMMIT DROP', r.name);",
+        "SET CONSTRAINTS ALL DEFERRED;",
+        "EXECUTE format('ALTER SEQUENCE %I RESTART WITH 5', r.name || '_seq');",
+        "EXECUTE format('ALTER TABLE %I SET (autovacuum_enabled = false)', r.name);",
+        "EXECUTE format('ALTER TABLE %I RESET (autovacuum_enabled)', r.name);",
+        "EXECUTE format('REINDEX TABLE %I', r.name);",
+        "EXECUTE format('DROP TABLE IF EXISTS pg_temp.%I', r.name);",
+    ] {
+        build_db(&[
+            ("0001_setup.sql", SETUP),
+            ("0002_loop.sql", &over_rows(body)),
+        ]);
+    }
+}
+
+#[test]
+fn a_temporary_table_created_out_of_sight_matters_until_its_transaction_ends() {
+    // `mk` creates, per row, a temporary table `ON COMMIT DROP` of a name
+    // only the rows tell. In the same transaction, a relation named
+    // without a schema may be it: PG inserts into the temporary table, and
+    // grants on it rather than on `public.unctmp_s`. The statement fails;
+    // after COMMIT it is gone, and what follows is certain.
+    const SETUP: &str = "CREATE ROLE unctmp_app;
+         CREATE TABLE unctmp_s (id int);
+         CREATE TABLE unctmp_nn (n text);
+         INSERT INTO unctmp_nn VALUES ('unctmp_tmpx');
+         CREATE FUNCTION unctmp_mk(n text) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN EXECUTE format('CREATE TEMP TABLE %I (id int) ON COMMIT DROP', n); END $$;";
+    for statement in [
+        "INSERT INTO unctmp_tmpx VALUES (1);",
+        "GRANT SELECT ON unctmp_s TO unctmp_app;",
+    ] {
+        let mut db = build_db(&[("0001_setup.sql", SETUP)]);
+        let err = db
+            .apply_migration(
+                "0002_tmp.sql",
+                &format!("SELECT unctmp_mk(n) FROM unctmp_nn; {statement}"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "typedpg can't follow what this statement refers to: code earlier in its \
+                 transaction may have created a temporary table typedpg can't follow, which a \
+                 relation named without a schema may be. Name the relation with its schema, or \
+                 rewrite the code creating the temporary table as plain statements typedpg can \
+                 follow; if this migration has already run, rewrite it equivalently and record \
+                 it without running it: `cargo typedpg migrate accept 0002_tmp` (`npx typedpg \
+                 migrate accept 0002_tmp`)"
+            ),
+            "{statement}: {err}"
+        );
+    }
+    // A later transaction.
+    let db = build_db(&[
+        ("0001_setup.sql", SETUP),
+        ("0002_tmp.sql", "SELECT unctmp_mk(n) FROM unctmp_nn;"),
+        ("0003_grant.sql", "GRANT SELECT ON unctmp_s TO unctmp_app;"),
+    ]);
+    db.analyze_as("SELECT id FROM unctmp_s", "unctmp_app")
+        .unwrap();
+    assert!(
+        db.lint_uncertainty().is_empty(),
+        "{:?}",
+        db.lint_uncertainty()
+    );
 }

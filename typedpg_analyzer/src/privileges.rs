@@ -722,6 +722,17 @@ impl Requirements {
         self.routines.iter().map(|(oid, _)| *oid).collect()
     }
 
+    /// The relations the statement writes (its DML targets).
+    pub(crate) fn written_relation_oids(&self) -> Vec<PgClassOid> {
+        let mut out: Vec<PgClassOid> = Vec::new();
+        for rel in &self.relations {
+            if (rel.target.is_some() || rel.merge_target) && !out.contains(&rel.relid) {
+                out.push(rel.relid);
+            }
+        }
+        out
+    }
+
     fn relation(&mut self, relid: PgClassOid) -> &mut RelationRequirement {
         let i = match self
             .relations
@@ -822,6 +833,35 @@ pub(crate) fn note_planned_statement() {
             }
         });
     }
+}
+
+thread_local! {
+    /// The routines whose bodies [`PgCatalog::check_requirements`] reached
+    /// running, while [`routines_reached`] collects them.
+    static REACHED: RefCell<Option<Vec<PgProcOid>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` (a [`PgCatalog::check_requirements`]), with the routines it
+/// reached running: the ones the statement calls, the triggers its writes
+/// fire, the routines its defaults, constraints, views and policies run —
+/// and, recursively, what their bodies run.
+pub(crate) fn routines_reached<R>(f: impl FnOnce() -> R) -> (R, Vec<PgProcOid>) {
+    /// Puts the enclosing collection back, however `f` ends.
+    struct Restore(Option<Option<Vec<PgProcOid>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(outer) = self.0.take() {
+                REACHED.with_borrow_mut(|reached| *reached = outer);
+            }
+        }
+    }
+    let restore = Restore(Some(
+        REACHED.with_borrow_mut(|reached| reached.replace(Vec::new())),
+    ));
+    let result = f();
+    let reached = REACHED.with_borrow_mut(Option::take).unwrap_or_default();
+    drop(restore);
+    (result, reached)
 }
 
 /// Run `f` (an analysis) checking its statement against `role`.
@@ -3152,6 +3192,34 @@ fn merge_covered_outputs(covered: &mut Option<HashSet<usize>>, needed: &Option<H
 }
 
 impl PgCatalog {
+    /// Whether an uncertain change may have given `object` another owner
+    /// than the catalog records, at the bound privilege checks read (see
+    /// [`crate::ddl::uncertain`]): at the upper bound its owner may be any
+    /// role.
+    fn owner_uncertain(&self, object: AclObject) -> bool {
+        let uncertain = &self.roles.uncertain;
+        crate::ddl::uncertain::bound() == crate::ddl::uncertain::Bound::Upper
+            && (uncertain.catalog || uncertain.owner_may_differ(object.oid().get()))
+    }
+
+    /// Whether `who` has the privileges of `object`'s owner
+    /// (`object_ownercheck`): also whenever its owner is uncertain (see
+    /// [`Self::owner_uncertain`]).
+    fn may_own(&self, who: RoleId, object: AclObject) -> bool {
+        self.owner_uncertain(object) || self.roles.has_privs_of_role(who, self.owner_of(object))
+    }
+
+    /// The role checks made as `object`'s owner run as: its owner — a
+    /// superuser when its owner is uncertain (see
+    /// [`Self::owner_uncertain`]), which passes whatever the owner may pass.
+    fn acting_owner(&self, object: AclObject) -> RoleId {
+        if self.owner_uncertain(object) {
+            self.roles.bootstrap
+        } else {
+            self.owner_of(object)
+        }
+    }
+
     /// The textual `search_path` setting a new session of `role` starts
     /// with: its own `ALTER ROLE ... SET search_path`, the database's, the
     /// every-role one, or the server's default.
@@ -4609,7 +4677,7 @@ impl PgCatalog {
                 let inner_as = if self.security_invoker_views.contains(&rel.relid) {
                     None
                 } else {
-                    Some(self.owner_of(AclObject::Relation(rel.relid)))
+                    Some(self.acting_owner(AclObject::Relation(rel.relid)))
                 };
                 // The view's query: its relations read, its routines run,
                 // its sequence functions called. A write through an
@@ -5054,6 +5122,15 @@ impl PgCatalog {
         mode: PlannedBody,
     ) -> Result<(), AnalyzeError> {
         let planned = mode != PlannedBody::Runs;
+        if !planned {
+            REACHED.with_borrow_mut(|reached| {
+                if let Some(reached) = reached
+                    && !reached.contains(&oid)
+                {
+                    reached.push(oid);
+                }
+            });
+        }
         let Some(body) = self.routine_bodies.get(&oid) else {
             return Ok(());
         };
@@ -5062,7 +5139,7 @@ impl PgCatalog {
         };
         let effective = if body.security_definer {
             self.roles
-                .name(self.owner_of(AclObject::Function(oid)))
+                .name(self.acting_owner(AclObject::Function(oid)))
                 .to_owned()
         } else {
             caller_role.to_owned()
@@ -6023,13 +6100,11 @@ impl PgCatalog {
                 let Some(id) = self.roles.id(role) else {
                     return Ok(());
                 };
-                let owner = self.owner_of(AclObject::Relation(*relid));
-                if self
-                    .roles
-                    .has_privs_of_role(self.roles.canonical(id), owner)
-                {
+                // An owner an uncertain change may have set may be the role.
+                if self.may_own(self.roles.canonical(id), AclObject::Relation(*relid)) {
                     return Ok(());
                 }
+                let owner = self.owner_of(AclObject::Relation(*relid));
                 let Some(class) = self.pg_class.get(relid) else {
                     return Ok(());
                 };
@@ -6122,7 +6197,7 @@ impl PgCatalog {
                 Err(raw.finalize_implicit())
             }
             UtilityCheck::AsOwnerOf { relid, req } => {
-                let owner = self.owner_of(AclObject::Relation(*relid));
+                let owner = self.acting_owner(AclObject::Relation(*relid));
                 let owner = self.roles.name(owner).to_owned();
                 self.check_requirements_in(&owner, req, ctx)
             }
@@ -6294,7 +6369,14 @@ impl PgCatalog {
     /// `row_security` off makes PG raise where this returns true
     /// ([`Self::check_row_security`]).
     fn row_security_applies(&self, relid: PgClassOid, who: RoleId) -> bool {
-        if !self.row_security.contains(&relid) {
+        // Code the analyzer couldn't follow may have turned it on or off:
+        // off at the upper bound, on (and forced) at the lower one.
+        let may_differ = self.roles.uncertain.row_security_may_differ(relid.get());
+        let upper = crate::ddl::uncertain::bound() == crate::ddl::uncertain::Bound::Upper;
+        if may_differ && upper {
+            return false;
+        }
+        if !self.row_security.contains(&relid) && !may_differ {
             return false;
         }
         if self
@@ -6304,10 +6386,37 @@ impl PgCatalog {
         {
             return false;
         }
-        let owner = self.owner_of(AclObject::Relation(relid));
+        // A role whose attributes an uncertain change may have changed may
+        // be a superuser or BYPASSRLS now.
+        if crate::ddl::uncertain::bound() == crate::ddl::uncertain::Bound::Upper
+            && (self.roles.uncertain.catalog
+                || self.roles.uncertain.roles.covers(self.roles.role_ref(who)))
+        {
+            return false;
+        }
         // object_ownercheck: a role holding the owner's privileges is the
-        // owner here.
-        !(self.roles.has_privs_of_role(who, owner) && !self.force_row_security.contains(&relid))
+        // owner here — as any role may be, once an uncertain change may
+        // have given the table another owner.
+        !(self.may_own(who, AclObject::Relation(relid))
+            && !self.force_row_security.contains(&relid)
+            && !may_differ)
+    }
+
+    /// Whether materialized view `relid` is certainly unpopulated (created
+    /// or refreshed `WITH NO DATA`, and not refreshed since).
+    pub(crate) fn matview_unpopulated(&self, relid: PgClassOid) -> bool {
+        // Code the analyzer couldn't follow may have refreshed it.
+        let uncertain = &self.roles.uncertain;
+        self.unpopulated_matviews.contains(&relid) && !uncertain.matviews && !uncertain.catalog
+    }
+
+    /// Whether row-level security may be on for relation `relid`: the
+    /// catalog says so, or code the analyzer couldn't follow may have
+    /// turned it on. What hides rows from a role (nullability and
+    /// cardinality reasoning) reads this.
+    pub(crate) fn may_have_row_security(&self, relid: &PgClassOid) -> bool {
+        self.row_security.contains(relid)
+            || self.roles.uncertain.row_security_may_differ(relid.get())
     }
 
     /// Whether row-level security denies role `role` every row of relation
@@ -6440,7 +6549,11 @@ impl PgCatalog {
     /// The USING and WITH CHECK expressions a policy was created with. PG
     /// stores them analyzed (by OID); the analyzer keeps the parse trees,
     /// rewritten with the objects they name.
-    fn policy_qual(&self, relid: PgClassOid, policy: &Policy) -> (Option<Node>, Option<Node>) {
+    pub(crate) fn policy_qual(
+        &self,
+        relid: PgClassOid,
+        policy: &Policy,
+    ) -> (Option<Node>, Option<Node>) {
         self.column_deps
             .policy_quals
             .get(&(relid, policy.name.clone()))
@@ -6576,9 +6689,10 @@ impl PgCatalog {
         // applies, before any policy is looked at, with a hint when the role
         // is the table's owner (whose FORCE made row security apply to it).
         if !ctx.row_security {
-            let owner = self
-                .roles
-                .has_privs_of_role(who, self.owner_of(AclObject::Relation(rel.relid)));
+            // The hint is for the owner, when it certainly is.
+            let object = AclObject::Relation(rel.relid);
+            let owner = !self.owner_uncertain(object)
+                && self.roles.has_privs_of_role(who, self.owner_of(object));
             return Err(crate::pgmsg::row_security_off(&class.relname, owner).finalize_implicit());
         }
         // DoCopy: check_enable_rls said RLS_ENABLED for a COPY FROM target.

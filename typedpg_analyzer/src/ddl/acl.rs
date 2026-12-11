@@ -535,7 +535,12 @@ fn grant_options_held(
     if bits == 0 {
         return 0;
     }
-    if db.roles.has_privs_of_role(role, owner) || db.roles.is_superuser(role) {
+    // At the lower bound of an uncertain catalog, an owner an uncertain
+    // change may have replaced may no longer be the owner.
+    let owner_may_differ = super::uncertain::bound() == super::uncertain::Bound::Lower
+        && object.is_some_and(|o| db.roles.uncertain.owner_may_differ(o.oid().get()));
+    if (db.roles.has_privs_of_role(role, owner) && !owner_may_differ) || db.roles.is_superuser(role)
+    {
         return bits;
     }
     let mut result = maybe_gained_privileges(db, role, object).1 & bits;

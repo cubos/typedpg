@@ -9922,28 +9922,20 @@ fn call_fails_with_what_the_body_always_raises() {
 #[test]
 fn call_treats_the_arguments_as_unknown_values() {
     // The arguments are values only running the CALL gives: a statement
-    // reading them is checked as a query with parameters, and a PL/pgSQL
-    // statement depending on them stops the simulation — like an IF on a
-    // value in a DO block, which leaves the catalog as it was. Nothing
-    // that may not run fails the CALL.
+    // reading them is checked as a query with parameters. Nothing that may
+    // not run fails the CALL. (A PL/pgSQL statement depending on them that
+    // may change the schema's structure fails the migration: see
+    // `uncertain::a_procedure_creating_a_table_on_a_branch_fails_the_migration`.)
     let db = build_db(&[
         (
             "0001.sql",
             "CREATE TABLE t (a int NOT NULL);
              CREATE PROCEDURE ins(x int) LANGUAGE sql AS $$ INSERT INTO t VALUES (x) $$;
              CREATE PROCEDURE ins_pl(x int) LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO t VALUES (x); INSERT INTO t VALUES ($1); END $$;
-             CREATE PROCEDURE maybe(x int) LANGUAGE plpgsql AS $$
-             BEGIN
-               IF x > 0 THEN
-                 CREATE TABLE z (a int);
-                 RAISE EXCEPTION 'positive';
-               END IF;
-             END $$;",
+             BEGIN INSERT INTO t VALUES (x); INSERT INTO t VALUES ($1); END $$;",
         ),
         ("0002.sql", "CALL ins(1);"),
         ("0003.sql", "CALL ins_pl(1);"),
-        ("0004.sql", "CALL maybe(0);"),
         ("0005.sql", "CREATE TABLE z (b int);"),
     ]);
     db.analyze("SELECT b FROM z").unwrap();
@@ -9953,7 +9945,8 @@ fn call_treats_the_arguments_as_unknown_values() {
 fn call_of_a_recursive_procedure_ends() {
     // A procedure calling itself: the analyzer stops following the calls
     // (PG runs out of max_stack_depth, at a depth its configuration
-    // decides — not compared).
+    // decides — not compared). What the calls it no longer follows may do
+    // is unknown: the CALL fails.
     let mut db = PgCatalog::new().unwrap();
     db.apply_sql(
         "CREATE PROCEDURE r() LANGUAGE plpgsql AS $$ BEGIN CALL r(); END $$;
@@ -9962,8 +9955,15 @@ fn call_of_a_recursive_procedure_ends() {
     )
     .unwrap();
     db.skip_pg_sanity();
-    db.apply_sql("CALL r();").unwrap();
-    db.apply_sql("CALL a();").unwrap();
+    for call in ["CALL r();", "CALL a();"] {
+        let err = db.apply_sql(call).unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "typedpg can't follow what the procedure this CALL runs does to the schema: "
+            ),
+            "{call}: {err}"
+        );
+    }
 }
 
 #[test]

@@ -1296,26 +1296,29 @@ impl PgCatalog {
         sql: &str,
         observer: &mut dyn MigrationObserver,
     ) -> Result<(), DdlError> {
-        self.apply_sql_located_observed(sql, Some(observer))
-            .map_err(|failure| {
-                let message = failure.error.to_string();
-                let location = failure.location.map(|l| *l).unwrap_or_else(|| {
-                    crate::error::CapturedDiagnostic {
+        crate::ddl::with_migration_name(filename, || {
+            self.apply_sql_located_observed(sql, Some(observer))
+        })
+        .map_err(|failure| {
+            let message = failure.error.to_string();
+            let location =
+                failure
+                    .location
+                    .map(|l| *l)
+                    .unwrap_or_else(|| crate::error::CapturedDiagnostic {
                         pg_message: message.clone(),
                         primary: None,
                         secondaries: Vec::new(),
                         hint: None,
                         notes: Vec::new(),
-                    }
-                });
-                let diagnostic =
-                    crate::diagnostic::render_in_file(&message, filename, sql, &location);
-                DdlError::Migration {
-                    filename: filename.to_owned(),
-                    source: Box::new(failure.error),
-                    diagnostic,
-                }
-            })
+                    });
+            let diagnostic = crate::diagnostic::render_in_file(&message, filename, sql, &location);
+            DdlError::Migration {
+                filename: filename.to_owned(),
+                source: Box::new(failure.error),
+                diagnostic,
+            }
+        })
     }
 
     fn apply_sql_located(&mut self, sql: &str) -> Result<(), crate::ddl::MigrationFailure> {
@@ -1348,6 +1351,15 @@ impl PgCatalog {
             // Code the analyzer couldn't follow may have changed anything:
             // there is nothing left to compare.
             if self.roles.uncertain.catalog {
+                self.pg_sanity_tainted = true;
+            }
+            // A deliberate exception: code that may change the schema's
+            // structure out of the analyzer's sight fails the migration,
+            // which PG runs. The two catalogs part there.
+            if result
+                .as_ref()
+                .is_err_and(|e| e.to_string().starts_with(crate::ddl::STRUCTURAL_ERROR))
+            {
                 self.pg_sanity_tainted = true;
             }
             if !self.pg_sanity_tainted && !self.pg_sanity_skip {

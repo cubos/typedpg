@@ -771,7 +771,7 @@ fn pure(ctx: &Ctx<'_>, cte_names: &[&str], node: Option<&Node>) -> bool {
                     matches!(
                         c.relkind,
                         RelKind::Table | RelKind::Partitioned | RelKind::MaterializedView
-                    ) && !ctx.catalog.row_security.contains(&c.oid)
+                    ) && !ctx.catalog.may_have_row_security(&c.oid)
                 })
         }
         _ => true,

@@ -397,7 +397,6 @@ fn rows_written_under_replica_role_stay_unchecked() {
         "SET LOCAL session_replication_role = 'replica';",
         "SELECT set_config('session_replication_role', 'replica', false);",
         "SELECT set_config('session_replication_role', v, false) FROM (VALUES ('origin')) s (v);",
-        "SELECT set_config(n, 'replica', false) FROM (VALUES ('x.y')) s (n);",
         "ALTER DATABASE appdb SET session_replication_role = replica;",
         "CREATE ROLE app; ALTER ROLE app SET session_replication_role = replica;",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql \
@@ -414,6 +413,22 @@ fn rows_written_under_replica_role_stay_unchecked() {
             "{setting}"
         );
     }
+    // A setting whose name isn't a constant may be `role` or `search_path`,
+    // which the analyzer can't follow: the statement fails.
+    let mut db = PgCatalog::new().unwrap();
+    db.skip_pg_sanity();
+    let err = db
+        .apply_sql(&format!(
+            "{PARENT_CHILD} SELECT set_config(n, 'replica', false) FROM (VALUES ('x.y')) s (n);"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "typedpg can't follow what the code this statement runs does to the schema: "
+        ),
+        "{err}"
+    );
     // Setting it to `origin` or `local`, RI triggers fire.
     for setting in [
         "SET session_replication_role = origin;",

@@ -395,7 +395,7 @@ fn relation_is_stable(
                 c.relkind,
                 RelKind::Table | RelKind::Partitioned | RelKind::MaterializedView
             )
-        }) && !snapshot.row_security.contains(&rel);
+        }) && !snapshot.may_have_row_security(&rel);
         if !ok {
             return false;
         }

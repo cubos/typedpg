@@ -1727,7 +1727,7 @@ fn check_violation<'a>(
         || before_row_trigger_rewrites(snapshot, tgt.oid, DmlEvent::Insert)
         || [tgt.oid, lands_in.0]
             .iter()
-            .any(|r| snapshot.row_security.contains(r))
+            .any(|r| snapshot.may_have_row_security(r))
         || snapshot
             .pg_class
             .get(&lands_in.0)
@@ -1932,7 +1932,7 @@ fn partition_violation<'a>(
         RelKind::Partitioned => RowViolation::PARTITION_ROUTED,
         RelKind::Table
             if !before_row_trigger_rewrites(snapshot, tgt.oid, DmlEvent::Insert)
-                && !snapshot.row_security.contains(&tgt.oid) =>
+                && !snapshot.may_have_row_security(&tgt.oid) =>
         {
             RowViolation::PARTITION
         }
