@@ -1530,11 +1530,13 @@ fn nullable_side_kept(
     scope: &Scope,
     snapshot: &PgCatalog,
 ) -> bool {
+    // A deferrable unique index is no key at statement level.
     let unique_index = |relid| {
-        snapshot
-            .pg_index
-            .values()
-            .any(|i| i.indrelid == relid && i.indisunique)
+        snapshot.pg_index.values().any(|i| {
+            i.indrelid == relid
+                && i.indisunique
+                && !snapshot.nonimmediate_indexes.contains(&i.indexrelid)
+        })
     };
     let rv = match item {
         Some(ast::Node::RangeVar(rv)) => rv,
@@ -1584,6 +1586,7 @@ fn nullable_side_kept(
     let provable = snapshot.pg_index.values().any(|i| {
         i.indrelid == relid
             && i.indisunique
+            && !snapshot.nonimmediate_indexes.contains(&i.indexrelid)
             && i.indkey
                 .iter()
                 .take(usize::try_from(i.indnkeyatts).unwrap_or(0))

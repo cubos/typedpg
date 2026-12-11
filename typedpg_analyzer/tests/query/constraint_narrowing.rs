@@ -1,10 +1,13 @@
 //! Nullability narrowed by what the schema declares: a join following a
 //! foreign key always finds the referenced row, a CHECK constraint holds
-//! for every row, and what is known of a row combines with both. The
-//! constraints are taken to hold as declared (`NOT VALID` and deferrable
-//! ones included; `NOT ENFORCED` ones say nothing). Every NOT NULL below is
-//! checked against PostgreSQL 18 by the pg_sanity soundness oracle, over
-//! rows that satisfy the constraints.
+//! for every row, and what is known of a row combines with both. Only
+//! validated constraints count: a `NOT VALID` one counts once a
+//! `VALIDATE CONSTRAINT` has checked the rows stored before it, a
+//! deferrable one never (either `INITIALLY` mode), and a `NOT ENFORCED`
+//! one says nothing. Every NOT NULL below is checked against
+//! PostgreSQL 18 by the pg_sanity soundness oracle, over rows that
+//! satisfy the constraints — and, for the unvalidated and deferred
+//! scenarios, over rows that break them.
 
 use crate::common::*;
 
@@ -32,10 +35,15 @@ fn setup() -> PgCatalog {
          );
          CREATE TABLE unvalidated_child (id int PRIMARY KEY, customer_id int NOT NULL);
          ALTER TABLE unvalidated_child
-             ADD FOREIGN KEY (customer_id) REFERENCES customers NOT VALID;
+             ADD CONSTRAINT unvalidated_child_fk
+             FOREIGN KEY (customer_id) REFERENCES customers NOT VALID;
          CREATE TABLE deferred_child (
              id int PRIMARY KEY,
              customer_id int NOT NULL REFERENCES customers DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TABLE deferred_now_child (
+             id int PRIMARY KEY,
+             customer_id int NOT NULL REFERENCES customers DEFERRABLE INITIALLY IMMEDIATE
          );
          CREATE TABLE pcust (id int PRIMARY KEY, name text NOT NULL) PARTITION BY RANGE (id);
          CREATE TABLE pcust1 PARTITION OF pcust FOR VALUES FROM (0) TO (1000000);
@@ -74,7 +82,11 @@ fn setup() -> PgCatalog {
              CONSTRAINT x_set CHECK (x IS NOT NULL) NOT ENFORCED
          );
          CREATE TABLE unvalidated_check (id int PRIMARY KEY, x int);
-         ALTER TABLE unvalidated_check ADD CHECK (x IS NOT NULL) NOT VALID;
+         ALTER TABLE unvalidated_check
+             ADD CONSTRAINT unvalidated_check_x CHECK (x IS NOT NULL) NOT VALID;
+         CREATE TABLE unvalidated_nn (id int PRIMARY KEY, x int);
+         ALTER TABLE unvalidated_nn
+             ADD CONSTRAINT unvalidated_nn_x NOT NULL x NOT VALID;
          CREATE TABLE inh_parent (id int, x int, CONSTRAINT x_set CHECK (x IS NOT NULL) NO INHERIT);
          CREATE TABLE inh_child () INHERITS (inh_parent);
          CREATE TABLE plain (id int PRIMARY KEY, a int, b int);",
@@ -140,18 +152,26 @@ fn a_left_join_along_a_not_null_foreign_key_always_matches() {
 }
 
 #[test]
-fn declared_foreign_keys_are_trusted_unless_not_enforced() {
+fn not_valid_and_deferrable_foreign_keys_are_not_trusted() {
     let db = setup();
-    let check = |child: &str, nullable: bool| {
+    let check = |db: &PgCatalog, child: &str, nullable: bool| {
         assert_nullable(
-            &db,
+            db,
             &format!("SELECT c.name FROM {child} x LEFT JOIN customers c ON c.id = x.customer_id"),
             &[("name", nullable)],
         );
     };
-    check("unvalidated_child", false);
-    check("deferred_child", false);
-    check("lax_child", true);
+    // Rows older than the NOT VALID key may have no customer; a deferrable
+    // one (either INITIALLY mode) may be violated until COMMIT.
+    check(&db, "unvalidated_child", true);
+    check(&db, "deferred_child", true);
+    check(&db, "deferred_now_child", true);
+    check(&db, "lax_child", true);
+    // Once validated, the NOT VALID key counts again.
+    let mut db = setup();
+    db.apply_sql("ALTER TABLE unvalidated_child VALIDATE CONSTRAINT unvalidated_child_fk;")
+        .unwrap();
+    check(&db, "unvalidated_child", false);
 }
 
 #[test]
@@ -328,8 +348,19 @@ fn checks_that_say_nothing_about_null() {
     let db = setup();
     assert_nullable(&db, "SELECT x FROM weak WHERE id = 1", &[("x", true)]);
     assert_nullable(&db, "SELECT x FROM always", &[("x", false)]);
-    assert_nullable(&db, "SELECT x FROM unvalidated_check", &[("x", false)]);
+    // A NOT VALID CHECK never checked the rows stored before it.
+    assert_nullable(&db, "SELECT x FROM unvalidated_check", &[("x", true)]);
     assert_nullable(&db, "SELECT x FROM lax_check", &[("x", true)]);
+    // Once validated, it counts. A NOT VALID NOT NULL constraint the same.
+    assert_nullable(&db, "SELECT x FROM unvalidated_nn", &[("x", true)]);
+    let mut db = setup();
+    db.apply_sql(
+        "ALTER TABLE unvalidated_check VALIDATE CONSTRAINT unvalidated_check_x;
+         ALTER TABLE unvalidated_nn VALIDATE CONSTRAINT unvalidated_nn_x;",
+    )
+    .unwrap();
+    assert_nullable(&db, "SELECT x FROM unvalidated_check", &[("x", false)]);
+    assert_nullable(&db, "SELECT x FROM unvalidated_nn", &[("x", false)]);
     // A NO INHERIT constraint doesn't bind the children's rows a scan of
     // the parent returns.
     assert_nullable(&db, "SELECT x FROM inh_parent", &[("x", true)]);

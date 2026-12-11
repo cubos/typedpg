@@ -5278,13 +5278,16 @@ fn has_aggregate(ctx: &Ctx<'_>, s: &ast::SelectStmt) -> bool {
 }
 
 /// The attnums and names of relation `relid`'s primary key columns, in key
-/// order.
+/// order. Empty for a deferrable or temporal primary key: neither proves
+/// rows unique at statement level, so neither is named as the tiebreaker
+/// that would (see [`primary_key_attnums`]).
 fn primary_key_columns(ctx: &Ctx<'_>, relid: PgClassOid) -> Vec<(i16, String)> {
     let attrs = ctx.catalog.attributes_of(relid);
     ctx.catalog
         .pg_constraint
         .values()
         .find(|c| c.conrelid == relid && c.contype == ConType::PrimaryKey)
+        .filter(|c| !c.conperiod && !primary_index_deferrable(ctx.catalog, relid))
         .map(|c| {
             c.conkey
                 .iter()
@@ -5552,13 +5555,18 @@ fn primary_key_attnums(ctx: &Ctx<'_>, relid: PgClassOid) -> Vec<i16> {
     else {
         return Vec::new();
     };
-    let deferrable = ctx.catalog.pg_index.values().any(|i| {
-        i.indrelid == relid
-            && i.indisprimary
-            && ctx.catalog.nonimmediate_indexes.contains(&i.indexrelid)
-    });
-    if constraint.conperiod || deferrable {
+    if constraint.conperiod || primary_index_deferrable(ctx.catalog, relid) {
         return Vec::new();
     }
     constraint.conkey.clone()
+}
+
+/// Whether relation `relid`'s primary key index is deferrable
+/// (`pg_index.indimmediate = false`).
+fn primary_index_deferrable(catalog: &PgCatalog, relid: PgClassOid) -> bool {
+    catalog.pg_index.values().any(|i| {
+        i.indrelid == relid
+            && i.indisprimary
+            && catalog.nonimmediate_indexes.contains(&i.indexrelid)
+    })
 }

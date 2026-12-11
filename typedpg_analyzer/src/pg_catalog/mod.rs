@@ -2283,16 +2283,21 @@ impl PgCatalog {
     /// column without a constraint row (a seed relation) goes by
     /// `attnotnull`.
     pub(crate) fn attr_proven_not_null(&self, attr: &PgAttribute) -> bool {
-        attr.attnotnull
-            && self
-                .pg_constraint
-                .values()
-                .find(|c| {
-                    c.conrelid == attr.attrelid
-                        && c.contype == ConType::NotNull
-                        && c.conkey == [attr.attnum]
-                })
-                .is_none_or(|c| c.convalidated)
+        if !attr.attnotnull {
+            return false;
+        }
+        // No constraint row (a seed relation), or any validated one for
+        // this column (a parent's beside a child's `NOT VALID` one):
+        // proven. Only `NOT VALID` ones: not proven.
+        let mut constraints = self.pg_constraint.values().filter(|c| {
+            c.conrelid == attr.attrelid
+                && c.contype == ConType::NotNull
+                && c.conkey == [attr.attnum]
+        });
+        let Some(first) = constraints.next() else {
+            return true;
+        };
+        first.convalidated || constraints.any(|c| c.convalidated)
     }
 
     /// Run the `pg_sanity` mirror in database `name` — created afresh,

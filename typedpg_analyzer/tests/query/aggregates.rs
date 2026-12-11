@@ -647,6 +647,35 @@ fn non_grouped_columns_ok_when_primary_key_is_grouped() {
 }
 
 #[test]
+fn a_deferrable_primary_key_gives_no_functional_dependency() {
+    // PG's check_functional_grouping accepts only an immediate primary
+    // key: a deferrable one's duplicates stand until COMMIT, so grouping
+    // by it determines no other column and PG rejects the ungrouped ones.
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE deferred_pk_users (
+             id BIGINT,
+             name TEXT NOT NULL,
+             PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED
+         );",
+    )
+    .unwrap();
+    assert_analyze_err!(
+        db.analyze("SELECT id, name FROM deferred_pk_users GROUP BY id"),
+        AnalyzeError::GroupingError(_),
+        concat!(
+            "column \"deferred_pk_users.name\" must appear in the GROUP BY clause or be used in an aggregate function\n",
+            "  ╭────\n",
+            "1 │ SELECT id, name FROM deferred_pk_users GROUP BY id\n",
+            "  ·            ──┬─\n",
+            "  ·              ╰─ not in GROUP BY\n",
+            "  ╰────\n",
+            "  help: add `deferred_pk_users.name` to the GROUP BY clause, or wrap it in an aggregate like max(name)\n",
+        ),
+    );
+}
+
+#[test]
 fn window_function_does_not_require_grouping() {
     // A window function is not an aggregate — the query isn't grouped, so a
     // plain column alongside it is fine.

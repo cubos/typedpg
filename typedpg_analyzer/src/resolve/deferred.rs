@@ -561,10 +561,11 @@ fn removable_relation(sel: &ast::SelectStmt, snapshot: &PgCatalog) -> Option<Str
         return None;
     };
     let unique = crate::ddl::util::lookup_relation(snapshot, rv).map_or(true, |(_, relid)| {
-        snapshot
-            .pg_index
-            .values()
-            .any(|i| i.indrelid == relid && i.indisunique)
+        snapshot.pg_index.values().any(|i| {
+            i.indrelid == relid
+                && i.indisunique
+                && !snapshot.nonimmediate_indexes.contains(&i.indexrelid)
+        })
     });
     unique.then(|| {
         rv.alias

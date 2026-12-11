@@ -446,6 +446,8 @@ fn same_row_facts(
         .attributes_of(*relid)
         .iter()
         .find(|a| a.attname == column && a.attnum > 0)?;
+    // A deferrable unique index proves no uniqueness here: mid-transaction
+    // duplicates under it are possible until COMMIT.
     let keyed = snapshot.pg_index.values().any(|idx| {
         idx.indrelid == *relid
             && idx.indisunique
@@ -455,6 +457,7 @@ fn same_row_facts(
             && idx.indkey.first() == Some(&attr.attnum)
             && idx.indcollation.first().copied().flatten() == attr.attcollation
             && !snapshot.invalid_indexes.contains(&idx.indexrelid)
+            && !snapshot.nonimmediate_indexes.contains(&idx.indexrelid)
     });
     let locked =
         sel.locking_clause.iter().any(|l| match l.as_ref() {

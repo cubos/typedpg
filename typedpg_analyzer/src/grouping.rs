@@ -2293,9 +2293,19 @@ pub(crate) fn finish_select_level(
             continue;
         };
         let attrs = snapshot.attributes_of(class.oid);
+        // PG's check_functional_grouping accepts only an immediate,
+        // non-temporal primary key (a deferrable one's index is
+        // `indimmediate = false`, and a temporal one's rows need not be
+        // unique per key): as `primary_key_attnums` in the dedup proofs.
+        let pk_deferrable = snapshot.pg_index.values().any(|i| {
+            i.indrelid == class.oid
+                && i.indisprimary
+                && snapshot.nonimmediate_indexes.contains(&i.indexrelid)
+        });
         if let Some(pk) = snapshot
             .pg_constraint_values()
             .find(|c| c.conrelid == class.oid && matches!(c.contype, ConType::PrimaryKey))
+            .filter(|c| !c.conperiod && !pk_deferrable)
         {
             let all_grouped = !pk.conkey.is_empty()
                 && pk.conkey.iter().all(|&attnum| {

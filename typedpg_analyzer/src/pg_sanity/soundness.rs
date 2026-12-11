@@ -34,6 +34,21 @@
 //! 6. `extremes` — plus rows holding each type's special values the same
 //!    way: integer extremes, numeric and float NaN and infinities, date
 //!    and timestamp infinities, the empty string.
+//! 7. `not-valid` — only when a table has a `NOT VALID` constraint: in a
+//!    savepoint, those CHECK and NOT NULL constraints are dropped (the
+//!    savepoint's rollback restores them), fresh null/full rows are
+//!    seeded with `session_replication_role = replica`, and one row of
+//!    each `NOT VALID` foreign key's child is pointed at a parent key
+//!    that does not exist, so rows breaking the constraints are there to
+//!    be read. Inference must not have trusted a `NOT VALID` constraint
+//!    over them. (Deleting the parents instead would also orphan
+//!    children of *validated* keys referencing the same table — a state
+//!    PostgreSQL never allows, which would blame sound inference.)
+//! 8. `deferred` — only when a deferrable constraint exists: the same,
+//!    inside `SET CONSTRAINTS ALL DEFERRED` (either `INITIALLY` mode),
+//!    orphaning one row of each deferrable foreign key and duplicating
+//!    a row of each deferrable unique table, so the violations a
+//!    transaction may hold until COMMIT are there to be read.
 //!
 //! Scenarios 5 and 6 come last because their values make more queries
 //! fail at runtime (an overflow, an infinity a function rejects), which
@@ -203,7 +218,28 @@ pub(super) struct Soundness {
     /// depends on the query's literals; the other modes' key has none.
     plans: HashMap<(u64, i32, Vec<String>), SeedPlan>,
     param_texts: HashMap<(u64, u32, i32), Option<String>>,
+    /// This generation's `NOT VALID` / deferrable constraint statements
+    /// for the extra scenarios, built once from the mirror's catalog.
+    unvalidated: Option<UnvalidatedParts>,
     stats: Stats,
+}
+
+/// The statements the `not-valid` and `deferred` scenarios run in their
+/// savepoints, built from the mirror's `pg_constraint` / `pg_index`.
+#[derive(Debug, Clone, Default)]
+struct UnvalidatedParts {
+    /// `ALTER TABLE … DROP CONSTRAINT …` for each `NOT VALID` CHECK and
+    /// NOT NULL constraint (in the savepoint; rolled back with it).
+    drops: Vec<String>,
+    /// One child row of each `NOT VALID` foreign key pointed at a parent
+    /// key that does not exist.
+    fk_orphans_not_valid: Vec<String>,
+    /// The same for each deferrable foreign key.
+    fk_orphans_deferred: Vec<String>,
+    /// `INSERT INTO t SELECT * FROM t LIMIT 1` for each table with a
+    /// deferrable unique index (a duplicate under `SET CONSTRAINTS …
+    /// DEFERRED`).
+    duplicates: Vec<String>,
 }
 
 impl Soundness {
@@ -215,6 +251,7 @@ impl Soundness {
             schema_gen: 0,
             plans: HashMap::new(),
             param_texts: HashMap::new(),
+            unvalidated: None,
             stats: Stats::default(),
         }
     }
@@ -224,6 +261,7 @@ impl Soundness {
         self.schema_gen += 1;
         self.plans.clear();
         self.param_texts.clear();
+        self.unvalidated = None;
     }
 
     /// Execute `stmt` (prepared from `sql`, which the analyzer accepted as
@@ -395,46 +433,318 @@ impl Soundness {
                 .scenario_executions
                 .entry(scenario.to_owned())
                 .or_default() += 1;
-            for (r, row) in rows.iter().enumerate() {
-                for (i, col) in ours.columns.iter().enumerate() {
-                    if !checked.get(i).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let Ok(Raw(raw)) = row.try_get::<_, Raw>(i) else {
-                        continue;
-                    };
-                    let problem = match raw {
-                        None if !col.nullable => {
-                            Some((Unsound::Nullability, "the value is NULL".to_string()))
-                        }
-                        None => None,
-                        Some(bytes) => inner_violation(&col.pg_type, bytes)
-                            .map(|p| (Unsound::Nullability, p))
-                            .or_else(|| {
-                                refinement_violation(&col.pg_type, &col.refinement, bytes)
-                                    .or_else(|| {
-                                        elem_refinement_violation(
-                                            &col.pg_type,
-                                            &col.elem_refinement,
-                                            bytes,
-                                        )
-                                    })
-                                    .or_else(|| field_refinement_violation(&col.pg_type, bytes))
-                                    .map(|p| (Unsound::Refinement, p))
-                            }),
-                    };
-                    if let Some((what, problem)) = problem {
-                        let message =
-                            render(sql, ours, i, r, what, &problem, scenario, values, &seeded);
-                        return Some(Divergence {
-                            kind: DivergenceKind::Nullability,
-                            message,
-                        });
-                    }
-                }
+            if let Some(divergence) =
+                rows_violation(ours, checked, &rows, sql, scenario, values, &seeded)
+            {
+                return Some(divergence);
             }
         }
-        None
+        // Rows breaking a NOT VALID constraint, and rows a deferrable
+        // constraint lets stand until COMMIT (see the module docs).
+        if let Some(divergence) =
+            self.check_not_valid(tx, ours, sql, stmt, checked, values, param_refs)
+        {
+            return Some(divergence);
+        }
+        self.check_deferred(tx, ours, sql, stmt, checked, values, param_refs)
+    }
+
+    /// This generation's `NOT VALID` / deferrable parts (see
+    /// [`UnvalidatedParts`]), built once from the mirror's catalog.
+    fn unvalidated_parts(&mut self, tx: &mut Transaction<'_>) -> UnvalidatedParts {
+        if let Some(parts) = &self.unvalidated {
+            return parts.clone();
+        }
+        let quote = typedpg_core::quote_identifier;
+        let qualified = |schema: &str, table: &str| format!("{}.{}", quote(schema), quote(table));
+        let drops = text_rows(
+            tx,
+            "SELECT n.nspname, c.relname, con.conname FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE con.conrelid <> 0 AND con.conenforced AND NOT con.convalidated \
+               AND con.conislocal AND con.coninhcount = 0 \
+               AND con.contype IN ('c', 'n') AND c.relkind IN ('r', 'p') \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg_%'",
+            3,
+        )
+        .iter()
+        .map(|r| {
+            format!(
+                "ALTER TABLE {} DROP CONSTRAINT {}",
+                qualified(&r[0], &r[1]),
+                quote(&r[2])
+            )
+        })
+        .collect();
+        // One orphan row per NOT VALID / deferrable foreign key: a child
+        // row pointed at a parent key no parent row holds (max + 1 for
+        // numbers, dates and timestamps; the greatest text value with a
+        // suffix, which no stored value reaches; a fresh uuid). Skipped
+        // when a validated, non-deferrable key on the same columns would
+        // be broken by the same update, when the child is not a plain
+        // table (a partitioned parent's ctid does not address its rows),
+        // or when a key column's type has no such sentinel.
+        let fk_orphans = |tx: &mut Transaction<'_>, deferred: bool| -> Vec<String> {
+            let rows = text_rows(
+                tx,
+                &format!(
+                    "SELECT cn.nspname, ch.relname, pn.nspname, p.relname, \
+                       (SELECT string_agg(ca.attname || chr(31) || pa.attname || chr(31) \
+                                           || pt.typname, chr(30) ORDER BY co.ord) \
+                        FROM pg_catalog.unnest( \
+                               pg_catalog.string_to_array(trim(both '{{}}' from con.conkey::text), ' ')::pg_catalog.int4[]) \
+                             WITH ORDINALITY AS co(cat, ord) \
+                        JOIN pg_catalog.unnest( \
+                               pg_catalog.string_to_array(trim(both '{{}}' from con.confkey::text), ' ')::pg_catalog.int4[]) \
+                             WITH ORDINALITY AS po(pat, ord) ON po.ord = co.ord \
+                        JOIN pg_catalog.pg_attribute ca \
+                          ON ca.attrelid = ch.oid AND ca.attnum = co.cat \
+                        JOIN pg_catalog.pg_attribute pa \
+                          ON pa.attrelid = p.oid AND pa.attnum = po.pat \
+                        JOIN pg_catalog.pg_type pt ON pt.oid = pa.atttypid) AS pairs, \
+                       (EXISTS (SELECT 1 FROM pg_catalog.pg_constraint v \
+                               WHERE v.conrelid = con.conrelid AND v.contype = 'f' \
+                                 AND v.conenforced AND v.convalidated \
+                                 AND NOT v.condeferrable \
+                                 AND v.conkey = con.conkey \
+                                 AND v.confrelid = con.confrelid \
+                                 AND v.oid <> con.oid))::text AS also_validated, \
+                       ch.relkind::text AS child_kind \
+                     FROM pg_catalog.pg_constraint con \
+                     JOIN pg_catalog.pg_class ch ON ch.oid = con.conrelid \
+                     JOIN pg_catalog.pg_namespace cn ON cn.oid = ch.relnamespace \
+                     JOIN pg_catalog.pg_class p ON p.oid = con.confrelid \
+                     JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace \
+                     WHERE con.contype = 'f' AND con.conenforced AND con.conislocal \
+                       AND con.coninhcount = 0 \
+                       AND cn.nspname NOT IN ('pg_catalog', 'information_schema') \
+                       AND pn.nspname NOT IN ('pg_catalog', 'information_schema') \
+                       AND cn.nspname NOT LIKE 'pg_%' AND pn.nspname NOT LIKE 'pg_%' \
+                       AND {}",
+                    if deferred {
+                        "con.condeferrable"
+                    } else {
+                        "NOT con.convalidated"
+                    }
+                ),
+                7,
+            );
+            let mut out = Vec::new();
+            for r in &rows {
+                if r[5] == "true" || r[6] != "r" {
+                    continue;
+                }
+                let child = qualified(&r[0], &r[1]);
+                let parent = qualified(&r[2], &r[3]);
+                let mut sets: Vec<String> = Vec::new();
+                let mut first_col: Option<String> = None;
+                let mut usable = true;
+                for pair in r[4].split('\u{1e}') {
+                    let fields: Vec<&str> = pair.split('\u{1f}').collect();
+                    if fields.len() != 3 {
+                        usable = false;
+                        break;
+                    }
+                    let (child_col, parent_col, typname) = (fields[0], fields[1], fields[2]);
+                    let pcol = format!("p.{}", quote(parent_col));
+                    let sentinel = match typname {
+                        "int2" | "int4" | "int8" => {
+                            format!("(SELECT max({pcol}) + 1 FROM {parent} p)")
+                        }
+                        "float4" | "float8" | "numeric" => {
+                            format!("(SELECT max({pcol}) * 2 + 1 FROM {parent} p)")
+                        }
+                        "text" | "varchar" | "bpchar" | "name" => format!(
+                            "(SELECT max({pcol}::pg_catalog.text) \
+                              || 'typedpg-no-such-parent' FROM {parent} p)"
+                        ),
+                        "date" => format!("(SELECT max({pcol}) + 1 FROM {parent} p)"),
+                        "timestamp" | "timestamptz" => {
+                            format!("(SELECT max({pcol}) + interval '1 day' FROM {parent} p)")
+                        }
+                        "uuid" => "(SELECT gen_random_uuid())".to_owned(),
+                        _ => {
+                            usable = false;
+                            break;
+                        }
+                    };
+                    first_col.get_or_insert_with(|| quote(child_col));
+                    sets.push(format!("{} = {sentinel}", quote(child_col)));
+                }
+                if usable && !sets.is_empty() {
+                    // first_col was just set from the first pair.
+                    let first = first_col.unwrap_or_default();
+                    out.push(format!(
+                        "UPDATE {child} SET {} WHERE ctid = \
+                         (SELECT ctid FROM {child} WHERE {first} IS NOT NULL LIMIT 1)",
+                        sets.join(", ")
+                    ));
+                }
+            }
+            out
+        };
+        let fk_orphans_not_valid = fk_orphans(tx, false);
+        let fk_orphans_deferred = fk_orphans(tx, true);
+        let duplicates = text_rows(
+            tx,
+            "SELECT n.nspname, c.relname FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE NOT i.indimmediate AND i.indisunique AND c.relkind IN ('r', 'p') \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg_%' \
+             GROUP BY n.nspname, c.relname",
+            2,
+        )
+        .iter()
+        .map(|r| {
+            let table = qualified(&r[0], &r[1]);
+            format!("INSERT INTO {table} SELECT * FROM {table} LIMIT 1")
+        })
+        .collect();
+        let parts = UnvalidatedParts {
+            drops,
+            fk_orphans_not_valid,
+            fk_orphans_deferred,
+            duplicates,
+        };
+        self.unvalidated = Some(parts.clone());
+        parts
+    }
+
+    /// The `not-valid` scenario (see the module docs): rows breaking the
+    /// tables' `NOT VALID` constraints, in a savepoint rolled back after.
+    #[allow(clippy::too_many_arguments)]
+    fn check_not_valid(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        ours: &AnalyzedQuery,
+        sql: &str,
+        stmt: &Statement,
+        checked: &[bool],
+        values: &[Option<String>],
+        param_refs: &[&(dyn ToSql + Sync)],
+    ) -> Option<Divergence> {
+        let parts = self.unvalidated_parts(tx);
+        if parts.drops.is_empty() && parts.fk_orphans_not_valid.is_empty() {
+            return None;
+        }
+        let mut sp = tx.transaction().ok()?;
+        sp.batch_execute("SET LOCAL session_replication_role = replica")
+            .ok()?;
+        for drop in &parts.drops {
+            try_execute(&mut sp, drop);
+        }
+        let mut seeded: Vec<(&str, SeedPlan)> = Vec::new();
+        for mode in [1, 2] {
+            let plan = seed_fresh(&mut sp, mode)?;
+            *self
+                .stats
+                .seeded_rows
+                .entry("not-valid".to_owned())
+                .or_default() += plan.inserts.len() as u64;
+            seeded.push(("not-valid", plan));
+        }
+        for orphan in &parts.fk_orphans_not_valid {
+            try_execute(&mut sp, orphan);
+        }
+        self.run_and_check(
+            &mut sp,
+            ours,
+            sql,
+            stmt,
+            checked,
+            values,
+            param_refs,
+            "not-valid",
+            &seeded,
+        )
+    }
+
+    /// The `deferred` scenario (see the module docs): under
+    /// `SET CONSTRAINTS ALL DEFERRED`, rows a deferrable constraint lets
+    /// stand until COMMIT, in a savepoint rolled back after.
+    #[allow(clippy::too_many_arguments)]
+    fn check_deferred(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        ours: &AnalyzedQuery,
+        sql: &str,
+        stmt: &Statement,
+        checked: &[bool],
+        values: &[Option<String>],
+        param_refs: &[&(dyn ToSql + Sync)],
+    ) -> Option<Divergence> {
+        let parts = self.unvalidated_parts(tx);
+        if parts.fk_orphans_deferred.is_empty() && parts.duplicates.is_empty() {
+            return None;
+        }
+        let mut sp = tx.transaction().ok()?;
+        // Plain SET CONSTRAINTS (it is transaction-scoped by definition;
+        // the savepoint's rollback at the scenario's end undoes it with
+        // the rest, and the outer transaction rolls back anyway).
+        sp.batch_execute("SET CONSTRAINTS ALL DEFERRED").ok()?;
+        let mut seeded: Vec<(&str, SeedPlan)> = Vec::new();
+        for mode in [1, 2] {
+            let plan = seed_fresh(&mut sp, mode)?;
+            *self
+                .stats
+                .seeded_rows
+                .entry("deferred".to_owned())
+                .or_default() += plan.inserts.len() as u64;
+            seeded.push(("deferred", plan));
+        }
+        for orphan in &parts.fk_orphans_deferred {
+            try_execute(&mut sp, orphan);
+        }
+        for duplicate in &parts.duplicates {
+            try_execute(&mut sp, duplicate);
+        }
+        self.run_and_check(
+            &mut sp, ours, sql, stmt, checked, values, param_refs, "deferred", &seeded,
+        )
+    }
+
+    /// Run the query in `sp` (the extra scenarios' savepoint, rolled
+    /// back by its drop) and check its rows' promises.
+    #[allow(clippy::too_many_arguments)]
+    fn run_and_check(
+        &mut self,
+        sp: &mut Transaction<'_>,
+        ours: &AnalyzedQuery,
+        sql: &str,
+        stmt: &Statement,
+        checked: &[bool],
+        values: &[Option<String>],
+        param_refs: &[&(dyn ToSql + Sync)],
+        scenario: &str,
+        seeded: &[(&str, SeedPlan)],
+    ) -> Option<Divergence> {
+        let rows = match sp
+            .bind(stmt, param_refs)
+            .and_then(|portal| sp.query_portal(&portal, MAX_ROWS))
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.stats.exec_errors += 1;
+                let code = e.code().map_or("(no SQLSTATE)", |c| c.code());
+                *self
+                    .stats
+                    .exec_error_codes
+                    .entry(code.to_owned())
+                    .or_default() += 1;
+                return None;
+            }
+        };
+        self.stats.executions += 1;
+        *self
+            .stats
+            .scenario_executions
+            .entry(scenario.to_owned())
+            .or_default() += 1;
+        rows_violation(ours, checked, &rows, sql, scenario, values, seeded)
     }
 
     /// Execute the query as written (`original`) and as simplified, both
@@ -759,6 +1069,103 @@ pub fn value_violation(col: &crate::resolve::AnalyzedColumn, raw: Option<&[u8]>)
                 .or_else(|| elem_refinement_violation(&col.pg_type, &col.elem_refinement, bytes))
                 .or_else(|| field_refinement_violation(&col.pg_type, bytes))
         }),
+    }
+}
+
+/// The first promise `rows` break: a value the analysis said non-NULL
+/// (or refined) that isn't, rendered for `scenario`.
+fn rows_violation(
+    ours: &AnalyzedQuery,
+    checked: &[bool],
+    rows: &[postgres::Row],
+    sql: &str,
+    scenario: &str,
+    values: &[Option<String>],
+    seeded: &[(&str, SeedPlan)],
+) -> Option<Divergence> {
+    for (r, row) in rows.iter().enumerate() {
+        for (i, col) in ours.columns.iter().enumerate() {
+            if !checked.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Ok(Raw(raw)) = row.try_get::<_, Raw>(i) else {
+                continue;
+            };
+            let problem = match raw {
+                None if !col.nullable => {
+                    Some((Unsound::Nullability, "the value is NULL".to_owned()))
+                }
+                None => None,
+                Some(bytes) => inner_violation(&col.pg_type, bytes)
+                    .map(|p| (Unsound::Nullability, p))
+                    .or_else(|| {
+                        refinement_violation(&col.pg_type, &col.refinement, bytes)
+                            .or_else(|| {
+                                elem_refinement_violation(&col.pg_type, &col.elem_refinement, bytes)
+                            })
+                            .or_else(|| field_refinement_violation(&col.pg_type, bytes))
+                            .map(|p| (Unsound::Refinement, p))
+                    }),
+            };
+            if let Some((what, problem)) = problem {
+                let message = render(sql, ours, i, r, what, &problem, scenario, values, seeded);
+                return Some(Divergence {
+                    kind: DivergenceKind::Nullability,
+                    message,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Seed `mode` afresh in `sp` (no cached plan: the constraints the
+/// scenario dropped or deferred are gone from the seeder's view too),
+/// executing `typedpg_seed`'s own inserts. `None` when it failed: `sp`
+/// is aborted then, and the caller abandons the scenario (its drop
+/// rolls the savepoint back).
+fn seed_fresh(sp: &mut Transaction<'_>, mode: i32) -> Option<SeedPlan> {
+    let rows = sp
+        .query(
+            "SELECT kind, detail FROM pg_temp.typedpg_seed($1, $2)",
+            &[&mode, &Vec::<String>::new()],
+        )
+        .ok()?;
+    let mut plan = SeedPlan::default();
+    for row in &rows {
+        let kind: String = row.get(0);
+        let detail: String = row.get(1);
+        if kind == "insert" {
+            plan.inserts.push(detail);
+        } else {
+            plan.skips.push(detail);
+        }
+    }
+    Some(plan)
+}
+
+/// Run `sql` in a nested savepoint of `sp`, ignoring failure (the
+/// sub-savepoint's rollback undoes a failed statement's abort).
+fn try_execute(sp: &mut Transaction<'_>, sql: &str) {
+    if let Ok(mut sub) = sp.transaction()
+        && sub.batch_execute(sql).is_ok()
+    {
+        let _ = sub.commit();
+    }
+}
+
+/// The text columns of `sql`'s rows in `tx`, or nothing when it failed.
+fn text_rows(tx: &mut Transaction<'_>, sql: &str, cols: usize) -> Vec<Vec<String>> {
+    match tx.query(sql, &[]) {
+        Ok(rows) => rows
+            .iter()
+            .map(|row| {
+                (0..cols)
+                    .map(|i| row.get::<usize, String>(i))
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        Err(_) => Vec::new(),
     }
 }
 
