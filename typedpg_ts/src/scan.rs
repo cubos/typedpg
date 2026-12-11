@@ -28,9 +28,8 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, BindingPattern, CallExpression, Declaration, ExportSpecifier,
     Expression, ImportDeclarationSpecifier, ModuleExportName, ObjectExpression, ObjectPropertyKind,
-    Program, PropertyKind, SimpleAssignmentTarget, Statement, StaticMemberExpression,
-    TaggedTemplateExpression, UpdateExpression, VariableDeclaration, VariableDeclarationKind,
-    VariableDeclarator,
+    Program, SimpleAssignmentTarget, Statement, StaticMemberExpression, TaggedTemplateExpression,
+    UpdateExpression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -571,10 +570,11 @@ fn object_values<'o, 'a>(
     object: &'o ObjectExpression<'a>,
 ) -> impl Iterator<Item = (String, &'o Expression<'a>)> {
     object.properties.iter().filter_map(|property| {
+        // Methods and accessors are `ObjectPropertyKind::MethodProperty`.
         let ObjectPropertyKind::ObjectProperty(property) = property else {
             return None;
         };
-        if property.kind != PropertyKind::Init || property.method || property.shorthand {
+        if property.shorthand {
             return None;
         }
         let name = property.key.static_name()?;
