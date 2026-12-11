@@ -138,12 +138,15 @@ pub enum Decoding<'a> {
     /// Rust (`sql!`), with the deployed code's `[types]` map for the
     /// database (keys as [`typedpg_core::config::ResolvedConfig::types`]).
     /// A type it maps (an enum, a domain, or an array of either) decodes
-    /// into the application's type, which fails on a label it doesn't
-    /// have; anything else decodes into a type that takes any value of the
+    /// into the application's type: an enum label through its `FromStr`,
+    /// which fails on a label it doesn't parse (`labels`: what the deployed
+    /// sources say of each mapped type, by the path `[types]` gives it);
+    /// anything else decodes into a type that takes any value of the
     /// column's (an unmapped enum, a text with a CHECK into `String`), so a
     /// new value breaks nothing.
     Rust {
         types: &'a HashMap<QualifiedName, String>,
+        labels: &'a HashMap<String, RustLabels>,
     },
     /// TypeScript, with the deployed configuration's type overrides
     /// (`types` in `typedpg.config.json`: PG type → the TypeScript type
@@ -155,6 +158,56 @@ pub enum Decoding<'a> {
     TypeScript {
         types: &'a HashMap<QualifiedName, String>,
     },
+}
+
+/// Which enum labels the deployed code's Rust type decodes: `sql!` reads a
+/// mapped enum's label with the type's `FromStr`, so its labels are the
+/// texts that `FromStr` accepts, as the deployed sources write it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustLabels {
+    /// Its `FromStr` is a `match` on the text: its arms, in order. One
+    /// `match` per crate (a library, a binary) the deployed queries are
+    /// compiled in, each naming its own type by the same path: a label
+    /// decodes when every one decodes it.
+    Read(Vec<Vec<LabelArm>>),
+    /// The sources don't tell, and why (worded to follow "typedpg could not
+    /// tell the deployed code's crate::Kind has the label").
+    Unreadable(String),
+}
+
+/// An arm of a `FromStr`'s `match` on the text (see [`RustLabels`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelArm {
+    /// The texts its pattern matches; `None` for any (`_`, a binding, or a
+    /// pattern typedpg doesn't read).
+    pub labels: Option<BTreeSet<String>>,
+    /// Whether the text decodes there (`Ok(Kind::A)`), fails (`Err(…)`),
+    /// or `None` when the arm doesn't say (a guard, another expression).
+    pub decodes: Option<bool>,
+}
+
+impl RustLabels {
+    /// Whether `label` decodes: `Some(true)` when every `match` decodes it,
+    /// `Some(false)` when one fails on it, `None` when that isn't known.
+    fn decodes(&self, label: &str) -> Option<bool> {
+        let RustLabels::Read(matches) = self else {
+            return None;
+        };
+        let mut all = Some(true);
+        for arms in matches {
+            let arm = arms.iter().find(|arm| {
+                arm.labels
+                    .as_ref()
+                    .is_none_or(|labels| labels.contains(label))
+            });
+            match arm.and_then(|arm| arm.decodes) {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => all = None,
+            }
+        }
+        all
+    }
 }
 
 impl Decoding<'_> {
@@ -171,7 +224,7 @@ impl Decoding<'_> {
     /// `types` overrides) gives a value of `ty`, as the generated code looks
     /// it up: a domain's own, else what it is over's; an array's element's.
     fn mapped_type(&self, ty: &Type) -> Option<&str> {
-        let (Decoding::Rust { types } | Decoding::TypeScript { types }) = self;
+        let (Decoding::Rust { types, .. } | Decoding::TypeScript { types }) = self;
         let lookup = |schema: &str, name: &str| {
             types
                 .get(&QualifiedName::new(schema.to_owned(), name.to_owned()))
@@ -195,13 +248,45 @@ impl Decoding<'_> {
     /// `may now be …`; `None` when it doesn't.
     pub(crate) fn unknown_labels(&self, ty: &Type, added: &BTreeSet<String>) -> Option<String> {
         match self {
-            Decoding::Rust { .. } => self.rust_type(ty).map(|rust| {
-                format!(
-                    "may now be {}, a label the deployed code's {rust} does not have: decoding it \
-                     fails",
-                    quoted(added)
-                )
-            }),
+            Decoding::Rust { labels, .. } => {
+                let rust = self.rust_type(ty)?;
+                let read = labels.get(rust);
+                let mut missing = BTreeSet::new();
+                let mut unknown = BTreeSet::new();
+                for label in added {
+                    match read.and_then(|read| read.decodes(label)) {
+                        Some(true) => {}
+                        Some(false) => {
+                            missing.insert(label.clone());
+                        }
+                        None => {
+                            unknown.insert(label.clone());
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    return Some(format!(
+                        "may now be {}, a label the deployed code's {rust} does not have: \
+                         decoding it fails",
+                        quoted(&missing)
+                    ));
+                }
+                if unknown.is_empty() {
+                    return None;
+                }
+                let why = match read {
+                    Some(RustLabels::Unreadable(why)) => why.as_str(),
+                    Some(RustLabels::Read(_)) => {
+                        "a guard, a `#[cfg]` or an expression typedpg does not read decides whether its `FromStr` parses it"
+                    }
+                    None => "its sources were not read",
+                };
+                Some(format!(
+                    "may now be {}, a label typedpg could not tell the deployed code's {rust} \
+                     has ({why}): decoding it may fail",
+                    quoted(&unknown)
+                ))
+            }
             Decoding::TypeScript { .. } => Some(format!(
                 "may now be {}, a value the deployed code does not know",
                 quoted(added)
@@ -4053,23 +4138,110 @@ mod tests {
         };
         // Unmapped: both decode into `String`.
         let types = HashMap::new();
+        let labels = HashMap::new();
         assert_eq!(
-            decoded(Decoding::Rust { types: &types }),
+            decoded(Decoding::Rust {
+                types: &types,
+                labels: &labels
+            }),
             Vec::<String>::new()
         );
-        // A mapped enum fails on the new label.
+        // A mapped enum whose `FromStr` fails on the new label.
         let types = HashMap::from([(
             QualifiedName::new("public".to_owned(), "status".to_owned()),
             "crate::Status".to_owned(),
         )]);
+        let arm = |labels: Option<&[&str]>, decodes| LabelArm {
+            labels: labels.map(|labels| labels.iter().map(|&l| l.to_owned()).collect()),
+            decodes,
+        };
+        let read = |arms: Vec<LabelArm>| {
+            HashMap::from([("crate::Status".to_owned(), RustLabels::Read(vec![arms]))])
+        };
+        let without = read(vec![
+            arm(Some(&["active", "blocked"]), Some(true)),
+            arm(None, Some(false)),
+        ]);
+        let broken = [
+            "this migration breaks the deployed query at src/q.rs:1 (origin/main): result column \
+             \"status\" may now be 'deleted', a label the deployed code's crate::Status does not \
+             have: decoding it fails",
+        ];
         assert_eq!(
-            decoded(Decoding::Rust { types: &types }),
-            [
-                "this migration breaks the deployed query at src/q.rs:1 (origin/main): result \
-              column \"status\" may now be 'deleted', a label the deployed code's crate::Status \
-              does not have: decoding it fails"
-            ]
+            decoded(Decoding::Rust {
+                types: &types,
+                labels: &without
+            }),
+            broken
         );
+        // One that parses it: nothing breaks.
+        let with = read(vec![
+            arm(Some(&["active"]), Some(true)),
+            arm(Some(&["blocked", "deleted"]), Some(true)),
+            arm(None, Some(false)),
+        ]);
+        assert_eq!(
+            decoded(Decoding::Rust {
+                types: &types,
+                labels: &with
+            }),
+            Vec::<String>::new()
+        );
+        // A catch-all `Ok` parses any label.
+        let any = read(vec![arm(None, Some(true))]);
+        assert_eq!(
+            decoded(Decoding::Rust {
+                types: &types,
+                labels: &any
+            }),
+            Vec::<String>::new()
+        );
+        // A library and a binary: the label must parse in both.
+        let both = HashMap::from([(
+            "crate::Status".to_owned(),
+            RustLabels::Read(vec![
+                vec![arm(None, Some(true))],
+                vec![arm(Some(&["active"]), Some(true)), arm(None, Some(false))],
+            ]),
+        )]);
+        assert_eq!(
+            decoded(Decoding::Rust {
+                types: &types,
+                labels: &both
+            }),
+            broken
+        );
+        // An arm that doesn't say, an unreadable `FromStr`, or none read at
+        // all: reported, saying typedpg can't tell.
+        let guarded = read(vec![
+            arm(Some(&["active", "blocked"]), Some(true)),
+            arm(None, None),
+        ]);
+        let unreadable = HashMap::from([(
+            "crate::Status".to_owned(),
+            RustLabels::Unreadable("no `FromStr` impl of it typedpg can read".to_owned()),
+        )]);
+        let none = HashMap::new();
+        for (labels, why) in [
+            (
+                &guarded,
+                "a guard, a `#[cfg]` or an expression typedpg does not read decides whether its `FromStr` parses it",
+            ),
+            (&unreadable, "no `FromStr` impl of it typedpg can read"),
+            (&none, "its sources were not read"),
+        ] {
+            assert_eq!(
+                decoded(Decoding::Rust {
+                    types: &types,
+                    labels
+                }),
+                [format!(
+                    "this migration breaks the deployed query at src/q.rs:1 (origin/main): \
+                     result column \"status\" may now be 'deleted', a label typedpg could not \
+                     tell the deployed code's crate::Status has ({why}): decoding it may fail"
+                )]
+            );
+        }
         // TypeScript: both literal unions.
         let all = decoded(Decoding::TypeScript { types: &NO_TYPES }).join("\n");
         assert!(
@@ -6077,7 +6249,10 @@ mod tests {
         // sides: nothing changes for the deployed code.
         let same = "CREATE DOMAIN short20 AS varchar(20);";
         for decoding in [
-            Decoding::Rust { types: &types },
+            Decoding::Rust {
+                types: &types,
+                labels: &HashMap::new(),
+            },
             Decoding::TypeScript { types: &types },
         ] {
             let findings = check_decoded(
@@ -6115,7 +6290,10 @@ mod tests {
             "ShortName".to_owned(),
         )]);
         for decoding in [
-            Decoding::Rust { types: &mapped },
+            Decoding::Rust {
+                types: &mapped,
+                labels: &HashMap::new(),
+            },
             Decoding::TypeScript { types: &mapped },
         ] {
             let findings = check_decoded(

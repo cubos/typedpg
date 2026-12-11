@@ -114,9 +114,19 @@ Against the new schema, a deployed query:
   A new value is reported where the code's type narrows to the old ones:
   in TypeScript, the generated literal union (`"active" | "blocked"`),
   which the runtime passes any text through unchecked; in Rust, a type
-  `[types]` maps — an enum decoding into its Rust enum fails on the new
-  label ("a label the deployed code's crate::Status does not have:
-  decoding it fails"), a mapped domain may reject a new value;
+  `[types]` maps — an enum decoding into its Rust enum fails on a label
+  its `FromStr` doesn't parse ("a label the deployed code's crate::Status
+  does not have: decoding it fails"), a mapped domain may reject a new
+  value. The labels are read from the deployed sources: a `FromStr` written
+  as a `match` on the text (`"active" => Ok(Status::Active)`, `_ =>
+  Err(…)`), found through the `[types]` path, `mod` declarations and `use`
+  imports, in each crate (library, binary) with a deployed query. A label
+  it parses is not reported, so deploying the code that knows the label
+  first lets the migration pass. Where the sources don't tell — a derived
+  or macro-generated `FromStr`, a glob import, a guard, a `#[cfg]` on the
+  impl, an arm or the variant — the label is reported, saying why ("a
+  label typedpg could not tell the deployed code's crate::Status has
+  (…): decoding it may fail");
 - has a parameter (or `$..spread` field) that changes type, no longer
   accepts `NULL`, or no longer accepts an enum label;
 - `INSERT`s (a `MERGE`'s `INSERT` action too) or `COPY`s without a column

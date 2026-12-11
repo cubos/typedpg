@@ -10,9 +10,10 @@
 //! linted, whether or not a query names it.
 
 mod bindings;
+mod labels;
 mod scan;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use typedpg_lint::report::{
 use typedpg_lint::{
     Call as LintCall, CallFinding, CallMethod, Decoding, DeployedKind, DeployedQuery, Deployment,
     Finding, IgnoreSet, Language, LintOptions, MigrationFile, MigrationLint, NewSchema, Rule,
-    deployed_query_breakage, lint_migrations, lint_query_called_as,
+    RustLabels, deployed_query_breakage, lint_migrations, lint_query_called_as,
 };
 
 /// The directories under the manifest's directory that hold Rust sources.
@@ -310,7 +311,10 @@ fn build(
                             reference,
                             catalog: old_catalog,
                             queries,
-                            decoding: Decoding::Rust { types },
+                            decoding: Decoding::Rust {
+                                types,
+                                labels: &deployed.labels,
+                            },
                         },
                         &NewSchema {
                             files: &new.files,
@@ -922,6 +926,8 @@ struct Deployed {
     queries: HashMap<Option<String>, Vec<DeployedQuery>>,
     /// Its `[types]` map, per database: what its queries decode into.
     types: HashMap<Option<String>, HashMap<QualifiedName, String>>,
+    /// The labels each Rust type the `[types]` maps decodes, by its path.
+    labels: HashMap<String, RustLabels>,
 }
 
 /// The queries and schemas of the crate as git ref `reference` has it,
@@ -968,6 +974,19 @@ fn deployed(reference: &str, manifest: &Path, options: &LintOptions) -> Result<D
         }
     }
     let sources = scan_sources(&base);
+    // What the mapped types' `FromStr` decodes, read from the same checkout.
+    let mapped: BTreeSet<String> = deployed
+        .types
+        .values()
+        .flat_map(|types| types.values().cloned())
+        .collect();
+    let site_files: HashSet<PathBuf> = sources
+        .sites
+        .iter()
+        .map(|site| site.path.clone())
+        .chain(sources.copies.iter().map(|copy| copy.path.clone()))
+        .collect();
+    deployed.labels = labels::read_labels(&old_manifest, &mapped, &site_files);
     let statements = sources
         .sites
         .into_iter()

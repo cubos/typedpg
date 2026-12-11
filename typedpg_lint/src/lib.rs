@@ -50,7 +50,8 @@ pub mod oracle {
 }
 
 pub use deployed::{
-    Decoding, DeployedKind, DeployedQuery, Deployment, NewSchema, deployed_query_breakage,
+    Decoding, DeployedKind, DeployedQuery, Deployment, LabelArm, NewSchema, RustLabels,
+    deployed_query_breakage,
 };
 pub use ignore::IgnoreSet;
 pub use json_stringify::lint_copy_in_called;
