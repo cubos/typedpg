@@ -288,6 +288,9 @@ pub enum Rule {
     ValidateConstraintBlocking,
     /// An `ATTACH PARTITION` that scans the partition to check its bound.
     AttachPartitionScan,
+    /// A constraint left `NOT VALID` at the end of the migrations, which
+    /// typedpg does not rely on until it is validated.
+    UnvalidatedConstraint,
     /// A table without a primary key.
     TableWithoutPrimaryKey,
     /// Row-level security policies on a table that does not enable it.
@@ -343,7 +346,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every configurable rule.
-    pub const ALL: [Rule; 64] = [
+    pub const ALL: [Rule; 65] = [
         Rule::NullComparison,
         Rule::UnboundedWrite,
         Rule::NotInNullable,
@@ -390,6 +393,7 @@ impl Rule {
         Rule::DetachPartitionBlocking,
         Rule::ValidateConstraintBlocking,
         Rule::AttachPartitionScan,
+        Rule::UnvalidatedConstraint,
         Rule::TableWithoutPrimaryKey,
         Rule::PolicyWithoutRls,
         Rule::RlsWithoutPolicy,
@@ -460,6 +464,7 @@ impl Rule {
             Rule::DetachPartitionBlocking => "detach_partition_blocking",
             Rule::ValidateConstraintBlocking => "validate_constraint_blocking",
             Rule::AttachPartitionScan => "attach_partition_scan",
+            Rule::UnvalidatedConstraint => "unvalidated_constraint",
             Rule::TableWithoutPrimaryKey => "table_without_primary_key",
             Rule::PolicyWithoutRls => "policy_without_rls",
             Rule::RlsWithoutPolicy => "rls_without_policy",
@@ -597,6 +602,9 @@ impl Rule {
                 "ATTACH PARTITION scanning the partition because its constraints don't imply its \
                  bound, or scanning the default partition"
             }
+            Rule::UnvalidatedConstraint => {
+                "a constraint left NOT VALID, which typedpg does not rely on until it is validated"
+            }
             Rule::TableWithoutPrimaryKey => "a table without a primary key",
             Rule::PolicyWithoutRls => {
                 "row-level security policies on a table that does not enable row-level security"
@@ -671,6 +679,7 @@ impl Rule {
             | Rule::UnboundedWrite
             | Rule::InsertWithoutColumns
             | Rule::TableWithoutPrimaryKey
+            | Rule::UnvalidatedConstraint
             | Rule::UncertainSchemaChange => Some(Category::Suspicious),
             Rule::LockWithoutTimeout
             | Rule::CreateIndexBlocking

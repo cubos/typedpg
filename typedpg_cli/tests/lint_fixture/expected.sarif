@@ -700,6 +700,21 @@
               }
             },
             {
+              "id": "unvalidated_constraint",
+              "shortDescription": {
+                "text": "a constraint left NOT VALID, which typedpg does not rely on until it is validated"
+              },
+              "helpUri": "https://github.com/cubos/typedpg/blob/main/docs/lint/unvalidated_constraint.md",
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "suspicious"
+                ]
+              }
+            },
+            {
               "id": "table_without_primary_key",
               "shortDescription": {
                 "text": "a table without a primary key"
