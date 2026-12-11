@@ -72,12 +72,6 @@ impl PgCatalog {
         self.may_have_row_security(&relid)
     }
 
-    /// Whether code the analyzer couldn't follow may have turned row-level
-    /// security on or off for `relid` (see [`Self::lint_relation_has_row_security`]).
-    pub fn lint_relation_row_security_uncertain(&self, relid: PgClassOid) -> bool {
-        self.roles.uncertain.row_security_may_differ(relid.get())
-    }
-
     /// Whether `relid` has a rewrite rule (`CREATE RULE`): a statement on it
     /// may then run the rule's actions instead of, or besides, its own.
     pub fn lint_relation_has_rules(&self, relid: PgClassOid) -> bool {
@@ -456,119 +450,6 @@ impl PgCatalog {
         out.sort_by(|a, b| (a.relid, &a.name, a.referenced).cmp(&(b.relid, &b.name, b.referenced)));
         out
     }
-
-    /// What code the analyzer couldn't follow (a `DO` block, a procedure or
-    /// a PL/pgSQL function whose effect depends on run-time values) may have
-    /// changed so far: empty while the catalog is certain. The privilege
-    /// checks read the widest of these possibilities.
-    pub fn lint_uncertainty(&self) -> Vec<LintUncertainty> {
-        fn roles(scope: &crate::ddl::uncertain::RoleScope) -> LintRoles {
-            if scope.all {
-                LintRoles::Every
-            } else {
-                LintRoles::Named(scope.names.iter().cloned().collect())
-            }
-        }
-        let uncertain = &self.roles.uncertain;
-        let mut out = Vec::new();
-        // The roles each kind of change may have reached, whenever it ran
-        // and whatever was settled since.
-        let union = |entries: &[crate::ddl::uncertain::MaybePrivileges]| {
-            let mut scope = crate::ddl::uncertain::RoleScope::default();
-            for entry in entries {
-                scope.merge(&entry.grantees);
-            }
-            scope
-        };
-        let scoped = [
-            (
-                union(&uncertain.gained_privileges),
-                LintUncertainty::GainedPrivileges as fn(_) -> _,
-            ),
-            (
-                union(&uncertain.lost_privileges),
-                LintUncertainty::LostPrivileges,
-            ),
-            (uncertain.roles.scope.clone(), LintUncertainty::Roles),
-            (uncertain.owners.scope.clone(), LintUncertainty::Owners),
-        ];
-        for (scope, kind) in scoped {
-            if !scope.is_empty() {
-                out.push(kind(roles(&scope)));
-            }
-        }
-        let mut memberships = Vec::new();
-        for (entries, gained) in [
-            (&uncertain.gained_memberships, true),
-            (&uncertain.lost_memberships, false),
-        ] {
-            for entry in entries {
-                let pair = (gained, roles(&entry.roles), roles(&entry.members));
-                if !memberships.contains(&pair) {
-                    memberships.push(pair);
-                }
-            }
-        }
-        for (gained, role, member) in memberships {
-            out.push(if gained {
-                LintUncertainty::GainedMembership { role, member }
-            } else {
-                LintUncertainty::LostMembership { role, member }
-            });
-        }
-        let flags = [
-            (uncertain.default_acls, LintUncertainty::DefaultPrivileges),
-            (uncertain.triggers, LintUncertainty::Triggers),
-            (uncertain.settings, LintUncertainty::Settings),
-            (
-                uncertain.row_security.is_some(),
-                LintUncertainty::RowSecurity,
-            ),
-        ];
-        out.extend(
-            flags
-                .into_iter()
-                .filter(|(set, _)| *set)
-                .map(|(_, kind)| kind),
-        );
-        out
-    }
-}
-
-/// A set of roles, by name: some roles, or every role (see
-/// [`LintUncertainty`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LintRoles {
-    Every,
-    Named(Vec<String>),
-}
-
-/// One thing code the analyzer couldn't follow may have changed (see
-/// [`PgCatalog::lint_uncertainty`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LintUncertainty {
-    /// These roles may hold privileges, or own objects, the catalog
-    /// doesn't record.
-    GainedPrivileges(LintRoles),
-    /// Privileges these roles were granted may have been revoked.
-    LostPrivileges(LintRoles),
-    /// Members of `member` may have been made members of `role`.
-    GainedMembership { role: LintRoles, member: LintRoles },
-    /// Memberships of `member` in `role` may have been revoked.
-    LostMembership { role: LintRoles, member: LintRoles },
-    /// These roles may have been created, altered or dropped.
-    Roles(LintRoles),
-    /// These roles may own other objects than the catalog says.
-    Owners(LintRoles),
-    /// The default privileges may differ.
-    DefaultPrivileges,
-    /// Triggers may have been enabled or disabled.
-    Triggers,
-    /// Custom settings may hold values the analyzer doesn't know.
-    Settings,
-    /// Row-level security may have been turned on or off for the tables
-    /// that existed then.
-    RowSecurity,
 }
 
 /// An enforced foreign key (see [`PgCatalog::lint_foreign_keys`]).

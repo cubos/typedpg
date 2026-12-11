@@ -29,10 +29,14 @@
 //! rejects — they fail the migration as in PG. Once the catalog itself is
 //! uncertain, a failing statement only becomes uncertain too. An error
 //! inside a block with an EXCEPTION clause rolls the block back; `WHEN
-//! OTHERS` then runs its handler, while a specific condition may or may not
-//! match (the analyzer's errors don't carry the SQLSTATE the condition is
-//! matched against): the handlers may run. A block with handlers whose body
-//! ran something uncertain may have caught an error from it: the body's
+//! OTHERS` then runs its handler, and a duplicate-object error runs a
+//! `duplicate_object` handler certainly (whether creating the object
+//! fails is the catalog's to decide — the `CREATE ROLE x` idiom, like its
+//! `IF NOT EXISTS (SELECT FROM pg_roles …)` form), while another specific
+//! condition may or may not match (the analyzer's other errors don't
+//! carry the SQLSTATE the condition is matched against): the handlers may
+//! run. A block with handlers whose body ran something uncertain may have
+//! caught an error from it: the body's
 //! effects may have been rolled back, and its handlers may have run.
 //!
 //! `CALL` runs a procedure's body the same way ([`call`]): a PL/pgSQL body
@@ -165,33 +169,19 @@ pub(crate) fn note(interp: &mut PgCatalog, found: &Uncertain) {
     if found.is_empty() {
         return;
     }
-    let found = stamped(interp, found);
     PENDING.with_borrow_mut(|stack| {
         if let Some(top) = stack.last_mut() {
-            top.merge(&found);
+            top.merge(found);
         }
     });
-    record(interp, &found);
+    record(interp, found);
 }
 
-/// `found`, with what it doesn't say when it ran recorded as running now
-/// (see [`super::uncertain::Stamp`]).
-fn stamped(interp: &PgCatalog, found: &Uncertain) -> Uncertain {
-    let mut found = found.clone();
-    found.stamp(super::uncertain::Stamp {
-        objects: interp.next_oid_value(),
-        roles: interp.roles.next_role_id(),
-    });
-    found
-}
-
-/// Record `found` in the catalog: what it doesn't say when it ran, as
-/// running now.
+/// Record `found` in the catalog.
 pub(super) fn record(interp: &mut PgCatalog, found: &Uncertain) {
     if found.is_empty() {
         return;
     }
-    let found = &stamped(interp, found);
     interp.roles.uncertain.merge(found);
     if found.routines {
         interp.forget_user_routine_bodies();
@@ -205,9 +195,11 @@ fn restore_pending(interp: &mut PgCatalog) {
 }
 
 /// Run `f`, the statements of `sql`, which the body certainly runs: an
-/// error is certain — unless it may come from what is uncertain (see
-/// [`super::uncertain::Uncertain::may_fail_on`]), when the statements'
-/// effect only becomes uncertain (`None`).
+/// error is certain — unless a change the analyzer couldn't follow may
+/// already have been recorded (see
+/// [`super::uncertain::Uncertain::unfollowable`]), when the statements'
+/// effect only becomes uncertain (`None`) and the migration statement
+/// fails at its end either way.
 fn certainly<R>(
     interp: &mut PgCatalog,
     sql: &str,
@@ -235,16 +227,7 @@ fn certainly<R>(
         );
         return Ok(None);
     }
-    let uncertain = &interp.roles.uncertain;
-    let may_fail_on = !uncertain.is_empty()
-        && typedpg_pg_query::parse(sql).map_or(true, |parsed| {
-            parsed
-                .tree
-                .stmts
-                .iter()
-                .filter_map(|raw| raw.stmt.as_ref())
-                .any(|stmt| uncertain.may_fail_on(stmt))
-        });
+    let may_fail_on = interp.roles.uncertain.unfollowable().is_some();
     uncertain_unless(interp, may_fail_on, f)
 }
 
@@ -1357,13 +1340,12 @@ impl Run {
                 for stmt in &block.body {
                     walk.taint(interp, stmt, &mut found);
                 }
-                found.make_symmetric();
                 let escaping = self.uncertain_handlers(interp, &walk, handlers, &mut found);
                 note(interp, &found);
                 self.may_raise = true;
                 Ok(if escaping { Flow::Unknown } else { flow })
             }
-            Err(_) => {
+            Err(error) => {
                 // exec_stmt_block rolls the subtransaction back, then looks
                 // for a handler of the error's condition.
                 interp.roll_back_to(&start);
@@ -1372,18 +1354,41 @@ impl Run {
                     may_raise: self.may_raise,
                     ..entry
                 };
-                let others = handlers.iter().find(|handler| {
-                    handler
-                        .conditions
-                        .iter()
-                        .any(|c| c.sqlerrstate == plpgsql::Condition::OTHERS)
+                // A duplicate-object error (`42710`, this analyzer's
+                // `DuplicateObject`) is known exactly: the handler for
+                // `duplicate_object` (or OTHERS) certainly runs — the
+                // `DO $$ BEGIN CREATE ROLE x; EXCEPTION WHEN
+                // duplicate_object THEN …; END $$` idiom, decided by
+                // whether the catalog already holds the role — and with
+                // no such handler the error fails the migration, as in
+                // PG. The packed SQLSTATE is `MAKE_SQLSTATE` (elog.h).
+                let duplicate_object: i32 = "42710"
+                    .bytes()
+                    .enumerate()
+                    .map(|(i, c)| (((c - b'0') & 0x3f) as i32) << (6 * i))
+                    .sum();
+                // Only a role's duplicate is certainly `duplicate_object`
+                // (42710): other objects' already-exists errors carry
+                // their own condition (`duplicate_table`'s 42P07, …),
+                // which this analyzer's one variant doesn't tell apart.
+                let is_duplicate = matches!(&error, DdlError::DuplicateObject(message) if message.starts_with("role \""));
+                let matching = handlers.iter().find(|handler| {
+                    handler.conditions.iter().any(|c| {
+                        c.sqlerrstate == plpgsql::Condition::OTHERS
+                            || (is_duplicate
+                                && (c.sqlerrstate == duplicate_object
+                                    || c.condname.eq_ignore_ascii_case("duplicate_object")))
+                    })
                 });
-                if let Some(handler) = others {
+                if let Some(handler) = matching {
                     return self.statements(interp, &handler.action);
                 }
-                // Whether a specific condition matches the error isn't
-                // known: one of the handlers may run, or the error fails the
-                // migration.
+                if is_duplicate {
+                    return Err(error);
+                }
+                // Whether another specific condition matches the error
+                // isn't known: one of the handlers may run, or the error
+                // fails the migration.
                 let mut found = Uncertain::default();
                 let walk = self.clone();
                 let escaping = self.uncertain_handlers(interp, &walk, handlers, &mut found);
@@ -2375,7 +2380,7 @@ fn run_sql_body(interp: &mut PgCatalog, proc: &PgProc, text: &str) -> Result<Flo
             continue;
         };
         let mut flow = Flow::Done;
-        let may_fail_on = interp.roles.uncertain.may_fail_on(stmt);
+        let may_fail_on = interp.roles.uncertain.unfollowable().is_some();
         let ran = uncertain_unless(interp, may_fail_on, |interp| {
             super::with_statement_sql(interp, text, raw, |interp| {
                 flow = sql_body_statement(interp, stmt, &params)?;

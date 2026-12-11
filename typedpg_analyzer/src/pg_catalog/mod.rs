@@ -104,7 +104,7 @@ pub const C_LANGUAGE: PgLanguageOid = PgLanguageOid::from_raw(13);
 pub const SQL_LANGUAGE: PgLanguageOid = PgLanguageOid::from_raw(14);
 
 mod lint_access;
-pub use lint_access::{LintForeignKey, LintRoles, LintUncertainty, ValueLimit};
+pub use lint_access::{LintForeignKey, ValueLimit};
 mod shared;
 pub use shared::Shared;
 pub(crate) mod pg_query_catalog;
@@ -1768,34 +1768,11 @@ impl PgCatalog {
         let (_analysis_sql, result) = self.analyze_as_with_sql(sql, role);
 
         #[cfg(feature = "pg_sanity")]
-        if !self.pg_sanity_tainted
-            && !self.pg_sanity_skip
-            && !self.role_outcome_uncertain(sql, role, &result)
-        {
+        if !self.pg_sanity_tainted && !self.pg_sanity_skip {
             self.run_pg_sanity_role_check(&_analysis_sql, role, &result);
         }
 
         result
-    }
-
-    /// Whether the role may run `sql` only because of privileges code the
-    /// analyzer couldn't follow may have granted (see
-    /// [`crate::ddl::uncertain`]): denied at the catalog's lower bound,
-    /// either outcome agrees with it.
-    #[cfg(feature = "pg_sanity")]
-    fn role_outcome_uncertain(
-        &self,
-        sql: &str,
-        role: &str,
-        result: &Result<AnalyzedQuery, AnalyzeError>,
-    ) -> bool {
-        use crate::ddl::uncertain::{Bound, with_bound};
-        result.is_ok()
-            && self.roles.uncertain.privileges()
-            && matches!(
-                with_bound(Bound::Lower, || self.analyze_as_with_sql(sql, role).1),
-                Err(AnalyzeError::InsufficientPrivilege(_))
-            )
     }
 
     /// [`Self::analyze_as`], with an error's location (see

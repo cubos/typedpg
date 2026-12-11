@@ -9,12 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-mod uncertain_schema_change;
-
 use typedpg_analyzer::{
-    AttGenerated, ConType, DdlError, LintUncertainty, MigrationObserver, MigrationStatement,
-    PgAttribute, PgCatalog, PgClass, PgClassOid, PgCollationOid, PgConstraint, PgConstraintOid,
-    PgIndex, PgProcOid, PgTypeOid, ProKind, RelKind, TypCategory,
+    AttGenerated, ConType, DdlError, MigrationObserver, MigrationStatement, PgAttribute, PgCatalog,
+    PgClass, PgClassOid, PgCollationOid, PgConstraint, PgConstraintOid, PgIndex, PgProcOid,
+    PgTypeOid, ProKind, RelKind, TypCategory,
 };
 use typedpg_core::{QualifiedName, quote_identifier};
 use typedpg_pg_query::ast::{
@@ -120,7 +118,6 @@ pub fn lint_migrations(
         created_routines: HashMap::new(),
         not_valid_in_transaction: HashSet::new(),
         drop_parts: None,
-        before_uncertainty: Vec::new(),
     };
     for (file, migration) in files.iter().enumerate() {
         linter.begin_file(file, &catalog);
@@ -272,9 +269,6 @@ struct MigrationLinter<'a> {
     /// Before a `DROP`: the parts of the tables that existed before the
     /// file (see [`MigrationLinter::dropped_parts`]).
     drop_parts: Option<Vec<(PgClassOid, String, TableParts)>>,
-    /// What the catalog didn't know for certain before the running
-    /// statement (see [`PgCatalog::lint_uncertainty`]).
-    before_uncertainty: Vec<LintUncertainty>,
 }
 
 /// A table's columns, constraints, indexes, and policies, triggers and
@@ -3142,7 +3136,6 @@ impl MigrationLinter<'_> {
             .filter(|class| {
                 matches!(class.relkind, RelKind::Table | RelKind::Partitioned)
                     && catalog.lint_relation_has_row_security(class.oid)
-                    && !catalog.lint_relation_row_security_uncertain(class.oid)
                     && catalog.lint_relation_policies(class.oid).is_empty()
             })
             .collect();
@@ -3340,7 +3333,6 @@ impl MigrationObserver for MigrationLinter<'_> {
         // OID at or above it (a `CREATE TABLE IF NOT EXISTS` that finds its
         // table already there creates nothing).
         self.before_oid = catalog.next_oid_value();
-        self.before_uncertainty = catalog.lint_uncertainty();
         if let N::CreateFunctionStmt(_) = statement.node {
             self.before_routines = catalog
                 .lint_routine_security()
@@ -3425,7 +3417,6 @@ impl MigrationObserver for MigrationLinter<'_> {
             self.attach_index_builds(catalog, statement);
             self.partitioned_index_builds(catalog, statement);
             self.dropped_parts(catalog, statement);
-            self.uncertain_schema_change(catalog, statement);
         }
         // A constraint added NOT VALID inside an open transaction keeps its
         // ADD CONSTRAINT lock until that transaction ends.
@@ -3472,24 +3463,6 @@ impl MigrationObserver for MigrationLinter<'_> {
 }
 
 impl MigrationLinter<'_> {
-    /// `uncertain_schema_change`: the statement left the catalog uncertain,
-    /// or more uncertain than it found it.
-    fn uncertain_schema_change(&mut self, catalog: &PgCatalog, statement: &MigrationStatement<'_>) {
-        let added =
-            uncertain_schema_change::widened(&self.before_uncertainty, &catalog.lint_uncertainty());
-        if added.is_empty() {
-            return;
-        }
-        let path = std::path::Path::new(&self.files[self.current].path);
-        let name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(&self.files[self.current].path)
-            .to_owned();
-        let raw = uncertain_schema_change::finding(statement.node, &added, &name);
-        self.report(Rule::UncertainSchemaChange, self.current_span.clone(), raw);
-    }
-
     fn creator(&self) -> Creator {
         Creator {
             file: self.current,
@@ -8563,7 +8536,11 @@ mod tests {
         );
     }
 
-    // ── uncertain_schema_change ────────────────────────────────────────────
+    // ── Code the analyzer can't follow ───────────────────────────────────
+    //
+    // A statement running code whose effect on what typedpg reads can't be
+    // followed fails the migration (the analyzer's error, as `sql!`'s),
+    // whatever the lint mode: there is no warning to suppress.
 
     const GROUPS_INIT: &str = "CREATE TABLE machines (db_role text);
         CREATE ROLE old_group NOLOGIN;
@@ -8596,69 +8573,51 @@ END
 $$;
 ";
 
-    fn groups(lint_mode: MigrationLint, sql: &str) -> Vec<MigrationFinding> {
-        let findings = lint(
-            &[
-                ("migrations/0001_init.sql", GROUPS_INIT, MigrationLint::All),
-                ("migrations/0002_groups.sql", sql, lint_mode),
-            ],
-            true,
-            &LintOptions::default(),
+    /// Lint `sql` as `migrations/0002_groups.sql` on top of
+    /// [`GROUPS_INIT`], expecting the migration to fail: the failure's
+    /// message, as `lint_migrations` reports it. `code` is how the error
+    /// names the code, `what` what it may do.
+    #[track_caller]
+    fn groups_fail(sql: &str, lint_mode: MigrationLint, code: &str, what: &str) -> String {
+        let files: Vec<MigrationFile> = [
+            ("migrations/0001_init.sql", GROUPS_INIT, MigrationLint::All),
+            ("migrations/0002_groups.sql", sql, lint_mode),
+        ]
+        .into_iter()
+        .map(|(path, sql, lint)| MigrationFile {
+            path: path.to_owned(),
+            sql: sql.to_owned(),
+            lint,
+        })
+        .collect();
+        let Err(err) = lint_migrations(&files, true, &LintOptions::default()) else {
+            panic!("the migration must fail: {sql}");
+        };
+        let err = err.to_string();
+        assert!(
+            err.starts_with(&format!(
+                "typedpg can't follow what {code} does to the schema: {what}. Rewrite it as \
+                 plain statements typedpg can follow; if this migration has already run, \
+                 rewrite it equivalently and record it without running it: `cargo typedpg \
+                 migrate accept 0002_groups` (`npx typedpg migrate accept 0002_groups`)"
+            )),
+            "{err}"
         );
-        only(&findings, Rule::UncertainSchemaChange)
+        err
+    }
+
+    const PRIVILEGES: &str = "it may grant or revoke privileges";
+
+    #[test]
+    fn a_do_block_that_may_grant_privileges_fails_the_lint() {
+        // The first block of issue #329 copies privileges in a loop over
+        // the catalog: the statement fails, naming what it may do.
+        groups_fail(GROUPS, MigrationLint::All, "this DO block", PRIVILEGES);
     }
 
     #[test]
-    fn uncertain_schema_change_reports_what_each_do_block_may_have_changed() {
-        let found = groups(MigrationLint::All, GROUPS);
-        assert_eq!(found.len(), 2, "{found:#?}");
-        let text = |i: usize| &GROUPS[found[i].finding.span.clone()];
-        assert!(text(0).starts_with("DO $$") && text(0).contains("GRANT %s ON %s"));
-        assert!(text(1).starts_with("DO $$") && text(1).contains("GRANT new_group TO %I"));
-        assert_eq!(found[0].file, 1);
-        assert_eq!(found[0].finding.severity, Severity::Warning);
-        assert_eq!(
-            found[0].finding.message,
-            "typedpg can't follow what this DO block does: new_group may have been granted \
-             privileges; from here on role checks (`roles`, `sql!(role = …)`) assume the most \
-             permissive outcome, so they no longer catch a missing grant or membership of \
-             these roles"
-        );
-        assert_eq!(
-            found[0].finding.help.as_deref(),
-            Some(
-                "rewrite it as plain statements typedpg can follow: grant the privileges \
-                 explicitly (`GRANT … ON ALL TABLES IN SCHEMA … TO new_group`, or one `GRANT … \
-                 ON <table> TO new_group` per table) instead of building them in a loop. If \
-                 this migration has already run, edit the file to the equivalent statements and record it without running it: \
-                 `cargo typedpg migrate accept 0002_groups` (`npx typedpg migrate accept \
-                 0002_groups`)"
-            )
-        );
-        assert_eq!(
-            found[1].finding.message,
-            "typedpg can't follow what this DO block does: any role may have been made a \
-             member of new_group; from here on role checks (`roles`, `sql!(role = …)`) assume \
-             the most permissive outcome, so they no longer catch a missing grant or \
-             membership of these roles"
-        );
-        assert_eq!(
-            found[1].finding.help.as_deref(),
-            Some(
-                "rewrite it as plain statements typedpg can follow: name the members (`GRANT \
-                 new_group TO role_a, role_b`) instead of granting to roles read from a table. \
-                 If this migration has already run, edit the file to the equivalent \
-                 statements and record it without running it: `cargo typedpg migrate accept \
-                 0002_groups` (`npx typedpg migrate accept 0002_groups`)"
-            )
-        );
-    }
-
-    #[test]
-    fn uncertain_schema_change_ignores_code_the_analyzer_follows() {
-        let found = groups(
-            MigrationLint::All,
-            "CREATE ROLE new_group NOLOGIN;
+    fn code_the_analyzer_follows_lints() {
+        let sql = "CREATE ROLE new_group NOLOGIN;
              DO $$
              BEGIN
                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'reader') THEN
@@ -8679,45 +8638,49 @@ $$;
                  EXECUTE format('GRANT INSERT ON %I TO new_group', 'machines');
                END LOOP;
              END
-             $$;",
+             $$;";
+        // No failure: every statement's effect is followed exactly.
+        let findings = lint(
+            &[
+                ("migrations/0001_init.sql", GROUPS_INIT, MigrationLint::All),
+                ("migrations/0002_groups.sql", sql, MigrationLint::All),
+            ],
+            true,
+            &LintOptions::default(),
         );
-        assert!(found.is_empty(), "{found:#?}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| !f.finding.message.contains("can't follow")),
+            "{findings:#?}"
+        );
     }
 
     #[test]
-    fn uncertain_schema_change_is_suppressed_by_an_allow_comment() {
+    fn an_allow_comment_does_not_suppress_unfollowable_code() {
+        // An allow comment suppresses a lint finding, not a migration the
+        // analyzer cannot apply.
         let sql = GROUPS.replacen(
             "DO $$",
-            "-- typedpg-lint: allow(uncertain_schema_change)\nDO $$",
+            "-- typedpg-lint: allow(create_index_blocking)\nDO $$",
             1,
         );
-        let found = groups(MigrationLint::All, &sql);
-        assert_eq!(found.len(), 1, "{found:#?}");
-        assert!(sql[found[0].finding.span.clone()].contains("GRANT new_group TO %I"));
+        groups_fail(&sql, MigrationLint::All, "this DO block", PRIVILEGES);
     }
 
     #[test]
-    fn uncertain_schema_change_skips_deployed_migrations() {
-        // Unchanged since `--previous-deployment`: schema-only.
-        assert!(groups(MigrationLint::SchemaOnly, GROUPS).is_empty());
-        // `extra_migrations`.
-        assert!(groups(MigrationLint::None, GROUPS).is_empty());
+    fn unfollowable_code_fails_even_in_deployed_migrations() {
+        // Schema-only (unchanged since `--previous-deployment`) and
+        // skipped files are still applied to build the schema: code whose
+        // effect can't be followed fails there too.
+        for mode in [MigrationLint::SchemaOnly, MigrationLint::None] {
+            groups_fail(GROUPS, mode, "this DO block", PRIVILEGES);
+        }
     }
 
     #[test]
-    fn uncertain_schema_change_reports_only_what_a_statement_adds() {
-        // The second block repeats the first: nothing new is uncertain.
-        let block = GROUPS.split_inclusive("$$;").next().unwrap();
-        let repeated = block.trim_start_matches("CREATE ROLE new_group NOLOGIN;");
-        let found = groups(MigrationLint::All, &format!("{block}\n{repeated}"));
-        assert_eq!(found.len(), 1, "{found:#?}");
-    }
-
-    #[test]
-    fn uncertain_schema_change_reports_a_function_a_select_calls() {
-        let found = groups(
-            MigrationLint::All,
-            "CREATE ROLE app NOLOGIN;
+    fn a_function_a_select_calls_fails_the_lint() {
+        let sql = "CREATE ROLE app NOLOGIN;
              CREATE FUNCTION grant_machines() RETURNS void LANGUAGE plpgsql AS $$
              DECLARE
                m record;
@@ -8727,15 +8690,12 @@ $$;
                END LOOP;
              END
              $$;
-             SELECT grant_machines();",
-        );
-        assert_eq!(found.len(), 1, "{found:#?}");
-        assert!(
-            found[0]
-                .finding
-                .message
-                .starts_with("typedpg can't follow what the code this statement runs does: "),
-            "{found:#?}"
+             SELECT grant_machines();";
+        groups_fail(
+            sql,
+            MigrationLint::All,
+            "the code this statement runs",
+            PRIVILEGES,
         );
     }
 
@@ -8784,12 +8744,11 @@ $$;
     }
 
     #[test]
-    fn uncertain_schema_change_reports_code_run_per_row_or_out_of_sight() {
+    fn code_run_per_row_or_out_of_sight_fails_the_lint() {
         // Each migration grants to `app` through code the analyzer doesn't
         // run: a function called per row, one performed in a loop over
         // rows, a SECURITY DEFINER one, a trigger a write fires, an event
-        // trigger a DDL statement fires. The statement running it is
-        // reported.
+        // trigger a DDL statement fires. The statement running it fails.
         const GRANT: &str = "EXECUTE format('GRANT SELECT ON %s TO app', 'machines');";
         let function = |options: &str| {
             format!(
@@ -8798,10 +8757,10 @@ $$;
                  AS $$ BEGIN {GRANT} END $$;"
             )
         };
-        let cases = [
+        let cases: Vec<(String, &str)> = vec![
             (
                 format!("{}\nSELECT grant_to(db_role) FROM machines;", function("")),
-                "SELECT grant_to(db_role) FROM machines",
+                "the code this statement runs",
             ),
             (
                 format!(
@@ -8814,14 +8773,14 @@ $$;
                      END $$;",
                     function("")
                 ),
-                "DO $$",
+                "this DO block",
             ),
             (
                 format!(
                     "{}\nSELECT grant_to('x');",
                     function("SECURITY DEFINER SET search_path = public")
                 ),
-                "SELECT grant_to('x')",
+                "the code this statement runs",
             ),
             (
                 format!(
@@ -8832,7 +8791,7 @@ $$;
                        FOR EACH ROW EXECUTE FUNCTION on_insert();
                      INSERT INTO machines VALUES ('reader');"
                 ),
-                "INSERT INTO machines VALUES ('reader')",
+                "the code this statement runs",
             ),
             (
                 format!(
@@ -8843,69 +8802,53 @@ $$;
                        EXECUTE FUNCTION on_ddl();
                      CREATE TABLE hits (id int);"
                 ),
-                "CREATE TABLE hits (id int)",
+                "the code this statement runs",
             ),
         ];
-        for (sql, statement) in &cases {
-            let found = groups(MigrationLint::All, sql);
-            assert_eq!(found.len(), 1, "{sql}: {found:#?}");
-            assert!(
-                sql[found[0].finding.span.clone()].starts_with(statement),
-                "{sql}: {found:#?}"
-            );
-            assert!(
-                found[0]
-                    .finding
-                    .message
-                    .contains(": app may have been granted privileges;"),
-                "{found:#?}"
-            );
+        for (sql, code) in &cases {
+            groups_fail(sql, MigrationLint::All, code, PRIVILEGES);
         }
     }
 
     #[test]
-    fn uncertain_schema_change_reports_code_a_statement_reaches_indirectly() {
+    fn code_a_statement_reaches_indirectly_fails_the_lint() {
         // An aggregate's transition function, a column default.
         const FUNCTION: &str = "CREATE ROLE app NOLOGIN;
             CREATE FUNCTION grant_to(n text) RETURNS text LANGUAGE plpgsql AS $$
             BEGIN EXECUTE format('GRANT SELECT ON machines TO %I', n); RETURN n; END $$;";
         let cases = [
-            (
-                format!(
-                    "{FUNCTION}
-                     CREATE FUNCTION sf(s text, n text) RETURNS text LANGUAGE sql
-                       AS $$ SELECT grant_to(n) $$;
-                     CREATE AGGREGATE agg(text) (sfunc = sf, stype = text);
-                     SELECT agg(db_role) FROM machines;"
-                ),
-                "SELECT agg(db_role) FROM machines",
+            format!(
+                "{FUNCTION}
+                 CREATE FUNCTION sf(s text, n text) RETURNS text LANGUAGE sql
+                   AS $$ SELECT grant_to(n) $$;
+                 CREATE AGGREGATE agg(text) (sfunc = sf, stype = text);
+                 SELECT agg(db_role) FROM machines;"
             ),
-            (
-                format!(
-                    "{FUNCTION}
-                     CREATE TABLE log (n text, d text DEFAULT grant_to('app'));
-                     INSERT INTO log (n) SELECT db_role FROM machines;"
-                ),
-                "INSERT INTO log (n) SELECT db_role FROM machines",
+            format!(
+                "{FUNCTION}
+                 CREATE TABLE log (n text, d text DEFAULT grant_to('app'));
+                 INSERT INTO log (n) SELECT db_role FROM machines;"
             ),
         ];
-        for (sql, statement) in &cases {
-            let found = groups(MigrationLint::All, sql);
-            assert_eq!(found.len(), 1, "{sql}: {found:#?}");
-            assert!(
-                sql[found[0].finding.span.clone()].starts_with(statement),
-                "{sql}: {found:#?}"
+        for sql in &cases {
+            groups_fail(
+                sql,
+                MigrationLint::All,
+                "the code this statement runs",
+                PRIVILEGES,
             );
         }
     }
 
     #[test]
-    fn uncertain_schema_change_ignores_benign_code_run_out_of_sight() {
+    fn benign_code_run_out_of_sight_lints_and_row_security_code_fails() {
         // A trigger refreshing a materialized view or truncating a staging
-        // table, `ON COMMIT DROP` temporary tables created per row, a DELETE
-        // trigger an INSERT doesn't fire: nothing reaches the role checks.
-        // An event trigger enabling row-level security reports only that.
-        let sql = "CREATE MATERIALIZED VIEW counts AS SELECT count(*) FROM machines;
+        // table, `ON COMMIT DROP` temporary tables created per row, a
+        // DELETE trigger an INSERT doesn't fire: nothing reaches what
+        // typedpg reads, and the migration lints. An event trigger
+        // enabling row-level security on every new table changes what
+        // role checks read: the statement creating the table fails.
+        const BENIGN: &str = "CREATE MATERIALIZED VIEW counts AS SELECT count(*) FROM machines;
              CREATE TABLE staging (id int);
              CREATE FUNCTION refresh() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN REFRESH MATERIALIZED VIEW counts; TRUNCATE staging; RETURN NULL; END $$;
@@ -8918,7 +8861,17 @@ $$;
              INSERT INTO machines VALUES ('reader');
              CREATE FUNCTION scratch(n text) RETURNS text LANGUAGE plpgsql AS $$
              BEGIN CREATE TEMP TABLE IF NOT EXISTS scratch (v text) ON COMMIT DROP; RETURN n; END $$;
-             UPDATE machines SET db_role = scratch(db_role);
+             UPDATE machines SET db_role = scratch(db_role);";
+        lint(
+            &[
+                ("migrations/0001_init.sql", GROUPS_INIT, MigrationLint::All),
+                ("migrations/0002_groups.sql", BENIGN, MigrationLint::All),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        let sql = format!(
+            "{BENIGN}
              CREATE FUNCTION enable_rls() RETURNS event_trigger LANGUAGE plpgsql AS $$
              DECLARE r record;
              BEGIN
@@ -8928,19 +8881,13 @@ $$;
                END LOOP;
              END $$;
              CREATE EVENT TRIGGER enable_rls ON ddl_command_end EXECUTE FUNCTION enable_rls();
-             CREATE TABLE hits (id int);";
-        let found = groups(MigrationLint::All, sql);
-        assert_eq!(found.len(), 1, "{found:#?}");
-        assert_eq!(
-            &sql[found[0].finding.span.clone()],
-            "CREATE TABLE hits (id int)"
+             CREATE TABLE hits (id int);"
         );
-        assert_eq!(
-            found[0].finding.message,
-            "typedpg can't follow what the code this statement runs does: row-level security \
-             may have been turned on or off for existing tables; from here on role checks take \
-             row-level security as off for the tables that existed then (they no longer report \
-             a query it would reject), and nullability inference as on"
+        groups_fail(
+            &sql,
+            MigrationLint::All,
+            "the code this statement runs",
+            "it may turn row-level security on or off",
         );
     }
 

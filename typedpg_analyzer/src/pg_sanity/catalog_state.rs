@@ -76,13 +76,11 @@
 //! rows lazily, the next time a DROP consults them, and none of them is
 //! read before.
 //!
-//! Uncertain state (`ddl::uncertain`): what code the analyzer couldn't
-//! follow may have changed is compared only as far as it is known — a
-//! routine it may have redefined for existing (not its definition, its
-//! parameter defaults or its `pg_depend` rows), a trigger it may have
-//! enabled or disabled but for its state, default privileges it may have
-//! altered but for their rows' dependencies; a catalog anything may have
-//! changed in ends the comparisons.
+//! Uncertain state (`ddl::uncertain`): code the analyzer couldn't follow
+//! that may change anything compared here fails its migration statement,
+//! which the mirror takes as expected (`pg_sanity_tainted`): the catalogs
+//! part there, and no comparison runs on a catalog either side only
+//! partly knows.
 //!
 //! Not compared: ACLs and owners (the privilege oracle compares them), and
 //! everything physical (relpages, relfilenode…), which the analyzer

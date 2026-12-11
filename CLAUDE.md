@@ -242,63 +242,66 @@ mapped to names; what is compared and what is deliberately normalized is
 listed there. `tests/catalog_oracle` feeds it migration corpora
 (`CATALOG_CORPUS`) and random DDL, and minimizes a divergence.
 
-**Uncertain state.** A `DO` block, procedure or PL/pgSQL function a migration's
-statement runs, whose effect depends on what the analyzer can't know (a
-loop over a table's rows, an `EXECUTE` of a computed string), records what
-it *may* have changed instead of running it
-(`typedpg_analyzer/src/ddl/uncertain.rs`, `ddl/symbolic.rs`) — as long as
-that is privileges and memberships possibly granted or revoked, roles,
-owners, default privileges, settings, trigger states (`ENABLE`/`DISABLE
-TRIGGER`), row-level security turned on or off, a materialized view
-refreshed, rows written or truncated (nothing), a temporary table created
-`ON COMMIT DROP` (nothing). What it may do to the schema's *structure* —
-relations, columns, types, indexes, partitions, routines, triggers, event
-triggers, rules, policies, extensions or schemas created, altered, renamed
-or dropped, a temporary table that outlives its transaction, a computed
-`role`, `session_authorization` or `search_path`, a statement of unknown
-kind — is not modelled: the migration statement running such code fails
-(`Uncertain::structural`, `ddl::structural_error`), naming the code and
-what it may do, with the advice to rewrite it as plain statements and, for
-a migration that already ran, to record the rewrite with `migrate accept`.
-Extension scripts the analyzer models are exempt. Narrow, non-structural
-statements don't fail: `SET CONSTRAINTS`, `ALTER TABLE … SET (…)` /
-`RESET (…)`, `ALTER SEQUENCE … RESTART`,
-`REPACK` without an index, `REINDEX`, `DROP TABLE IF EXISTS pg_temp.…` of a table
-the catalog lacks. A temporary table created `ON COMMIT DROP` out of sight
-matters until its transaction ends: a later statement of the transaction
-naming a relation (by a name it may have) without a schema fails too.
-What users hit: PostGIS `AddGeometryColumn(…)` or
+**Uncertain state.** A `DO` block, procedure or PL/pgSQL function a
+migration's statement runs, whose effect depends on what the analyzer
+can't know (a loop over a table's rows, an `EXECUTE` of a computed
+string, a condition it can't decide), is not run: what it may do is
+classified statement by statement (`typedpg_analyzer/src/ddl/uncertain.rs`,
+`ddl/symbolic.rs`, `ddl/calls.rs`). Anything that changes what later
+analysis reads fails the migration statement that runs it
+(`Uncertain::unfollowable`, `ddl::structural_error`): the schema's
+*structure* (relations, columns, types, indexes, partitions, routines,
+triggers, event triggers, rules, policies, extensions or schemas created,
+altered, renamed or dropped, a temporary table that outlives its
+transaction), routines redefined, privileges and memberships granted or
+revoked (including to PUBLIC), roles created, altered, dropped or renamed
+or their attributes or settings, owners, default privileges, custom
+settings (`prefix.name` — `current_setting` of one in a body the analyzer
+follows is read from the catalog, so changing it out of sight would
+change those decisions), row-level security turned on or off, trigger
+states (`ENABLE`/`DISABLE TRIGGER`), a computed `role`,
+`session_authorization` or `search_path`, a statement of unknown kind,
+and a call to a C function that runs SQL given as text on another
+connection: the `dblink` family that takes a query (`dblink`,
+`dblink_exec`, `dblink_open`, `dblink_send_query` — the other `dblink*`
+functions take no query text, and read-only SPI built-ins like
+`query_to_xml` stay accepted). The error names the code and what it may
+do, with the advice to rewrite it as plain statements and, for a
+migration that already ran, to record the rewrite with `migrate accept`.
+There are no bounds to guess between: checks read the catalog as it
+certainly is, and within a statement that recorded such a change a
+failing nested statement's error becomes uncertain (the statement fails
+at its end either way). Extension scripts the analyzer models are
+exempt. One idiom is modeled exactly: `BEGIN CREATE ROLE x; EXCEPTION
+WHEN duplicate_object THEN …; END`, and `IF NOT EXISTS (SELECT FROM
+pg_roles WHERE rolname = 'x') THEN CREATE ROLE x …` — the catalog is
+authoritative for a literal role name (absent creates it, present runs
+the handler or skips the branch, certainly; a duplicate with no matching
+handler propagates). What changes nothing the analyzer reads stays
+accepted: rows written or truncated, a materialized view refreshed
+(recorded only so an unpopulated view stops being certainly empty), a
+temporary table created `ON COMMIT DROP` (with its same-transaction
+rule below), settings no analysis reads (`set_config` of a known
+non-custom one per row), and the narrow statements: `SET CONSTRAINTS`,
+`ALTER TABLE … SET (…)` / `RESET (…)`, `ALTER SEQUENCE … RESTART`,
+`REPACK` without an index, `REINDEX`, `DROP TABLE IF EXISTS pg_temp.…`
+of a table the catalog lacks. A temporary table created `ON COMMIT DROP`
+out of sight matters until its transaction ends: a later statement of
+the transaction naming a relation (by a name it may have) without a schema
+fails too. What users hit: PostGIS `AddGeometryColumn(…)` or
 `postgis_extensions_upgrade()` called from a migration, `pgmq.create`
-called per row, a temporary table that outlives its transaction, an event
-trigger that creates objects on every new table (from it on, every DDL
-statement fails). Known gap: C functions that run SQL (`dblink_exec`)
-are taken to change nothing.
-Each change is stamped with when it ran (the next OID and role id): a grant,
-membership or owner change reaches only the objects and roles that existed
-then. The exceptions reach later ones too: default privileges and a role
-that may be a superuser (later objects), a grant that may be to PUBLIC
-(later roles), an object that takes its owner from one whose owner may
-differ (an index, a serial column's sequence), and a role an uncertain
-`CREATE ROLE` may have created first. A later certain `REVOKE` settles what
-the uncertain grant recorded under the same grantor (both made as a
-superuser, to a named role); a `GRANT` settles nothing, since the uncertain
-grant of another grantor may outlive it. A name that holds an unknown part
-anywhere — even inside quotes (`'"' || r.name || '"'`) — may be any name.
-User code a statement runs without the analyzer running it — a routine
-called per row (`SELECT f(x) FROM t`), in a PL/pgSQL expression or
-`PERFORM` it can't follow, a `SECURITY DEFINER` or `SET` routine, a trigger
-a write fires (for its events; a view's base table's, the foreign keys'
-cascades, rules), an event trigger a DDL statement fires, and what a
-query's analysis finds it runs (defaults, constraints, operators, casts,
-views, policies, aggregates' support functions) — is classified the same
-way (`ddl/calls.rs`): every statement of it may run.
-An owner that may differ makes checks made as the owner pass (they
-run as a superuser), and makes any role a possible owner (sequence
-ownership, row-level security).
-Nothing reported afterwards may depend on it: privilege checks read the
-catalog's upper bound, and a role statement that may fail only because of
-it becomes uncertain itself. The oracles compare everything still known and
-accept PG's state wherever it lies between the bounds.
+called per row, a `GRANT` loop over `pg_roles`, a temporary table that
+outlives its transaction, an event trigger that creates objects on every
+new table (from it on, every DDL statement fails). User code a statement
+runs without the analyzer running it — a routine called per row, in a
+PL/pgSQL expression or `PERFORM` it can't follow, a `SECURITY DEFINER`
+or `SET` routine, a trigger a write fires (for its events; a view's base
+table's, the foreign keys' cascades, rules), an event trigger a DDL
+statement fires, and what a query's analysis finds it runs (defaults,
+constraints, operators, casts, views, policies, aggregates' support
+functions) — is classified the same way (`ddl/calls.rs`): every statement
+of it may run, and the statement fails if any of them may change what
+the analyzer reads.
 
 **Nullability soundness.** Describe says nothing about nullability, so the
 mirror also *executes* every accepted query, in a rolled-back transaction,
@@ -392,10 +395,10 @@ expression that fails every time it is evaluated — a multidimensional
 `ARRAY[ARRAY[a], NULL]` whose sub-arrays can never agree in dimensions — is
 rejected even where no row reaches it.
 
-Another deliberate exception: a migration statement running code that may
-change the schema's structure out of the analyzer's sight fails (see
-"Uncertain state" above), although PG runs it. The mirror takes that error
-as expected: it stops comparing for that catalog (`pg_sanity_tainted`),
+Another deliberate exception: a migration statement running code whose
+effect on what typedpg reads can't be followed fails (see "Uncertain
+state" above), although PG runs it. The mirror takes that error as
+expected: it stops comparing for that catalog (`pg_sanity_tainted`),
 the two catalogs parting there.
 
 When a query has **multiple simultaneous errors**, we deliberately do **not**

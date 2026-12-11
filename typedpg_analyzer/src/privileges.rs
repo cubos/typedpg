@@ -3192,28 +3192,23 @@ fn merge_covered_outputs(covered: &mut Option<HashSet<usize>>, needed: &Option<H
 }
 
 impl PgCatalog {
-    /// Whether an uncertain change may have given `object` another owner
-    /// than the catalog records, at the bound privilege checks read (see
-    /// [`crate::ddl::uncertain`]): at the upper bound its owner may be any
-    /// role.
-    fn owner_uncertain(&self, object: AclObject) -> bool {
-        let uncertain = &self.roles.uncertain;
-        crate::ddl::uncertain::bound() == crate::ddl::uncertain::Bound::Upper
-            && (uncertain.catalog || uncertain.owner_may_differ(object.oid().get()))
-    }
-
     /// Whether `who` has the privileges of `object`'s owner
-    /// (`object_ownercheck`): also whenever its owner is uncertain (see
-    /// [`Self::owner_uncertain`]).
+    /// (`object_ownercheck`). Within a migration statement recording a
+    /// change the analyzer couldn't follow (see
+    /// [`crate::ddl::uncertain`]), any role may own the object: the
+    /// statement fails at its end either way.
     fn may_own(&self, who: RoleId, object: AclObject) -> bool {
-        self.owner_uncertain(object) || self.roles.has_privs_of_role(who, self.owner_of(object))
+        let _ = object;
+        self.roles.uncertain.owners
+            || self.roles.uncertain.catalog
+            || self.roles.has_privs_of_role(who, self.owner_of(object))
     }
 
-    /// The role checks made as `object`'s owner run as: its owner — a
-    /// superuser when its owner is uncertain (see
-    /// [`Self::owner_uncertain`]), which passes whatever the owner may pass.
+    /// The role checks made as `object`'s owner run as: its owner — the
+    /// bootstrap superuser, which passes whatever the owner may pass,
+    /// while the statement records an owner change it couldn't follow.
     fn acting_owner(&self, object: AclObject) -> RoleId {
-        if self.owner_uncertain(object) {
+        if self.roles.uncertain.owners || self.roles.uncertain.catalog {
             self.roles.bootstrap
         } else {
             self.owner_of(object)
@@ -6369,14 +6364,15 @@ impl PgCatalog {
     /// `row_security` off makes PG raise where this returns true
     /// ([`Self::check_row_security`]).
     fn row_security_applies(&self, relid: PgClassOid, who: RoleId) -> bool {
-        // Code the analyzer couldn't follow may have turned it on or off:
-        // off at the upper bound, on (and forced) at the lower one.
-        let may_differ = self.roles.uncertain.row_security_may_differ(relid.get());
-        let upper = crate::ddl::uncertain::bound() == crate::ddl::uncertain::Bound::Upper;
-        if may_differ && upper {
+        // Within a statement recording a change the analyzer couldn't
+        // follow (see [`crate::ddl::uncertain`]), row security may have
+        // been turned off: the most permissive reading, and the statement
+        // fails at its end either way.
+        let uncertain = &self.roles.uncertain;
+        if uncertain.row_security || uncertain.catalog {
             return false;
         }
-        if !self.row_security.contains(&relid) && !may_differ {
+        if !self.row_security.contains(&relid) {
             return false;
         }
         if self
@@ -6386,20 +6382,15 @@ impl PgCatalog {
         {
             return false;
         }
-        // A role whose attributes an uncertain change may have changed may
-        // be a superuser or BYPASSRLS now.
-        if crate::ddl::uncertain::bound() == crate::ddl::uncertain::Bound::Upper
-            && (self.roles.uncertain.catalog
-                || self.roles.uncertain.roles.covers(self.roles.role_ref(who)))
-        {
+        // A role a recorded change may have altered may be a superuser or
+        // BYPASSRLS now (within the statement: see above).
+        if uncertain.roles {
             return false;
         }
         // object_ownercheck: a role holding the owner's privileges is the
-        // owner here — as any role may be, once an uncertain change may
-        // have given the table another owner.
+        // owner here.
         !(self.may_own(who, AclObject::Relation(relid))
-            && !self.force_row_security.contains(&relid)
-            && !may_differ)
+            && !self.force_row_security.contains(&relid))
     }
 
     /// Whether materialized view `relid` is certainly unpopulated (created
@@ -6415,8 +6406,8 @@ impl PgCatalog {
     /// turned it on. What hides rows from a role (nullability and
     /// cardinality reasoning) reads this.
     pub(crate) fn may_have_row_security(&self, relid: &PgClassOid) -> bool {
-        self.row_security.contains(relid)
-            || self.roles.uncertain.row_security_may_differ(relid.get())
+        let uncertain = &self.roles.uncertain;
+        self.row_security.contains(relid) || uncertain.row_security || uncertain.catalog
     }
 
     /// Whether row-level security denies role `role` every row of relation
@@ -6691,8 +6682,7 @@ impl PgCatalog {
         if !ctx.row_security {
             // The hint is for the owner, when it certainly is.
             let object = AclObject::Relation(rel.relid);
-            let owner = !self.owner_uncertain(object)
-                && self.roles.has_privs_of_role(who, self.owner_of(object));
+            let owner = self.roles.has_privs_of_role(who, self.owner_of(object));
             return Err(crate::pgmsg::row_security_off(&class.relname, owner).finalize_implicit());
         }
         // DoCopy: check_enable_rls said RLS_ENABLED for a COPY FROM target.

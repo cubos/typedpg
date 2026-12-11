@@ -291,10 +291,10 @@ fn apply_migration_here(
             };
             observer.before(db, &statement);
             // Once code the analyzer couldn't follow may have changed
-            // privileges, roles or owners (see `uncertain`), a role
+            // anything later analysis reads (see `uncertain`), a
             // statement's failure is no longer certain: its effect becomes
-            // uncertain too.
-            let structural_before = db.roles.uncertain.structural().is_some();
+            // uncertain too, and the statement fails at its end.
+            let structural_before = db.roles.uncertain.unfollowable().is_some();
             // A relation it names without a schema may be a temporary table
             // code the analyzer couldn't follow created earlier in the
             // transaction.
@@ -306,7 +306,7 @@ fn apply_migration_here(
                 tx.abort(db);
                 return Err(e);
             }
-            let uncertain_start = (db.roles.uncertain.may_fail_on(stmt)
+            let uncertain_start = (db.roles.uncertain.unfollowable().is_some()
                 && !matches!(stmt, ast::Node::TransactionStmt(_)))
             .then(|| db.snapshot());
             let result = {
@@ -327,11 +327,12 @@ fn apply_migration_here(
                 }
                 (result, _) => result,
             };
-            // What it may have done to the schema's structure out of the
-            // analyzer's sight is an error (see `Uncertain::structural`).
-            let result = result.and_then(|()| match db.roles.uncertain.structural() {
+            // What it may have done to anything later analysis reads, out
+            // of the analyzer's sight, is an error (see
+            // `Uncertain::unfollowable`).
+            let result = result.and_then(|()| match db.roles.uncertain.unfollowable() {
                 Some(what) if !structural_before && !permissions::in_extension_script() => {
-                    Err(structural_error(stmt, what))
+                    Err(structural_error(stmt, &what))
                 }
                 _ => Ok(()),
             });
@@ -405,9 +406,10 @@ fn temporary_table_error() -> DdlError {
 }
 
 /// The error of migration statement `stmt`, which runs code the analyzer
-/// couldn't follow that may change the schema's structure (`what`, see
-/// [`uncertain::Uncertain::structural`]): the analyzer models what the
-/// schema certainly is, and the code may have made it anything.
+/// couldn't follow that may change what later analysis reads (`what`, see
+/// [`uncertain::Uncertain::unfollowable`]): the analyzer models what the
+/// catalog certainly is, and the code may have made anything it reads
+/// different.
 fn structural_error(stmt: &ast::Node, what: &str) -> DdlError {
     let code = match stmt {
         ast::Node::DoStmt(_) => "this DO block",

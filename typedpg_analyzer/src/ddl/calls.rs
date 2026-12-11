@@ -26,7 +26,10 @@
 //!
 //! A body in a language the analyzer doesn't read may change anything, but
 //! for C and internal functions (extensions' and built-ins'), taken to
-//! change no catalog.
+//! change no catalog — unless the function runs SQL given as text on
+//! another connection (`SQL_RUNNING_C_FUNCTIONS`, the `dblink` family),
+//! which may change anything in this cluster's catalogs too: it changes
+//! everything, like a body the analyzer can't read.
 
 use std::cell::RefCell;
 
@@ -52,6 +55,34 @@ thread_local! {
 /// Every write event.
 const ANY_WRITE: i32 = TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE | TRIGGER_TYPE_DELETE;
 
+/// C functions that execute SQL given as text on another connection
+/// (contrib `dblink` 1.2, the bundled extension: `dblink(text, …)` and
+/// `dblink_exec(text, …)` run their query and return its result;
+/// `dblink_open(text, text, …)` declares a cursor for its query;
+/// `dblink_send_query(text, text)` sends its query for asynchronous
+/// execution). The other `dblink*` functions take no query text
+/// (`dblink_fetch`, `dblink_close` and `dblink_get_result` only continue
+/// work one of these started; `dblink_connect*`, `dblink_disconnect`,
+/// `dblink_cancel_query`, `dblink_build_sql_*`, `dblink_get_pkey`,
+/// `dblink_current_query`, `dblink_is_busy`, `dblink_get_connections`,
+/// `dblink_error_message`, `dblink_get_notify` and
+/// `dblink_fdw_validator` run no query the caller wrote), the bundled
+/// extensions' other C functions run none either, and PostgreSQL's own
+/// SPI-running built-ins (`query_to_xml` & co.) only run read-only
+/// queries: all of those change no catalog. A call of one of these —
+/// directly, or from code a migration runs — changes anything: the
+/// connection may be to this very database (roles live in the cluster).
+const SQL_RUNNING_C_FUNCTIONS: &[&str] =
+    &["dblink", "dblink_exec", "dblink_open", "dblink_send_query"];
+
+/// Whether routine `oid` is a C function that runs SQL given as text
+/// (see [`SQL_RUNNING_C_FUNCTIONS`]), by its name.
+fn runs_sql(interp: &PgCatalog, oid: PgProcOid) -> bool {
+    interp.pg_proc.get(&oid).is_some_and(|proc_| {
+        SQL_RUNNING_C_FUNCTIONS.contains(&proc_.proname.as_str()) && native(interp, oid)
+    })
+}
+
 /// What calling routine `oid` may change — any number of times, with any
 /// arguments — as a role that is certainly a superuser when `superuser`:
 /// into `found`. A `SECURITY DEFINER` body runs as its owner, and one with
@@ -64,6 +95,12 @@ pub(crate) fn routine_effects(
     superuser: bool,
     found: &mut Uncertain,
 ) {
+    // A C function that runs SQL given as text on another connection
+    // (`SQL_RUNNING_C_FUNCTIONS`) may change anything, built-in or not.
+    if runs_sql(interp, oid) {
+        found.catalog = true;
+        return;
+    }
     // Built-in routines change no catalog the analyzer models (but for
     // `set_config`, which the statements' classification reads).
     if oid.get() < interp.seed_oid_end {
@@ -114,6 +151,8 @@ pub(crate) fn routine_effects(
         if interp.roles.uncertain.routines && !native(interp, oid) {
             found.catalog = true;
         }
+        // A SQL-running C function whose body was forgotten was handled
+        // above (`runs_sql`).
         return;
     };
     let superuser = superuser && !body.security_definer && !interp.procs_with_config.contains(&oid);
@@ -149,6 +188,8 @@ pub(crate) fn routine_effects(
                 }
             }
         }
+        // SQL-running C functions were handled above; every other C or
+        // internal function changes no catalog.
         ("c" | "internal", _) => {}
         // PL/Python, PL/Perl and the like: code the analyzer can't read.
         _ => found.catalog = true,
@@ -361,7 +402,7 @@ fn named_effects(
     superuser: bool,
     found: &mut Uncertain,
 ) {
-    if schema == Some("pg_catalog") {
+    if schema == Some("pg_catalog") && !SQL_RUNNING_C_FUNCTIONS.contains(&name) {
         return;
     }
     // A part of a computed string the analyzer doesn't know: any routine.

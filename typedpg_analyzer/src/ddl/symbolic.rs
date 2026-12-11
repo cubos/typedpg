@@ -13,7 +13,7 @@
 
 use typedpg_pg_query::ast::{self, Node};
 
-use super::uncertain::{MaybeMemberships, MaybePrivileges, RoleScope, Uncertain};
+use super::uncertain::Uncertain;
 use crate::pg_catalog::PgCatalog;
 
 /// How many alternatives a value or an `EXECUTE`d string is followed with
@@ -411,6 +411,20 @@ fn eval_call(scope: &dyn Scope, call: &ast::FuncCall) -> Val {
             (_, Some(None)) => Val::known(None),
             _ => Val::any(),
         },
+        // `has_table_privilege` / `has_sequence_privilege` /
+        // `has_column_privilege` over constants, answered from the
+        // catalog (pgmq.create's `IF NOT has_column_privilege('pg_monitor',
+        // …) THEN GRANT …`): the catalog is authoritative while nothing
+        // it reads is recorded uncertain.
+        (Some("has_table_privilege"), [role, object, privilege]) => {
+            privilege_answer(scope, Some(role), object, None, privilege, false)
+        }
+        (Some("has_sequence_privilege"), [role, object, privilege]) => {
+            privilege_answer(scope, Some(role), object, None, privilege, true)
+        }
+        (Some("has_column_privilege"), [role, object, column, privilege]) => {
+            privilege_answer(scope, Some(role), object, Some(column), privilege, false)
+        }
         // A PL/pgSQL function the migrations created, run on a copy.
         _ if function_name(&call.funcname).is_none() || scope.catalog().is_some() => scope
             .catalog()
@@ -447,6 +461,92 @@ fn regclass(interp: &PgCatalog, text: &str) -> Val {
     } else {
         Val::known(None)
     }
+}
+
+/// `has_*_privilege(role, object[, column], privilege)` over constants,
+/// answered from the catalog: `Val::any` when the catalog is absent, the
+/// role or object isn't known, the privilege name isn't one (PG would
+/// error), or a recorded change may have altered what the answer reads.
+fn privilege_answer(
+    scope: &dyn Scope,
+    role: Option<&Val>,
+    object: &Val,
+    column: Option<&Val>,
+    privilege: &Val,
+    sequence: bool,
+) -> Val {
+    let text = |v: &Val| -> Option<String> { v.as_known().cloned().flatten() };
+    let (Some(interp), Some(role), Some(object), Some(privilege_name)) = (
+        scope.catalog(),
+        role.and_then(text),
+        text(object),
+        text(privilege),
+    ) else {
+        return Val::any();
+    };
+    let uncertain = &interp.roles.uncertain;
+    if uncertain.catalog
+        || uncertain.privileges
+        || uncertain.memberships
+        || uncertain.roles
+        || uncertain.owners
+        || uncertain.default_acls
+        || interp.roles.id(&role).is_none()
+    {
+        return Val::any();
+    }
+    let Some(relid) = relation_oid(interp, &object) else {
+        return Val::any();
+    };
+    let privilege = match privilege_name.to_ascii_lowercase().as_str() {
+        "select" => crate::ddl::acl::Privilege::Select,
+        "insert" => crate::ddl::acl::Privilege::Insert,
+        "update" => crate::ddl::acl::Privilege::Update,
+        "delete" => crate::ddl::acl::Privilege::Delete,
+        "truncate" => crate::ddl::acl::Privilege::Truncate,
+        "references" => crate::ddl::acl::Privilege::References,
+        "trigger" => crate::ddl::acl::Privilege::Trigger,
+        "execute" => crate::ddl::acl::Privilege::Execute,
+        "usage" => crate::ddl::acl::Privilege::Usage,
+        "create" => crate::ddl::acl::Privilege::Create,
+        "maintain" => crate::ddl::acl::Privilege::Maintain,
+        _ => return Val::any(),
+    };
+    let answer = match column {
+        Some(column) => {
+            let Some(column) = text(column) else {
+                return Val::any();
+            };
+            let Some(attnum) = interp
+                .attributes_of(relid)
+                .iter()
+                .find(|a| a.attname == column)
+                .map(|a| a.attnum)
+            else {
+                return Val::any();
+            };
+            interp.has_column_privilege(&role, relid, attnum, privilege)
+        }
+        None if sequence => interp.has_sequence_privilege(&role, relid, privilege),
+        None => interp.has_table_privilege(&role, relid, privilege),
+    };
+    Val::known(Some(if answer { "t" } else { "f" }.to_owned()))
+}
+
+/// The relation `text` names (a qualified name, or an OID as text), when
+/// the catalog holds it.
+fn relation_oid(interp: &PgCatalog, text: &str) -> Option<crate::oid::PgClassOid> {
+    if let Ok(oid) = text.trim().parse::<std::num::NonZeroU32>() {
+        let oid = crate::oid::PgClassOid::from(oid);
+        return interp.pg_class.get(&oid).map(|c| c.oid);
+    }
+    let name = typedpg_core::QualifiedName::parse_in_schema(text, "").ok()?;
+    let class = if name.schema.is_empty() {
+        interp.resolve_table(None, &name.name)
+    } else {
+        interp.resolve_table(Some(&name.schema), &name.name)
+    };
+    class.map(|c| c.oid)
 }
 
 /// `format(format, args...)` (varlena.c `text_format`): `%s`, `%I`, `%L`
@@ -893,7 +993,7 @@ fn catalog_exists(scope: &dyn Scope, interp: &PgCatalog, select: &ast::SelectStm
                 return None;
             }
             let name = value_of(column)?;
-            if uncertain.roles.contains(name) {
+            if uncertain.roles {
                 return None;
             }
             Some(if rv.relname == "pg_user" {
@@ -1037,35 +1137,6 @@ pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Un
     }
 }
 
-/// The roles a role list names; a name standing for an unknown part, or
-/// `PUBLIC`, `CURRENT_ROLE` and the like, is any role.
-fn role_scope(specs: &[Option<Node>], scope: &mut RoleScope) {
-    for spec in specs {
-        match spec.as_ref() {
-            Some(Node::RoleSpec(r)) => role_spec(r, scope),
-            _ => scope.add_all(),
-        }
-    }
-}
-
-fn role_spec(spec: &ast::RoleSpec, scope: &mut RoleScope) {
-    if spec.roletype == ast::RoleSpecType::RolespecCstring && !is_unknown_part(&spec.rolename) {
-        scope.add(&spec.rolename);
-    } else {
-        scope.add_all();
-    }
-}
-
-fn named(name: &str) -> RoleScope {
-    let mut scope = RoleScope::default();
-    if is_unknown_part(name) {
-        scope.add_all();
-    } else {
-        scope.add(name);
-    }
-    scope
-}
-
 /// Whether the role statements run as now is certainly a superuser: a
 /// `GRANT` it makes is recorded as made by the object's owner, and one of
 /// a role membership as made by the bootstrap superuser
@@ -1081,7 +1152,7 @@ pub(crate) fn acts_as_superuser(interp: &PgCatalog) -> bool {
     };
     roles
         .id(name)
-        .is_some_and(|id| roles.is_superuser(id) && !uncertain.roles.covers(roles.role_ref(id)))
+        .is_some_and(|id| roles.is_superuser(id) && !uncertain.roles)
 }
 
 /// What SQL `sql`, run by code the analyzer couldn't follow, may change
@@ -1145,111 +1216,27 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
                 s.name.as_str(),
                 "search_path" | "role" | "session_authorization"
             ) && !s.name.is_empty() => {}
-        Node::GrantStmt(g) => {
-            let mut grantees = RoleScope::default();
-            role_scope(&g.grantees, &mut grantees);
-            if g.is_grant {
-                // On the objects that exist: a GRANT creates none.
-                let by_owner = superuser && g.grantor.is_none();
-                let public = grantees.all;
-                gain(uncertain, grantees, false, by_owner, public);
-            } else if g.behavior == ast::DropBehavior::DropCascade {
-                // A cascade takes what the grantees granted on, from anyone:
-                // PUBLIC's grants too.
-                lose(uncertain, RoleScope::every(), false, true);
-            } else {
-                let public = grantees.all;
-                lose(uncertain, grantees, false, public);
-            }
-        }
-        Node::GrantRoleStmt(g) => {
-            let mut granted = RoleScope::default();
-            for role in &g.granted_roles {
-                match role.as_ref() {
-                    Some(Node::AccessPriv(p)) => granted.merge(&named(&p.priv_name)),
-                    _ => granted.add_all(),
-                }
-            }
-            let mut members = RoleScope::default();
-            role_scope(&g.grantee_roles, &mut members);
-            if g.is_grant {
-                let by_bootstrap = superuser && g.grantor.is_none();
-                gain_memberships(uncertain, granted, members, by_bootstrap);
-            } else if g.behavior == ast::DropBehavior::DropCascade {
-                lose_memberships(uncertain, granted, RoleScope::every());
-            } else {
-                lose_memberships(uncertain, granted, members);
-            }
-        }
+        // Privileges are read by every role check afterwards.
+        Node::GrantStmt(_) => uncertain.privileges = true,
+        Node::GrantRoleStmt(_) => uncertain.memberships = true,
         Node::CreateRoleStmt(c) => {
-            let role = named(&c.role);
-            uncertain.roles.merge_scope(&role);
-            uncertain.created_roles.merge(&role);
+            uncertain.roles = true;
             for option in &c.options {
                 let Some(Node::DefElem(d)) = option.as_ref() else {
                     continue;
                 };
-                let mut others = RoleScope::default();
-                if let Some(Node::List(list)) = d.arg.as_ref() {
-                    role_scope(&list.items, &mut others);
-                } else {
-                    others.add_all();
-                }
-                // A superuser's are recorded as the bootstrap superuser's
-                // (`CreateRole`, like `check_role_grantor`).
-                match d.defname.as_str() {
-                    "addroleto" => gain_memberships(uncertain, others, role.clone(), superuser),
-                    "rolemembers" | "adminmembers" => {
-                        gain_memberships(uncertain, role.clone(), others, superuser);
-                    }
-                    _ => {}
+                if matches!(d.defname.as_str(), "addroleto" | "rolemembers" | "adminmembers") {
+                    uncertain.memberships = true;
                 }
             }
         }
-        Node::AlterRoleStmt(a) => {
-            // An attribute may make the role a superuser, or take that:
-            // what it may do reaches the objects created later too.
-            let mut role = RoleScope::default();
-            match a.role.as_deref() {
-                Some(spec) => role_spec(spec, &mut role),
-                None => role.add_all(),
-            }
-            uncertain.roles.merge_scope(&role);
-            gain(uncertain, role.clone(), true, false, false);
-            lose(uncertain, role, true, false);
-        }
-        Node::AlterRoleSetStmt(a) => {
-            let mut role = RoleScope::default();
-            match a.role.as_deref() {
-                Some(spec) => role_spec(spec, &mut role),
-                None => role.add_all(),
-            }
-            uncertain.roles.merge_scope(&role);
-        }
-        Node::DropRoleStmt(d) => {
-            let mut roles = RoleScope::default();
-            role_scope(&d.roles, &mut roles);
-            uncertain.roles.merge_scope(&roles);
-            lose(uncertain, roles.clone(), true, false);
-            lose_memberships(uncertain, roles.clone(), RoleScope::every());
-            lose_memberships(uncertain, RoleScope::every(), roles);
+        Node::AlterRoleStmt(_) | Node::AlterRoleSetStmt(_) | Node::DropRoleStmt(_) => {
+            uncertain.roles = true;
         }
         Node::RenameStmt(r) if r.rename_type == ast::ObjectType::ObjectRole => {
-            // The role's grants follow it to its new name — its default
-            // privileges too, which reach the objects created later.
-            let mut roles = named(&r.subname);
-            roles.merge(&named(&r.newname));
-            uncertain.roles.merge_scope(&roles);
-            // A role may now exist under the new name.
-            uncertain.created_roles.merge(&named(&r.newname));
-            gain(uncertain, roles.clone(), true, false, false);
-            lose(uncertain, roles.clone(), true, false);
-            gain_memberships(uncertain, roles.clone(), RoleScope::every(), false);
-            gain_memberships(uncertain, RoleScope::every(), roles.clone(), false);
-            lose_memberships(uncertain, roles.clone(), RoleScope::every());
-            lose_memberships(uncertain, RoleScope::every(), roles);
+            uncertain.roles = true;
         }
-        Node::AlterOwnerStmt(a) => owner_change(a.newowner.as_deref(), uncertain),
+        Node::AlterOwnerStmt(_) => uncertain.owners = true,
         Node::AlterTableStmt(a) if !a.cmds.is_empty() && a.cmds.iter().all(narrow_alter_table) => {
             for cmd in &a.cmds {
                 let Some(Node::AlterTableCmd(c)) = cmd else {
@@ -1257,7 +1244,7 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
                 };
                 match c.subtype {
                     ast::AlterTableType::AtChangeOwner => {
-                        owner_change(c.newowner.as_deref(), uncertain);
+                        uncertain.owners = true;
                     }
                     // Which triggers fire (not the foreign keys' own: `ALL`
                     // turns those off, which nullability inference reads).
@@ -1274,7 +1261,7 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
                     | ast::AlterTableType::AtResetRelOptions => {}
                     // Row-level security of the tables that exist.
                     _ => {
-                        uncertain.row_security = Some(super::uncertain::Stamp::default());
+                        uncertain.row_security = true;
                     }
                 }
             }
@@ -1305,18 +1292,8 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
         {
             temporary_table(c.into.as_ref().and_then(|i| i.rel.as_deref()), uncertain);
         }
-        Node::AlterDefaultPrivilegesStmt(a) => {
+        Node::AlterDefaultPrivilegesStmt(_) => {
             uncertain.default_acls = true;
-            // The objects created later get these privileges, or lose them
-            // — granted by their owners, who the defaults are for.
-            let mut grantees = RoleScope::default();
-            match a.action.as_deref() {
-                Some(g) => role_scope(&g.grantees, &mut grantees),
-                None => grantees.add_all(),
-            }
-            let public = grantees.all;
-            gain(uncertain, grantees.clone(), true, true, public);
-            lose(uncertain, grantees, true, public);
         }
         _ => uncertain.catalog = true,
     }
@@ -1325,7 +1302,9 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
 /// What call `f` may change when it is a `set_config` the analyzer
 /// doesn't follow (a non-constant one, one run per row): `role`,
 /// `session_authorization` or `search_path` — or a setting it can't tell —
-/// anything, as their `SET` would; any other setting, only the settings.
+/// anything, as their `SET` would; a custom setting (`prefix.name`, read
+/// through `current_setting` in a followed body), only the custom
+/// settings; any other setting, nothing the analyzer reads.
 pub(crate) fn set_config_effects(f: &ast::FuncCall, uncertain: &mut Uncertain) {
     if function_name(&f.funcname) != Some("set_config") {
         return;
@@ -1340,7 +1319,8 @@ pub(crate) fn set_config_effects(f: &ast::FuncCall, uncertain: &mut Uncertain) {
     match name.as_deref() {
         Some("role" | "session_authorization" | "search_path") | None => uncertain.catalog = true,
         Some(n) if is_unknown_part(n) => uncertain.catalog = true,
-        Some(_) => uncertain.settings = true,
+        Some(n) if super::session::CustomSettings::is_custom(n) => uncertain.settings = true,
+        Some(_) => {}
     }
 }
 
@@ -1417,98 +1397,6 @@ fn narrow_alter_table(cmd: &Option<Node>) -> bool {
     ))
 }
 
-/// `ALTER ... OWNER TO new_owner`: the new owner gains the object's
-/// privileges, its old owner — unknown here — loses them. Only an object
-/// that exists can change owners.
-fn owner_change(new_owner: Option<&ast::RoleSpec>, uncertain: &mut Uncertain) {
-    let mut owner = RoleScope::default();
-    match new_owner {
-        Some(spec) => role_spec(spec, &mut owner),
-        None => owner.add_all(),
-    }
-    gain(uncertain, owner, false, false, false);
-    lose(uncertain, RoleScope::every(), false, false);
-    uncertain.owners.add_all();
-}
-
-/// `grantees` may have been granted privileges: on the objects that exist,
-/// or on the ones created later too (`later_objects`); `by_owner`: see
-/// [`MaybePrivileges::by_owner`]; `public`: see [`MaybePrivileges::public`]
-/// (any grantee of a `GRANT` may be PUBLIC; an owner or a role an `ALTER
-/// ROLE` names never is).
-fn gain(
-    uncertain: &mut Uncertain,
-    grantees: RoleScope,
-    later_objects: bool,
-    by_owner: bool,
-    public: bool,
-) {
-    if grantees.is_empty() {
-        return;
-    }
-    let entry = MaybePrivileges {
-        later_objects,
-        by_owner,
-        public,
-        ..MaybePrivileges::new(grantees)
-    };
-    uncertain.merge(&Uncertain {
-        gained_privileges: vec![entry],
-        ..Uncertain::default()
-    });
-}
-
-/// `grantees` may have lost privileges (see [`gain`]); `public`: whether
-/// what PUBLIC holds may be lost — and so, once the loss may be rolled
-/// back ([`Uncertain::make_symmetric`]), held again by every role, the
-/// ones created later too.
-fn lose(uncertain: &mut Uncertain, grantees: RoleScope, later_objects: bool, public: bool) {
-    if grantees.is_empty() {
-        return;
-    }
-    let entry = MaybePrivileges {
-        later_objects,
-        public,
-        ..MaybePrivileges::new(grantees)
-    };
-    uncertain.merge(&Uncertain {
-        lost_privileges: vec![entry],
-        ..Uncertain::default()
-    });
-}
-
-/// `members` may have been made members of `roles`; `by_bootstrap`: see
-/// [`MaybeMemberships::by_bootstrap`].
-fn gain_memberships(
-    uncertain: &mut Uncertain,
-    roles: RoleScope,
-    members: RoleScope,
-    by_bootstrap: bool,
-) {
-    if roles.is_empty() || members.is_empty() {
-        return;
-    }
-    let entry = MaybeMemberships {
-        by_bootstrap,
-        ..MaybeMemberships::new(roles, members)
-    };
-    uncertain.merge(&Uncertain {
-        gained_memberships: vec![entry],
-        ..Uncertain::default()
-    });
-}
-
-/// `members` may no longer be members of `roles`.
-fn lose_memberships(uncertain: &mut Uncertain, roles: RoleScope, members: RoleScope) {
-    if roles.is_empty() || members.is_empty() {
-        return;
-    }
-    uncertain.merge(&Uncertain {
-        lost_memberships: vec![MaybeMemberships::new(roles, members)],
-        ..Uncertain::default()
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,14 +1460,7 @@ mod tests {
         );
         let mut found = Uncertain::default();
         classify_dynamic(&val, BOOTSTRAP, &mut found);
-        let [granted] = found.gained_privileges.as_slice() else {
-            panic!("one grant: {found:?}");
-        };
-        assert!(granted.grantees.contains("app"));
-        assert!(!granted.grantees.contains("other"));
-        // On the objects that exist, as their owners (a superuser ran it).
-        assert!(!granted.later_objects);
-        assert!(granted.by_owner);
+        assert!(found.privileges, "{found:?}");
         assert!(!found.catalog);
     }
 
@@ -1599,14 +1480,6 @@ mod tests {
         );
         let mut found = Uncertain::default();
         classify_dynamic(&val, BOOTSTRAP, &mut found);
-        let role = |id, name| super::super::uncertain::RoleRef {
-            id: super::super::roles::RoleId(id),
-            name,
-            created: false,
-        };
-        let anyone = role(9, "anyone");
-        assert!(found.membership_may_be_gained(role(1, "a"), anyone));
-        assert!(found.membership_may_be_gained(role(2, "b"), anyone));
-        assert!(!found.membership_may_be_gained(role(3, "c"), anyone));
+        assert!(found.memberships, "{found:?}");
     }
 }
