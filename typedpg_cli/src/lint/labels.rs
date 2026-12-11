@@ -23,14 +23,30 @@
 //! crate of the package (the library, the binaries) that compiles a
 //! deployed query, through `mod` declarations (`foo.rs`, `foo/mod.rs`,
 //! inline modules) and `use` imports, to the type; the `impl FromStr` for
-//! it is looked for in every module of that crate. Whatever the sources
-//! don't settle — a derived or macro-generated impl, a glob import or a
-//! macro where the type may come from, a `#[cfg]` on the type, the impl,
-//! an arm or the variant an arm returns — leaves the labels unknown, and
-//! the rule reports them saying so.
+//! it is looked for in every module of that crate.
+//!
+//! A path whose first segment is not `crate` may still name the type,
+//! when the deployed checkout also holds its crate: if it is the
+//! package's own library crate name (`db::Kind` inside package `db`, the
+//! `[lib] name` when set, else the package name), the rest of the path
+//! is resolved in that library crate; if it is a path dependency of the
+//! package (`colors::Color`, including one inherited from the workspace
+//! root's `[workspace.dependencies]`), the rest is resolved in that
+//! dependency's library crate, and the `impl FromStr` is looked for in
+//! that crate (the crate defining the type, as the orphan rule requires
+//! for an impl in another crate). Anything else — a registry or git
+//! dependency, an unknown first segment, a leading `::` — leaves the
+//! labels unknown, saying what is missing rather than that the type
+//! lacks a label. Whatever the sources don't settle — a derived or
+//! macro-generated impl, a glob import or a macro where the type may
+//! come from, a `#[cfg]` on the type, the impl, an arm or the variant an
+//! arm returns — likewise leaves the labels unknown, and the rule
+//! reports them saying so.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use proc_macro2::TokenTree;
 use syn::{Arm, Attribute, Expr, ImplItem, Item, ItemEnum, ItemImpl, Lit, Pat, Stmt, UseTree};
@@ -57,36 +73,169 @@ pub(crate) fn read_labels(
         .iter()
         .filter(|krate| krate.files.iter().any(|file| sites.contains(file)))
         .collect();
+    let resolver = LabelResolver {
+        compiling: &compiling,
+        package_dir: manifest_dir(manifest),
+        table: read_toml(manifest),
+        external: RefCell::new(HashMap::new()),
+    };
     paths
         .iter()
-        .map(|path| (path.clone(), labels_of(path, &compiling)))
+        .map(|path| (path.clone(), resolver.labels_of(path)))
         .collect()
 }
 
-/// [`read_labels`] for the type at `path`, in `crates`.
-fn labels_of(path: &str, crates: &[&Crate]) -> RustLabels {
-    let segments = match syn::parse_str::<syn::Path>(path) {
-        Ok(parsed)
-            if parsed.leading_colon.is_none()
-                && parsed
+/// Resolves `[types]` paths to the crates of the deployed checkout that
+/// define their types: the package's own crates for a `crate::` path,
+/// and one library crate — the package's, or a path dependency's — for a
+/// path naming that crate by its Rust name.
+struct LabelResolver<'a> {
+    /// The package's crates that compile a deployed query.
+    compiling: &'a [&'a Crate],
+    /// The linted package's directory and manifest, in the checkout.
+    package_dir: PathBuf,
+    table: toml::Table,
+    /// Library crates loaded for a non-`crate::` path, by the canonical
+    /// path of their root file.
+    external: RefCell<HashMap<PathBuf, Option<Rc<Crate>>>>,
+}
+
+impl LabelResolver<'_> {
+    /// [`read_labels`] for the type at `path`.
+    fn labels_of(&self, path: &str) -> RustLabels {
+        let segments = match syn::parse_str::<syn::Path>(path) {
+            Ok(parsed)
+                if parsed.leading_colon.is_none()
+                    && parsed
+                        .segments
+                        .iter()
+                        .all(|segment| segment.arguments.is_none()) =>
+            {
+                parsed
                     .segments
                     .iter()
-                    .all(|segment| segment.arguments.is_none()) =>
-        {
-            parsed
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect::<Vec<_>>()
+                    .map(|segment| segment.ident.to_string())
+                    .collect::<Vec<_>>()
+            }
+            _ => return RustLabels::Unreadable("it is not a plain path".to_owned()),
+        };
+        if segments.first().is_some_and(|first| first == "crate") {
+            return labels_in_crates(&segments, self.compiling);
         }
-        _ => return RustLabels::Unreadable("it is not a plain path".to_owned()),
-    };
-    if segments.first().is_none_or(|first| first != "crate") {
-        return RustLabels::Unreadable("`[types]` doesn't name it by a `crate::` path".to_owned());
+        self.labels_of_external(&segments)
     }
+
+    /// The labels of the type `segments` names in a library crate that is
+    /// not one of the package's compiling crates: its first segment is
+    /// that crate's Rust name (see [`LabelResolver::external_lib_root`]),
+    /// and the rest of the path is resolved there as a `crate::` path is.
+    fn labels_of_external(&self, segments: &[String]) -> RustLabels {
+        let first = &segments[0];
+        let root = match self.external_lib_root(first) {
+            Ok(root) => root,
+            Err(why) => return RustLabels::Unreadable(why),
+        };
+        let Some(krate) = self.lib_crate(&root) else {
+            return RustLabels::Unreadable(format!(
+                "`{first}`'s library crate is not in the deployed sources typedpg reads"
+            ));
+        };
+        let mut path = vec!["crate".to_owned()];
+        path.extend(segments[1..].iter().cloned());
+        match krate.resolve(&[], &path, 0) {
+            Resolved::Item(module, name) => match krate.parse_arms_of(&module, &name) {
+                Ok(arms) => RustLabels::Read(vec![arms]),
+                Err(why) => RustLabels::Unreadable(why),
+            },
+            Resolved::Absent | Resolved::Module(_) => RustLabels::Unreadable(
+                "it is not defined in the deployed sources typedpg reads".to_owned(),
+            ),
+            Resolved::Unknown(why) => RustLabels::Unreadable(why),
+        }
+    }
+
+    /// The library crate rooted at `root`, loaded once per root.
+    fn lib_crate(&self, root: &Path) -> Option<Rc<Crate>> {
+        let key = canonical(root);
+        if let Some(cached) = self.external.borrow().get(&key) {
+            return cached.clone();
+        }
+        let loaded = Crate::load(root).map(Rc::new);
+        self.external.borrow_mut().insert(key, loaded.clone());
+        loaded
+    }
+
+    /// The root file of the library crate named `first` in the deployed
+    /// checkout, or why there is none typedpg reads: the package's own
+    /// library (its `[lib] name`, else its package name), or the library
+    /// of a path dependency of the package. A registry or git dependency
+    /// and an unknown name are not read — their sources are not in the
+    /// checkout — and say so.
+    fn external_lib_root(&self, first: &str) -> Result<PathBuf, String> {
+        let not_path = || format!("`{first}` is not a path dependency of the package");
+        if lib_crate_name(&self.table).is_some_and(|name| name == first) {
+            return Ok(lib_root_in(&self.package_dir, &self.table));
+        }
+        let Some((key, entry)) = dependency_entry(&self.table, first) else {
+            return Err(not_path());
+        };
+        let Some(dep) = entry.as_table() else {
+            return Err(not_path());
+        };
+        if let Some(path) = dep.get("path").and_then(toml::Value::as_str) {
+            let manifest = self.package_dir.join(path).join("Cargo.toml");
+            return Ok(lib_root_of(&manifest));
+        }
+        if dep.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+            return Err(not_path());
+        }
+        let Some((root_dir, root_table)) = workspace_root(&self.package_dir) else {
+            return Err(format!(
+                "the workspace `Cargo.toml` declaring `{first}` is not found"
+            ));
+        };
+        // The dependency is inherited under its package name when the
+        // package renames it (`package = ...`), else under its own key.
+        let announced = dep.get("package").and_then(toml::Value::as_str);
+        let mut candidates = Vec::new();
+        if let Some(announced) = announced {
+            candidates.push(announced.to_owned());
+        }
+        if !candidates.contains(&key) {
+            candidates.push(key.clone());
+        }
+        let declared = root_table
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml::Value::as_table);
+        let inherited = candidates
+            .iter()
+            .find_map(|candidate| declared.and_then(|deps| deps.get(candidate)));
+        let Some(inherited) = inherited else {
+            return Err(format!(
+                "`{}` is not in `[workspace.dependencies]`",
+                candidates.first().unwrap_or(&key)
+            ));
+        };
+        // A path in `[workspace.dependencies]` is relative to the
+        // workspace root, not to the package inheriting it.
+        let Some(path) = inherited
+            .as_table()
+            .and_then(|dep| dep.get("path"))
+            .and_then(toml::Value::as_str)
+        else {
+            return Err(not_path());
+        };
+        Ok(lib_root_of(&root_dir.join(path).join("Cargo.toml")))
+    }
+}
+
+/// The labels `segments` (a `crate::` path) decodes in each of `crates`
+/// that has the type.
+fn labels_in_crates(segments: &[String], crates: &[&Crate]) -> RustLabels {
     let mut matches = Vec::new();
     for krate in crates {
-        match krate.resolve(&[], &segments, 0) {
+        match krate.resolve(&[], segments, 0) {
             Resolved::Item(module, name) => match krate.parse_arms_of(&module, &name) {
                 Ok(arms) => matches.push(arms),
                 Err(why) => return RustLabels::Unreadable(why),
@@ -105,18 +254,101 @@ fn labels_of(path: &str, crates: &[&Crate]) -> RustLabels {
     RustLabels::Read(matches)
 }
 
+/// The package's library crate name as Rust writes it: `[lib] name` when
+/// set, else the package name, with `-` as `_`.
+fn lib_crate_name(table: &toml::Table) -> Option<String> {
+    if let Some(name) = table
+        .get("lib")
+        .and_then(|lib| lib.get("name"))
+        .and_then(toml::Value::as_str)
+    {
+        return Some(name.replace('-', "_"));
+    }
+    table
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(|name| name.replace('-', "_"))
+}
+
+/// The dependency of a package named `rust_name` in Rust (its key, with
+/// `-` as `_`, renames included) from its `[dependencies]` and
+/// `[target.*.dependencies]`, with the key as written.
+fn dependency_entry<'t>(
+    table: &'t toml::Table,
+    rust_name: &str,
+) -> Option<(String, &'t toml::Value)> {
+    let mut declared: Vec<&toml::Table> = Vec::new();
+    if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
+        declared.push(deps);
+    }
+    if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+        declared.extend(
+            targets
+                .values()
+                .filter_map(|target| target.get("dependencies"))
+                .filter_map(toml::Value::as_table),
+        );
+    }
+    declared
+        .into_iter()
+        .flat_map(toml::Table::iter)
+        .find(|(key, _)| key.replace('-', "_") == rust_name)
+        .map(|(key, entry)| (key.clone(), entry))
+}
+
+/// The workspace root manifest found walking up from `from` to the
+/// `Cargo.toml` that has a `[workspace]`, with its directory.
+fn workspace_root(from: &Path) -> Option<(PathBuf, toml::Table)> {
+    for ancestor in from.ancestors() {
+        let manifest = ancestor.join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let table = read_toml(&manifest);
+        if table.contains_key("workspace") {
+            return Some((ancestor.to_path_buf(), table));
+        }
+    }
+    None
+}
+
+fn read_toml(path: &Path) -> toml::Table {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn manifest_dir(manifest: &Path) -> PathBuf {
+    match manifest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The library root of the package in `base`: `[lib] path` or
+/// `src/lib.rs`, as Cargo finds them.
+fn lib_root_in(base: &Path, table: &toml::Table) -> PathBuf {
+    table
+        .get("lib")
+        .and_then(|lib| lib.get("path"))
+        .and_then(toml::Value::as_str)
+        .map(|path| base.join(path))
+        .unwrap_or_else(|| base.join("src/lib.rs"))
+}
+
+/// [`lib_root_in`] for the package whose manifest is `manifest`.
+fn lib_root_of(manifest: &Path) -> PathBuf {
+    lib_root_in(&manifest_dir(manifest), &read_toml(manifest))
+}
+
 /// The root files of the package's library and binaries, as Cargo finds
 /// them: `[lib] path` or `src/lib.rs`; each `[[bin]] path`, `src/main.rs`,
 /// `src/bin/*.rs` and `src/bin/*/main.rs`.
 fn crate_roots(manifest: &Path) -> Vec<PathBuf> {
-    let base = match manifest.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let table: toml::Table = std::fs::read_to_string(manifest)
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default();
+    let base = manifest_dir(manifest);
+    let table = read_toml(manifest);
     let target_path = |target: &toml::Value| {
         target
             .get("path")
@@ -124,12 +356,7 @@ fn crate_roots(manifest: &Path) -> Vec<PathBuf> {
             .map(|path| base.join(path))
     };
     let mut roots = Vec::new();
-    roots.push(
-        table
-            .get("lib")
-            .and_then(target_path)
-            .unwrap_or_else(|| base.join("src/lib.rs")),
-    );
+    roots.push(lib_root_in(&base, &table));
     if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
         roots.extend(bins.iter().filter_map(target_path));
     }
