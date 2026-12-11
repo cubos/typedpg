@@ -33,6 +33,7 @@ native-tls = "0.2"
 chrono = "0.4"
 dotenvy = "0.15"
 tempfile = "3"
+toml = "1"
 
 [dev-dependencies]
 typedpg_test_support = { path = "../typedpg_test_support" }

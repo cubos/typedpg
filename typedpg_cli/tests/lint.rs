@@ -874,8 +874,11 @@ fn deployed_query_breakage_reports_what_the_deployed_code_trips_on() {
         "this migration breaks the deployed query at src/lib.rs:4 (HEAD): it no longer runs: \
          column \"email\" does not exist",
         "result column \"name\" may now be NULL",
-        "result column \"status\" may now be 'deleted', a label the deployed code's \
-         crate::Status does not have: decoding it fails",
+        // The deployed sources don't define `crate::Status`: what its
+        // `FromStr` decodes can't be read.
+        "result column \"status\" may now be 'deleted', a label typedpg could not tell the \
+         deployed code's crate::Status has (it is not defined in the deployed sources typedpg \
+         reads): decoding it may fail",
         "this migration breaks the deployed query at src/lib.rs:6 (HEAD): result column \"email\" \
          is gone",
         "migrations/0002_change.sql:4:1",
@@ -916,6 +919,330 @@ fn deployed_query_breakage_reports_what_the_deployed_code_trips_on() {
     assert!(
         stderr.contains("(1 unchanged from HEAD: statement rules skipped)"),
         "{stderr}"
+    );
+}
+
+/// The `deployed_query_breakage` findings of a crate whose deployed code
+/// maps `status` to `path`, with `files` (path, text) next to a
+/// `src/lib.rs` that reads `status` (`files` may add to it), and whose
+/// branch adds the label 'deleted'.
+fn new_label_findings(path: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("migrations")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"labels_fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             publish = false\n\n[workspace]\n\n[package.metadata.typedpg.database]\n\
+             migrations = \"./migrations\"\n\n[package.metadata.typedpg.types]\n\
+             status = \"{path}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("migrations/0001_init.sql"),
+        "CREATE TYPE status AS ENUM ('active', 'blocked');\n\
+         CREATE TABLE users (id integer PRIMARY KEY, status status NOT NULL);\n",
+    )
+    .unwrap();
+    let query = "\npub async fn statuses(pool: &typedpg::Pool) -> Result<(), typedpg::Error> {\n    \
+                 typedpg::sql!(pool, \"SELECT status FROM users WHERE id = 1\").fetch_all().await?;\n    \
+                 Ok(())\n}\n";
+    let mut lib = String::new();
+    for (file, text) in files {
+        if *file == "src/lib.rs" {
+            lib.push_str(text);
+            continue;
+        }
+        let file = root.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    lib.push_str(query);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), lib).unwrap();
+    git(root, &["init", "-q"]);
+    commit_all(root, "deployed");
+    std::fs::write(
+        root.join("migrations/0002_change.sql"),
+        "ALTER TYPE status ADD VALUE 'deleted';\n",
+    )
+    .unwrap();
+    // The branch's own code no longer has the type at all: only the
+    // deployed sources count.
+    std::fs::write(root.join("src/lib.rs"), "").unwrap();
+    let (_, stdout, stderr) = lint_crate(root, &["--previous-deployment", "HEAD"]);
+    assert!(!stdout.contains("failed"), "{stdout}\n{stderr}");
+    stdout
+        .lines()
+        .filter(|line| line.contains("[correctness/deployed_query_breakage]"))
+        .map(|line| {
+            line.split_once("(HEAD): ")
+                .map_or(line, |(_, message)| message)
+                .to_owned()
+        })
+        .collect()
+}
+
+/// A `FromStr` for `Status` matching `arms` (the deployed code's `crate::Status`).
+fn status_from_str(variants: &str, arms: &str) -> String {
+    format!(
+        "use std::str::FromStr;\n\n\
+         #[derive(Debug, Clone, Copy)]\npub enum Status {{\n{variants}\n}}\n\n\
+         impl FromStr for Status {{\n    type Err = String;\n\n    \
+         fn from_str(s: &str) -> Result<Self, Self::Err> {{\n        match s {{\n{arms}\n        \
+         }}\n    }}\n}}\n"
+    )
+}
+
+const MISSING: &str = "result column \"status\" may now be 'deleted', a label the deployed code's \
+                       crate::Status does not have: decoding it fails";
+
+fn unknown(why: &str) -> String {
+    format!(
+        "result column \"status\" may now be 'deleted', a label typedpg could not tell the \
+         deployed code's crate::Status has ({why}): decoding it may fail"
+    )
+}
+
+#[test]
+fn deployed_query_breakage_reads_the_labels_the_deployed_enum_parses() {
+    // The deployed `FromStr` already parses the new label: the expand step
+    // was deployed, the migration breaks nothing (#343).
+    let with = status_from_str(
+        "    Active,\n    Blocked,\n    Deleted,",
+        "            \"active\" => Ok(Status::Active),\n            \
+         \"blocked\" => Ok(Self::Blocked),\n            \
+         \"deleted\" => Ok(Status::Deleted),\n            \
+         other => Err(format!(\"unknown status: {other}\")),",
+    );
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &with)]),
+        Vec::<String>::new()
+    );
+    // A `cfg_attr` that applies no `cfg` leaves nothing out.
+    let attributed = "#![cfg_attr(docsrs, feature(doc_cfg))]\n".to_owned()
+        + &with.replace(
+            "    Deleted,",
+            "    #[cfg_attr(feature = \"serde\", serde(rename = \"deleted\"))]\n    Deleted,",
+        );
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &attributed)]),
+        Vec::<String>::new()
+    );
+    // It doesn't: decoding the label fails.
+    let without = status_from_str(
+        "    Active,\n    Blocked,",
+        "            \"active\" => Ok(Status::Active),\n            \
+         \"blocked\" => Ok(Status::Blocked),\n            \
+         other => Err(format!(\"unknown status: {other}\")),",
+    );
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &without)]),
+        [MISSING]
+    );
+    // An `|` pattern, and a `_` arm returning the error, block bodies.
+    let or = status_from_str(
+        "    Active,\n    Gone,",
+        "            \"active\" => { Ok(Status::Active) }\n            \
+         \"blocked\" | \"deleted\" => Ok(Status::Gone),\n            \
+         _ => Err(String::from(\"unknown\")),",
+    );
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &or)]),
+        Vec::<String>::new()
+    );
+    // A `_` arm that decodes takes every label.
+    let fallback = status_from_str(
+        "    Active,\n    Other,",
+        "            \"active\" => Ok(Status::Active),\n            _ => Ok(Status::Other),",
+    );
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &fallback)]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn deployed_query_breakage_finds_the_deployed_enum_through_modules() {
+    // `crate::models::status::Status`, in `models/mod.rs` and
+    // `models/status.rs`; its `FromStr` in another module, naming it by an
+    // import and the trait by its full path.
+    let enumeration = "#[derive(Debug, Clone, Copy)]\npub enum Status {\n    Active,\n    \
+                       Blocked,\n    Deleted,\n}\n";
+    let parse = |extra: &str| {
+        format!(
+            "use crate::models::status::Status;\n\n\
+             impl std::str::FromStr for Status {{\n    type Err = ();\n\n    \
+             fn from_str(text: &str) -> Result<Status, ()> {{\n        match text {{\n            \
+             \"active\" => Ok(Status::Active),\n            \"blocked\" => Ok(Status::Blocked),\n{extra}\
+             \n            _ => Err(()),\n        }}\n    }}\n}}\n"
+        )
+    };
+    let run = |path: &str, parse: &str| {
+        new_label_findings(
+            path,
+            &[
+                (
+                    "src/lib.rs",
+                    "pub mod models;\nmod parse;\npub use models::status::Status as Mapped;\n",
+                ),
+                ("src/models/mod.rs", "pub mod status;\n"),
+                ("src/models/status.rs", enumeration),
+                ("src/parse.rs", parse),
+            ],
+        )
+    };
+    let with = parse("            \"deleted\" => Ok(Status::Deleted),");
+    assert_eq!(
+        run("crate::models::status::Status", &with),
+        Vec::<String>::new()
+    );
+    // Through the `pub use … as` re-export.
+    assert_eq!(run("crate::Mapped", &with), Vec::<String>::new());
+    // Without the label, through the module path: reported.
+    assert_eq!(
+        run("crate::models::status::Status", &parse("")),
+        [MISSING.replace("crate::Status", "crate::models::status::Status")]
+    );
+}
+
+#[test]
+fn deployed_query_breakage_reads_the_enum_of_each_crate_with_a_query() {
+    let with = status_from_str(
+        "    Active,\n    Deleted,",
+        "            \"active\" => Ok(Status::Active),\n            \
+         \"deleted\" => Ok(Status::Deleted),\n            _ => Err(String::new()),",
+    );
+    let without = status_from_str(
+        "    Active,",
+        "            \"active\" => Ok(Status::Active),\n            _ => Err(String::new()),",
+    );
+    // A binary running the same query decodes into its own `crate::Status`,
+    // which lacks the label: a label must parse in every crate with a
+    // query (the type is read per crate, not per query).
+    let binary = without.clone()
+        + "\npub async fn binary(pool: &typedpg::Pool) -> Result<(), typedpg::Error> {\n    \
+           typedpg::sql!(pool, \"SELECT status FROM users WHERE id = 1\").fetch_all().await?;\n    \
+           Ok(())\n}\n\n\
+           fn main() {}\n";
+    assert_eq!(
+        new_label_findings(
+            "crate::Status",
+            &[("src/lib.rs", &with), ("src/main.rs", &binary)]
+        ),
+        [MISSING]
+    );
+    // A binary without one doesn't count, whatever it imports.
+    assert_eq!(
+        new_label_findings(
+            "crate::Status",
+            &[
+                ("src/lib.rs", &with),
+                ("src/main.rs", "use labels_fixture::*;\n\nfn main() {}\n")
+            ]
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn deployed_query_breakage_says_when_it_cannot_read_the_deployed_enum() {
+    // Derived (or macro-generated): its `FromStr` isn't written out.
+    let derived = "#[derive(Debug, Clone, Copy, strum::EnumString)]\npub enum Status {\n    \
+                   Active,\n    Blocked,\n    Deleted,\n}\n";
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", derived)]),
+        [unknown(
+            "no `impl FromStr` for it is written in the deployed sources: a derive or a macro \
+             may generate it"
+        )]
+    );
+    // Not defined in the crate.
+    assert_eq!(
+        new_label_findings("other_crate::Status", &[]),
+        [unknown("`[types]` doesn't name it by a `crate::` path")
+            .replace("crate::Status has", "other_crate::Status has")]
+    );
+    // From a glob import.
+    assert_eq!(
+        new_label_findings(
+            "crate::Status",
+            &[("src/lib.rs", "pub use other_crate::*;\n")]
+        ),
+        [unknown("a glob import or a macro may define it")]
+    );
+    // Not a `match` on the text.
+    let lookup = "use std::str::FromStr;\n\n#[derive(Debug, Clone, Copy)]\npub enum Status { \
+                  Active, Blocked, Deleted }\n\nimpl FromStr for Status {\n    type Err = ();\n    \
+                  fn from_str(s: &str) -> Result<Self, ()> {\n        \
+                  TABLE.iter().find(|(l, _)| *l == s).map(|(_, v)| *v).ok_or(())\n    }\n}\n\n\
+                  static TABLE: [(&str, Status); 1] = [(\"active\", Status::Active)];\n";
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", lookup)]),
+        [unknown("its `FromStr` is not a `match` on the text")]
+    );
+    // An arm with a guard.
+    let guarded = status_from_str(
+        "    Active,\n    Deleted,",
+        "            \"active\" => Ok(Status::Active),\n            \
+         \"deleted\" if allowed() => Ok(Status::Deleted),\n            \
+         _ => Err(String::new()),",
+    ) + "\nfn allowed() -> bool { true }\n";
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &guarded)]),
+        [unknown(
+            "a guard, a `#[cfg]` or an expression typedpg does not read decides whether its `FromStr` parses it"
+        )]
+    );
+}
+
+#[test]
+fn deployed_query_breakage_treats_a_cfg_gated_label_as_possibly_absent() {
+    // An arm behind `#[cfg]`: the build may not have it.
+    let arm = status_from_str(
+        "    Active,\n    Deleted,",
+        "            \"active\" => Ok(Status::Active),\n            \
+         #[cfg(feature = \"deleted\")]\n            \"deleted\" => Ok(Status::Deleted),\n            \
+         _ => Err(String::new()),",
+    );
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &arm)]),
+        [unknown(
+            "a guard, a `#[cfg]` or an expression typedpg does not read decides whether its `FromStr` parses it"
+        )]
+    );
+    // A variant behind `#[cfg]`.
+    let variant = status_from_str(
+        "    Active,\n    #[cfg(feature = \"deleted\")]\n    Deleted,",
+        "            \"active\" => Ok(Status::Active),\n            \
+         \"deleted\" => Ok(Status::Deleted),\n            _ => Err(String::new()),",
+    );
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &variant)]),
+        [unknown(
+            "a guard, a `#[cfg]` or an expression typedpg does not read decides whether its `FromStr` parses it"
+        )]
+    );
+    // The impl, or the type, behind `#[cfg]`.
+    let gated_impl = status_from_str(
+        "    Active,\n    Deleted,",
+        "            \"deleted\" => Ok(Status::Deleted),\n            _ => Err(String::new()),",
+    )
+    .replace("impl FromStr", "#[cfg(feature = \"parse\")]\nimpl FromStr");
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &gated_impl)]),
+        [unknown("its `FromStr` depends on `#[cfg]`")]
+    );
+    let gated_type = status_from_str(
+        "    Active,\n    Deleted,",
+        "            \"deleted\" => Ok(Status::Deleted),\n            _ => Err(String::new()),",
+    )
+    .replace("pub enum", "#[cfg(feature = \"status\")]\npub enum");
+    assert_eq!(
+        new_label_findings("crate::Status", &[("src/lib.rs", &gated_type)]),
+        [unknown("it depends on `#[cfg]`")]
     );
 }
 

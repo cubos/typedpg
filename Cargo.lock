@@ -3673,6 +3673,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "toml",
  "typedpg",
  "typedpg_analyzer",
  "typedpg_core",
