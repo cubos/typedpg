@@ -135,15 +135,50 @@ jobs:
       # already exists on the registry: `@cubos/typedpg-cli` is a new name in
       # 0.6.0, so publish a placeholder by hand once before that release
       # (`0.0.0-stage` works; only the first release of a name needs it).
+      #
+      # A staged version takes the version's slot, as a published one does,
+      # so staging resumes: a package whose version is already staged or
+      # published is skipped, and a failed attempt (the transparency log
+      # answering 500, say) is retried. A run that failed halfway can be
+      # re-run as a whole.
       - shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           STAGE: ${{ inputs.stage }}
         run: |
-          publish="npm publish --dry-run"
+          stage=false
           if [[ "$GITHUB_REF" == refs/tags/v* || "$STAGE" == true ]]; then
-            publish="npm stage publish --access public --provenance"
+            stage=true
           fi
-          for dir in npm-dist/cli-*; do (cd "$dir" && $publish); done
-          (cd npm-dist/typedpg && $publish)
-          (cd npm-dist/typedpg-cli && $publish)
+          release() {
+            local dir=$1 name version attempt
+            name=$(node -p "require('./$dir/package.json').name")
+            version=$(node -p "require('./$dir/package.json').version")
+            if [[ $stage != true ]]; then
+              (cd "$dir" && npm publish --dry-run)
+              return
+            fi
+            for attempt in 1 2 3; do
+              published=$(npm view "$name@$version" version 2>/dev/null || true)
+              staged=$(npm stage list --json "$name" |
+                VERSION=$version node -e '
+                  const items = JSON.parse(require("fs").readFileSync(0, "utf8"));
+                  const v = items.filter(i => i.version === process.env.VERSION && i.status !== "rejected");
+                  console.log(v.map(i => `${i.id} (${i.status})`).join(", "));
+                ' || true)
+              if [[ -n $published || -n $staged ]]; then
+                echo "$name@$version is already ${staged:+staged as $staged}${published:+published}: skipped"
+                return
+              fi
+              if (cd "$dir" && npm stage publish --access public --provenance); then
+                return
+              fi
+              echo "::warning::staging $name@$version failed (attempt $attempt)"
+              sleep 30
+            done
+            echo "::error::could not stage $name@$version"
+            return 1
+          }
+          for dir in npm-dist/cli-*; do release "$dir"; done
+          release npm-dist/typedpg
+          release npm-dist/typedpg-cli
