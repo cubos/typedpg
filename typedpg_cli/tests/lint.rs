@@ -1147,6 +1147,199 @@ fn deployed_query_breakage_reads_the_enum_of_each_crate_with_a_query() {
     );
 }
 
+/// A `FromStr` for an enum `name` (variants Red/Green/Blue) whose match
+/// arms are `arms`, with `{T}` standing for `name`.
+fn rust_enum_from_str(name: &str, arms: &str) -> String {
+    format!(
+        "use std::str::FromStr;\n\n\
+         #[derive(Debug, Clone, Copy)]\npub enum {name} {{\n    Red,\n    Green,\n    Blue,\n}}\n\n\
+         impl FromStr for {name} {{\n    type Err = String;\n\n    \
+         fn from_str(s: &str) -> Result<Self, Self::Err> {{\n        match s {{\n{}\n        \
+         }}\n    }}\n}}\n",
+        arms.replace("{T}", name)
+    )
+}
+
+/// The `deployed_query_breakage` findings of a workspace whose deployed
+/// commit has package `paints/` (manifest `paints`, library source
+/// `paints_prefix` plus a query reading `color`) and, when `colors` is
+/// given, crate `colors/` with that library source; whose branch adds
+/// the label 'blue' without committing it.
+fn workspace_label_findings(
+    workspace: &str,
+    paints: &str,
+    paints_prefix: &str,
+    colors: Option<&str>,
+) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("paints/src")).unwrap();
+    std::fs::create_dir_all(root.join("paints/migrations")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), workspace).unwrap();
+    std::fs::write(root.join("paints/Cargo.toml"), paints).unwrap();
+    std::fs::write(
+        root.join("paints/migrations/0001_init.sql"),
+        "CREATE TYPE color AS ENUM ('red', 'green');\n\
+         CREATE TABLE paints (id integer PRIMARY KEY, color color NOT NULL);\n",
+    )
+    .unwrap();
+    let query = "\npub async fn color_of(pool: &typedpg::Pool) -> Result<(), typedpg::Error> {\n    \
+                 typedpg::sql!(pool, \"SELECT color FROM paints WHERE id = 1\").fetch_all().await?;\n    \
+                 Ok(())\n}\n";
+    std::fs::write(
+        root.join("paints/src/lib.rs"),
+        format!("{paints_prefix}{query}"),
+    )
+    .unwrap();
+    if let Some(colors) = colors {
+        std::fs::create_dir_all(root.join("colors/src")).unwrap();
+        std::fs::write(
+            root.join("colors/Cargo.toml"),
+            "[package]\nname = \"colors\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             publish = false\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("colors/src/lib.rs"), colors).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    commit_all(root, "deployed");
+    std::fs::write(
+        root.join("paints/migrations/0002_blue.sql"),
+        "ALTER TYPE color ADD VALUE 'blue';\n",
+    )
+    .unwrap();
+    // The branch's own code no longer has the query: only the deployed
+    // sources count.
+    std::fs::write(root.join("paints/src/lib.rs"), "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-typedpg"))
+        .args(["typedpg", "lint", "--manifest-path"])
+        .arg(root.join("paints/Cargo.toml"))
+        .args(["--previous-deployment", "HEAD"])
+        .output()
+        .expect("run `cargo-typedpg`");
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("failed"), "{stdout}\n{stderr}");
+    stdout
+        .lines()
+        .filter(|line| line.contains("[correctness/deployed_query_breakage]"))
+        .map(|line| {
+            line.split_once("(HEAD): ")
+                .map_or(line, |(_, message)| message)
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn deployed_query_breakage_reads_a_type_mapped_by_another_crate() {
+    let arms_with_blue = "\"red\" => Ok({T}::Red),\n            \
+                          \"green\" => Ok({T}::Green),\n            \
+                          \"blue\" => Ok({T}::Blue),\n            \
+                          other => Err(format!(\"unknown color: {other}\")),";
+    let arms_without_blue = "\"red\" => Ok({T}::Red),\n            \
+                             \"green\" => Ok({T}::Green),\n            \
+                             other => Err(format!(\"unknown color: {other}\")),";
+    let paints = |name: &str, dependencies: &str, path: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             publish = false\n{dependencies}\n[package.metadata.typedpg.database]\n\
+             migrations = \"./migrations\"\n\n[package.metadata.typedpg.types]\n\
+             color = \"{path}\"\n"
+        )
+    };
+    let workspace = "[workspace]\nmembers = [\"colors\", \"paints\"]\n";
+    let path_dep = "[dependencies]\ncolors = { path = \"../colors\" }\n";
+    let with_blue = rust_enum_from_str("Color", arms_with_blue);
+    let without_blue = rust_enum_from_str("Color", arms_without_blue);
+
+    // The mapped type lives in the `colors` crate, a path dependency: its
+    // deployed `FromStr` already parses 'blue', so nothing is broken.
+    assert_eq!(
+        workspace_label_findings(
+            workspace,
+            &paints("paints", path_dep, "colors::Color"),
+            "",
+            Some(&with_blue),
+        ),
+        Vec::<String>::new()
+    );
+    // It doesn't: decoding 'blue' fails, naming the mapped path.
+    assert_eq!(
+        workspace_label_findings(
+            workspace,
+            &paints("paints", path_dep, "colors::Color"),
+            "",
+            Some(&without_blue),
+        ),
+        [
+            "result column \"color\" may now be 'blue', a label the deployed code's \
+          colors::Color does not have: decoding it fails"
+        ]
+    );
+    // Renamed, the dependency is still named by its Rust name.
+    assert_eq!(
+        workspace_label_findings(
+            workspace,
+            &paints(
+                "paints",
+                "[dependencies]\ncolour = { package = \"colors\", path = \"../colors\" }\n",
+                "colour::Color",
+            ),
+            "",
+            Some(&with_blue),
+        ),
+        Vec::<String>::new()
+    );
+    // Inherited from `[workspace.dependencies]`, whose path is relative
+    // to the workspace root.
+    let inherited_workspace = "[workspace]\nmembers = [\"colors\", \"paints\"]\n\n\
+                              [workspace.dependencies]\ncolors = { path = \"colors\" }\n";
+    assert_eq!(
+        workspace_label_findings(
+            inherited_workspace,
+            &paints(
+                "paints",
+                "[dependencies]\ncolors = { workspace = true }\n",
+                "colors::Color",
+            ),
+            "",
+            Some(&with_blue),
+        ),
+        Vec::<String>::new()
+    );
+    // The package's own name names its library crate (`db::Kind`).
+    let kind = rust_enum_from_str("Kind", arms_with_blue);
+    assert_eq!(
+        workspace_label_findings(
+            "[workspace]\nmembers = [\"paints\"]\n",
+            &paints("db", "", "db::Kind"),
+            &kind,
+            None,
+        ),
+        Vec::<String>::new()
+    );
+    // A registry dependency's sources are not in the checkout: unreadable,
+    // saying so, never that the type lacks the label.
+    assert_eq!(
+        workspace_label_findings(
+            "[workspace]\nmembers = [\"paints\"]\n",
+            &paints(
+                "paints",
+                "[dependencies]\ncolors = { version = \"1.0\" }\n",
+                "colors::Color",
+            ),
+            "",
+            None,
+        ),
+        [
+            "result column \"color\" may now be 'blue', a label typedpg could not tell the \
+          deployed code's colors::Color has (`colors` is not a path dependency of the \
+          package): decoding it may fail"
+        ]
+    );
+}
+
 #[test]
 fn deployed_query_breakage_says_when_it_cannot_read_the_deployed_enum() {
     // Derived (or macro-generated): its `FromStr` isn't written out.
@@ -1159,11 +1352,13 @@ fn deployed_query_breakage_says_when_it_cannot_read_the_deployed_enum() {
              may generate it"
         )]
     );
-    // Not defined in the crate.
+    // Not the package's own crate, nor a path dependency of it.
     assert_eq!(
         new_label_findings("other_crate::Status", &[]),
-        [unknown("`[types]` doesn't name it by a `crate::` path")
-            .replace("crate::Status has", "other_crate::Status has")]
+        [
+            unknown("`other_crate` is not a path dependency of the package")
+                .replace("crate::Status has", "other_crate::Status has")
+        ]
     );
     // From a glob import.
     assert_eq!(
