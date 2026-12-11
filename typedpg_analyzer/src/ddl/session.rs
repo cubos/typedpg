@@ -491,7 +491,9 @@ impl PgCatalog {
         self.indexes_with_new_relfilenode.clear();
         self.tables_with_new_relfilenode.clear();
         self.transaction_oid_floor = self.next_oid_value();
-        // ON COMMIT DROP temporary tables go.
+        // ON COMMIT DROP temporary tables go — those code the analyzer
+        // couldn't follow may have created too.
+        self.roles.uncertain.temporary_tables = Default::default();
         for table in std::mem::take(&mut self.on_commit_drop).into_inner() {
             crate::ddl::drop::drop_relation_by_oid(self, table);
         }

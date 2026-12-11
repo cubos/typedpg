@@ -231,6 +231,17 @@ fn apply_migration_here(
             // statement's failure is no longer certain: its effect becomes
             // uncertain too.
             let structural_before = db.roles.uncertain.structural().is_some();
+            // A relation it names without a schema may be a temporary table
+            // code the analyzer couldn't follow created earlier in the
+            // transaction.
+            if !matches!(stmt, ast::Node::TransactionStmt(_))
+                && calls::may_name_temporary_table(db, stmt)
+            {
+                let e = temporary_table_error();
+                located = Some(locate_in_statement(sql, raw_stmt, &e));
+                tx.abort(db);
+                return Err(e);
+            }
             let uncertain_start = (db.roles.uncertain.may_fail_on(stmt)
                 && !matches!(stmt, ast::Node::TransactionStmt(_)))
             .then(|| db.snapshot());
@@ -311,6 +322,23 @@ pub(crate) fn with_migration_name<R>(filename: &str, f: impl FnOnce() -> R) -> R
 
 /// The first words of [`structural_error`]'s message.
 pub(crate) const STRUCTURAL_ERROR: &str = "typedpg can't follow what ";
+
+/// The error of a migration statement naming, without a schema, a
+/// relation that may be a temporary table code earlier in its transaction
+/// created out of the analyzer's sight.
+fn temporary_table_error() -> DdlError {
+    let name = MIGRATION_NAME
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| "<migration>".to_owned());
+    DdlError::UnsupportedDdl(format!(
+        "{STRUCTURAL_ERROR}this statement refers to: code earlier in its transaction may have \
+         created a temporary table typedpg can't follow, which a relation named without a \
+         schema may be. Name the relation with its schema, or rewrite the code creating the \
+         temporary table as plain statements typedpg can follow; if this migration has already \
+         run, rewrite it equivalently and record it without running it: `cargo typedpg migrate \
+         accept {name}` (`npx typedpg migrate accept {name}`)"
+    ))
+}
 
 /// The error of migration statement `stmt`, which runs code the analyzer
 /// couldn't follow that may change the schema's structure (`what`, see

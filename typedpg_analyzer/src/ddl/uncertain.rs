@@ -448,6 +448,12 @@ pub(crate) struct Uncertain {
     /// Materialized views may have been refreshed (populated, or emptied
     /// `WITH NO DATA`).
     pub(crate) matviews: bool,
+    /// Temporary tables (`ON COMMIT DROP`) that may exist until the
+    /// transaction ends, by name (`all`: of names only running the code
+    /// tells): a later statement of the transaction naming a relation
+    /// without a schema may mean one, and fails (see
+    /// `ddl::apply_migration`).
+    pub(crate) temporary_tables: RoleScope,
     /// Anything may differ: a statement that changes the schema's
     /// structure (creates, alters or drops relations, types, routines,
     /// triggers…), or one of unknown kind, may have run. Structural: a
@@ -556,6 +562,7 @@ impl Uncertain {
             (a, b) => a.or(b),
         };
         self.matviews |= other.matviews;
+        self.temporary_tables.merge(&other.temporary_tables);
         self.catalog |= other.catalog;
     }
 

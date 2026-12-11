@@ -2034,6 +2034,9 @@ fn what_code_out_of_sight_may_do_to_the_structure_fails_the_migration() {
     };
     const SETUP: &str = "CREATE ROLE unckind_app;
          CREATE TABLE unckind_t (id int);
+         CREATE SEQUENCE unckind_t_seq;
+         CREATE INDEX unckind_t_idx ON unckind_t (id);
+         ALTER TABLE unckind_t ADD CONSTRAINT unckind_c CHECK (id > 0) NOT VALID;
          CREATE MATERIALIZED VIEW unckind_t_mv AS SELECT 1 AS one;
          CREATE TABLE unckind_names (name text);
          INSERT INTO unckind_names VALUES ('unckind_t');";
@@ -2054,6 +2057,13 @@ fn what_code_out_of_sight_may_do_to_the_structure_fails_the_migration() {
              r.name);",
         "EXECUTE format('CREATE TEMP TABLE %I (id int)', r.name);",
         "EXECUTE r.name;",
+        // Which constraints are validated decides what later DDL accepts
+        // (an incompatible NOT VALID constraint).
+        "EXECUTE format('ALTER TABLE %I VALIDATE CONSTRAINT unckind_c', r.name);",
+        // Which index clusters the table decides what a later CLUSTER does.
+        "EXECUTE format('CLUSTER %I USING unckind_t_idx', r.name);",
+        // Without a schema, a lasting table may be dropped.
+        "EXECUTE format('DROP TABLE IF EXISTS %I', r.name);",
     ] {
         fails_structurally(
             &[
@@ -2074,10 +2084,69 @@ fn what_code_out_of_sight_may_do_to_the_structure_fails_the_migration() {
         "EXECUTE format('INSERT INTO %I VALUES (1)', r.name);",
         "EXECUTE format('REFRESH MATERIALIZED VIEW %I', r.name || '_mv');",
         "EXECUTE format('CREATE TEMP TABLE %I (id int) ON COMMIT DROP', r.name);",
+        "SET CONSTRAINTS ALL DEFERRED;",
+        "EXECUTE format('ALTER SEQUENCE %I RESTART WITH 5', r.name || '_seq');",
+        "EXECUTE format('ALTER TABLE %I SET (autovacuum_enabled = false)', r.name);",
+        "EXECUTE format('ALTER TABLE %I RESET (autovacuum_enabled)', r.name);",
+        "EXECUTE format('REINDEX TABLE %I', r.name);",
+        "EXECUTE format('DROP TABLE IF EXISTS pg_temp.%I', r.name);",
     ] {
         build_db(&[
             ("0001_setup.sql", SETUP),
             ("0002_loop.sql", &over_rows(body)),
         ]);
     }
+}
+
+#[test]
+fn a_temporary_table_created_out_of_sight_matters_until_its_transaction_ends() {
+    // `mk` creates, per row, a temporary table `ON COMMIT DROP` of a name
+    // only the rows tell. In the same transaction, a relation named
+    // without a schema may be it: PG inserts into the temporary table, and
+    // grants on it rather than on `public.unctmp_s`. The statement fails;
+    // after COMMIT it is gone, and what follows is certain.
+    const SETUP: &str = "CREATE ROLE unctmp_app;
+         CREATE TABLE unctmp_s (id int);
+         CREATE TABLE unctmp_nn (n text);
+         INSERT INTO unctmp_nn VALUES ('unctmp_tmpx');
+         CREATE FUNCTION unctmp_mk(n text) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN EXECUTE format('CREATE TEMP TABLE %I (id int) ON COMMIT DROP', n); END $$;";
+    for statement in [
+        "INSERT INTO unctmp_tmpx VALUES (1);",
+        "GRANT SELECT ON unctmp_s TO unctmp_app;",
+    ] {
+        let mut db = build_db(&[("0001_setup.sql", SETUP)]);
+        let err = db
+            .apply_migration(
+                "0002_tmp.sql",
+                &format!("SELECT unctmp_mk(n) FROM unctmp_nn; {statement}"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "typedpg can't follow what this statement refers to: code earlier in its \
+                 transaction may have created a temporary table typedpg can't follow, which a \
+                 relation named without a schema may be. Name the relation with its schema, or \
+                 rewrite the code creating the temporary table as plain statements typedpg can \
+                 follow; if this migration has already run, rewrite it equivalently and record \
+                 it without running it: `cargo typedpg migrate accept 0002_tmp` (`npx typedpg \
+                 migrate accept 0002_tmp`)"
+            ),
+            "{statement}: {err}"
+        );
+    }
+    // A later transaction.
+    let db = build_db(&[
+        ("0001_setup.sql", SETUP),
+        ("0002_tmp.sql", "SELECT unctmp_mk(n) FROM unctmp_nn;"),
+        ("0003_grant.sql", "GRANT SELECT ON unctmp_s TO unctmp_app;"),
+    ]);
+    db.analyze_as("SELECT id FROM unctmp_s", "unctmp_app")
+        .unwrap();
+    assert!(
+        db.lint_uncertainty().is_empty(),
+        "{:?}",
+        db.lint_uncertainty()
+    );
 }

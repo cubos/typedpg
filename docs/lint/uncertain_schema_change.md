@@ -114,6 +114,20 @@ not a finding: the migration fails, as it does for `cargo typedpg` and
 typedpg can't follow what this DO block does to the schema: it may create, alter or drop tables, types, routines, triggers or other objects, or run statements of a kind typedpg can't tell. Rewrite it as plain statements typedpg can follow; if this migration has already run, rewrite it equivalently and record it without running it: `cargo typedpg migrate accept 0002_groups` (`npx typedpg migrate accept 0002_groups`)
 ```
 
+Code that commonly hits it: PostGIS `AddGeometryColumn(…)` or
+`postgis_extensions_upgrade()` called from a migration; `pgmq.create(q)`
+called once per row of a query (a top-level `SELECT pgmq.create('orders')`
+is followed); a temporary table that outlives its transaction (one created
+`ON COMMIT DROP` is fine, but a later statement of the same transaction
+naming a relation without a schema fails, since it may mean that table);
+an event trigger that creates objects on every new table — from it on,
+every DDL statement fails. Statements that leave the structure alone pass:
+`SET CONSTRAINTS`, `ALTER TABLE … SET (…)` / `RESET (…)`, `ALTER SEQUENCE … RESTART`, `REPACK` without an index, `REINDEX`, `DROP TABLE
+IF EXISTS pg_temp.…`, writes, `TRUNCATE`, `REFRESH MATERIALIZED VIEW`.
+Rewrite the code as the plain statements it runs (the `ALTER TABLE … ADD
+COLUMN` `AddGeometryColumn` makes, one `SELECT pgmq.create('…')` per
+queue). A C function that runs SQL itself (`dblink_exec`) is not seen.
+
 ## Reported when
 
 - A statement in a new migration leaves typedpg less certain of the

@@ -213,6 +213,28 @@ fn certainly<R>(
     sql: &str,
     f: impl FnOnce(&mut PgCatalog) -> Result<R, DdlError>,
 ) -> Result<Option<R>, DdlError> {
+    // A relation it names without a schema may be a temporary table code
+    // earlier in the transaction created out of sight: what it does is
+    // structural uncertainty (an error of the migration's statement).
+    if !interp.roles.uncertain.temporary_tables.is_empty()
+        && typedpg_pg_query::parse(sql).map_or(true, |parsed| {
+            parsed
+                .tree
+                .stmts
+                .iter()
+                .filter_map(|raw| raw.stmt.as_ref())
+                .any(|stmt| super::calls::may_name_temporary_table(interp, stmt))
+        })
+    {
+        note(
+            interp,
+            &Uncertain {
+                catalog: true,
+                ..Uncertain::default()
+            },
+        );
+        return Ok(None);
+    }
     let uncertain = &interp.roles.uncertain;
     let may_fail_on = !uncertain.is_empty()
         && typedpg_pg_query::parse(sql).map_or(true, |parsed| {

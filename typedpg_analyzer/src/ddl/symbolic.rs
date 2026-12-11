@@ -1267,6 +1267,11 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
                     | ast::AlterTableType::AtDisableTrig
                     | ast::AlterTableType::AtEnableTrigUser
                     | ast::AlterTableType::AtDisableTrigUser => uncertain.triggers = true,
+                    // Storage parameters: nothing the analyzer reads. (A
+                    // constraint validated is: `convalidated` decides what
+                    // later DDL accepts — structural.)
+                    ast::AlterTableType::AtSetRelOptions
+                    | ast::AlterTableType::AtResetRelOptions => {}
                     // Row-level security of the tables that exist.
                     _ => {
                         uncertain.row_security = Some(super::uncertain::Stamp::default());
@@ -1275,18 +1280,31 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
             }
         }
         // Rows of existing tables: what a TRUNCATE's triggers do is found
-        // as it is classified (see `calls`).
-        Node::TruncateStmt(_) => {}
+        // as it is classified (see `calls`). When deferred constraints are
+        // checked; a sequence's next value; a table or its indexes
+        // rebuilt. (One that marks a clustering index changes what a later
+        // CLUSTER does — structural.)
+        Node::TruncateStmt(_) | Node::ConstraintsSetStmt(_) | Node::ReindexStmt(_) => {}
+        Node::RepackStmt(r) if r.indexname.is_empty() => {}
+        Node::AlterSeqStmt(a) if only_restarts(&a.options) => {}
+        // A temporary table only the code may have created, dropped first:
+        // the catalog has none of that name.
+        Node::DropStmt(d) if drops_unknown_temporary_tables(runner, d) => {}
         // Whether a materialized view is populated.
         Node::RefreshMatViewStmt(_) => uncertain.matviews = true,
         // A temporary table dropped when its transaction ends: gone before
-        // any later migration (what the transaction does after it is
-        // taken to read the catalog's relations, as before).
-        Node::CreateStmt(c) if dropped_on_commit(c.relation.as_deref(), c.oncommit) => {}
+        // any later transaction; until then, a relation named without a
+        // schema may be it (see `Uncertain::temporary_tables`).
+        Node::CreateStmt(c) if dropped_on_commit(c.relation.as_deref(), c.oncommit) => {
+            temporary_table(c.relation.as_deref(), uncertain);
+        }
         Node::CreateTableAsStmt(c)
             if c.into.as_ref().is_some_and(|i| {
                 dropped_on_commit(i.rel.as_deref(), i.on_commit)
-            }) => {}
+            }) =>
+        {
+            temporary_table(c.into.as_ref().and_then(|i| i.rel.as_deref()), uncertain);
+        }
         Node::AlterDefaultPrivilegesStmt(a) => {
             uncertain.default_acls = true;
             // The objects created later get these privileges, or lose them
@@ -1326,6 +1344,49 @@ pub(crate) fn set_config_effects(f: &ast::FuncCall, uncertain: &mut Uncertain) {
     }
 }
 
+/// A temporary table `relation` (dropped at commit) may exist in the
+/// transaction: by name, or any name when only running the code tells.
+fn temporary_table(relation: Option<&ast::RangeVar>, uncertain: &mut Uncertain) {
+    match relation {
+        Some(r) if !is_unknown_part(&r.relname) => uncertain.temporary_tables.add(&r.relname),
+        _ => uncertain.temporary_tables.add_all(),
+    }
+}
+
+/// Whether `ALTER SEQUENCE` options `options` only restart it.
+fn only_restarts(options: &[Option<Node>]) -> bool {
+    !options.is_empty()
+        && options
+            .iter()
+            .all(|o| matches!(o, Some(Node::DefElem(d)) if d.defname == "restart"))
+}
+
+/// Whether `DROP TABLE IF EXISTS` statement `d` drops only temporary tables
+/// (`pg_temp.` names) the catalog has none of: ones code the analyzer
+/// couldn't follow may have created. One named without a schema may be a
+/// lasting table.
+fn drops_unknown_temporary_tables(runner: Runner<'_>, d: &ast::DropStmt) -> bool {
+    let Some(interp) = runner.catalog else {
+        return false;
+    };
+    d.missing_ok
+        && d.remove_type == ast::ObjectType::ObjectTable
+        && d.objects.iter().all(|o| match o {
+            Some(Node::List(l)) => match l.items.as_slice() {
+                [Some(Node::String(schema)), Some(Node::String(name))] => {
+                    schema.sval == "pg_temp"
+                        && if is_unknown_part(&name.sval) {
+                            interp.temp_namespace.is_none()
+                        } else {
+                            interp.resolve_table(Some("pg_temp"), &name.sval).is_none()
+                        }
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
 /// Whether a table `relation` created with `on_commit` is a temporary one
 /// dropped when its transaction ends.
 fn dropped_on_commit(relation: Option<&ast::RangeVar>, on_commit: ast::OnCommitAction) -> bool {
@@ -1335,7 +1396,8 @@ fn dropped_on_commit(relation: Option<&ast::RangeVar>, on_commit: ast::OnCommitA
 
 /// Whether `ALTER TABLE` subcommand `cmd` has its own, narrow, uncertain
 /// effect (see [`classify_statement`]): an owner change, a trigger
-/// toggled, row-level security turned on, off or forced.
+/// toggled, row-level security turned on, off or forced — or none the
+/// analyzer reads (storage parameters).
 fn narrow_alter_table(cmd: &Option<Node>) -> bool {
     matches!(cmd, Some(Node::AlterTableCmd(c)) if matches!(
         c.subtype,
@@ -1350,6 +1412,8 @@ fn narrow_alter_table(cmd: &Option<Node>) -> bool {
             | ast::AlterTableType::AtDisableRowSecurity
             | ast::AlterTableType::AtForceRowSecurity
             | ast::AlterTableType::AtNoForceRowSecurity
+            | ast::AlterTableType::AtSetRelOptions
+            | ast::AlterTableType::AtResetRelOptions
     ))
 }
 

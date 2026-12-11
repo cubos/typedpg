@@ -794,3 +794,35 @@ fn analyzed_calls(
         routine_effects(interp, routine, superuser, found);
     }
 }
+
+/// Whether statement `stmt` names, without a schema, a relation that may be
+/// a temporary table code the analyzer couldn't follow created earlier in
+/// the transaction (see [`super::uncertain::Uncertain::temporary_tables`]):
+/// the temporary schema is searched first.
+pub(crate) fn may_name_temporary_table(interp: &PgCatalog, stmt: &Node) -> bool {
+    let names = &interp.roles.uncertain.temporary_tables;
+    if names.is_empty() {
+        return false;
+    }
+    // The relation a statement creates is not looked up.
+    let created: Option<&ast::RangeVar> = match stmt {
+        Node::CreateStmt(c) => c.relation.as_deref(),
+        Node::ViewStmt(v) => v.view.as_deref(),
+        Node::CreateTableAsStmt(c) => c.into.as_ref().and_then(|i| i.rel.as_deref()),
+        _ => None,
+    };
+    stmt.nodes().any(|(node, _)| match node {
+        NodeRef::RangeVar(r) => {
+            !created.is_some_and(|c| std::ptr::eq(c, r))
+                && r.schemaname.is_empty()
+                && names.contains(&r.relname)
+        }
+        NodeRef::DropStmt(d) => d.objects.iter().any(|o| match o {
+            Some(Node::List(l)) => {
+                matches!(l.items.as_slice(), [Some(Node::String(s))] if names.contains(&s.sval))
+            }
+            _ => false,
+        }),
+        _ => false,
+    })
+}

@@ -244,7 +244,19 @@ kind — is not modelled: the migration statement running such code fails
 (`Uncertain::structural`, `ddl::structural_error`), naming the code and
 what it may do, with the advice to rewrite it as plain statements and, for
 a migration that already ran, to record the rewrite with `migrate accept`.
-Extension scripts the analyzer models are exempt.
+Extension scripts the analyzer models are exempt. Narrow, non-structural
+statements don't fail: `SET CONSTRAINTS`, `ALTER TABLE … SET (…)` /
+`RESET (…)`, `ALTER SEQUENCE … RESTART`,
+`REPACK` without an index, `REINDEX`, `DROP TABLE IF EXISTS pg_temp.…` of a table
+the catalog lacks. A temporary table created `ON COMMIT DROP` out of sight
+matters until its transaction ends: a later statement of the transaction
+naming a relation (by a name it may have) without a schema fails too.
+What users hit: PostGIS `AddGeometryColumn(…)` or
+`postgis_extensions_upgrade()` called from a migration, `pgmq.create`
+called per row, a temporary table that outlives its transaction, an event
+trigger that creates objects on every new table (from it on, every DDL
+statement fails). Known gap: C functions that run SQL (`dblink_exec`)
+are taken to change nothing.
 Each change is stamped with when it ran (the next OID and role id): a grant,
 membership or owner change reaches only the objects and roles that existed
 then. The exceptions reach later ones too: default privileges and a role
