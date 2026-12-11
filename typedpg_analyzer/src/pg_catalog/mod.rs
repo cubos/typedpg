@@ -1808,10 +1808,7 @@ impl PgCatalog {
     /// A role the migrations don't create: check_role's wording for SET
     /// ROLE.
     pub(crate) fn unknown_role(role: &str) -> AnalyzeError {
-        AnalyzeError::UndefinedObject(format!(
-            "role \"{role}\" does not exist (typedpg can check only the roles the migrations \
-             create)"
-        ))
+        AnalyzeError::UndefinedObject(crate::ddl::role_not_exist_message(role))
     }
 
     fn analyze_as_with_sql(

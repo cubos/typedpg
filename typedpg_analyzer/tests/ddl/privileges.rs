@@ -1153,6 +1153,46 @@ fn role_ddl_errors_match_postgres() {
 }
 
 #[test]
+fn only_roles_the_migrations_create_exist() {
+    // Only a fresh PostgreSQL's roles (the bootstrap superuser, the
+    // predefined `pg_*` roles) and the ones the migrations create exist:
+    // naming any other role is PG's `role "x" does not exist` (42704),
+    // with the `extra_migrations` hint after it.
+    for sql in [
+        "CREATE TABLE ext_t (id int); GRANT SELECT ON ext_t TO ext_missing_app;",
+        "CREATE TABLE ext_t (id int); REVOKE SELECT ON ext_t FROM ext_missing_app;",
+        "GRANT ext_missing_role TO postgres;",
+        "CREATE TABLE ext_t (id int); ALTER TABLE ext_t OWNER TO ext_missing_app;",
+        "SET ROLE ext_missing_app;",
+        "CREATE SCHEMA ext_s AUTHORIZATION ext_missing_app;",
+        "ALTER ROLE ext_missing_app SUPERUSER;",
+        "CREATE ROLE ext_new_app IN ROLE ext_missing_role;",
+    ] {
+        let err = try_apply(&[("0001.sql", sql)]).expect_err(sql);
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("role \"ext_missing_app\" does not exist")
+                || msg.starts_with("role \"ext_missing_role\" does not exist"),
+            "{sql}\n  got: {msg}"
+        );
+        assert!(msg.contains("`extra_migrations`"), "{sql}\n  got: {msg}");
+    }
+    // Declared in an `extra_migrations` file (applied before the migrations
+    // at compile time, never run), the same role works everywhere.
+    let db = build_db(&[
+        ("0000_extra.sql", "CREATE ROLE ext_only_app;"),
+        (
+            "0001.sql",
+            "CREATE TABLE ext_t (id int);
+             GRANT SELECT ON ext_t TO ext_only_app;
+             ALTER TABLE ext_t OWNER TO ext_only_app;",
+        ),
+    ]);
+    let table = relation(&db, "public", "ext_t");
+    assert!(db.has_table_privilege("ext_only_app", table, Privilege::Select));
+}
+
+#[test]
 fn column_revoke_and_dropped_columns() {
     let db = build_db(&[(
         "0001.sql",

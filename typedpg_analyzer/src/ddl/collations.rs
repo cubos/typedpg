@@ -62,9 +62,11 @@ pub fn define_collation(interp: &mut PgCatalog, stmt: &DefineStmt) -> Result<(),
 /// DefineCollation's reading of the attributes: the new collation's
 /// `(collencoding, collisdeterministic)`. `FROM y` copies the source's; a
 /// libc collation is for the database encoding, an ICU one for any, a
-/// builtin one for any (`C`) or UTF8 (`builtin_locale_encoding`). Locale
-/// names a libc or ICU provider would check against the server's locales
-/// are taken to exist.
+/// builtin one for any (`C`) or UTF8 (`builtin_locale_encoding`). Collation
+/// *objects* named here (`FROM y`) must exist in the catalog. The locale
+/// *strings* a libc or ICU provider would check against the server's
+/// operating-system locales are taken to exist: which locales the server
+/// has is not part of a fresh PostgreSQL's catalog.
 fn collation_parameters(
     interp: &PgCatalog,
     definition: &[Option<ast::Node>],
@@ -134,10 +136,13 @@ fn collation_parameters(
                 return Err(DdlError::Parse("malformed collation source name".into()));
             }
         };
+        if let Some(s) = schema
+            && interp.namespace_oid(s).is_none()
+        {
+            return Err(DdlError::TableNotFound(super::schema_not_exist_message(s)));
+        }
         let source = interp.resolve_collation(schema, src_name).ok_or_else(|| {
-            DdlError::DependencyError(format!(
-                "collation \"{src_name}\" for encoding \"UTF8\" does not exist"
-            ))
+            DdlError::DependencyError(super::collation_not_exist_message(src_name))
         })?;
         // The database's default collation (provider `d`) has nothing to
         // copy.
@@ -270,19 +275,12 @@ pub(crate) fn collation_of_parts(
     if let Some(s) = schema
         && interp.namespace_oid(s).is_none()
     {
-        return Err(DdlError::TableNotFound(format!(
-            "schema \"{s}\" does not exist"
-        )));
+        return Err(DdlError::TableNotFound(super::schema_not_exist_message(s)));
     }
     interp
         .resolve_collation(schema, name)
         .map(|c| c.oid)
-        .ok_or_else(|| {
-            DdlError::TypeNotFound(format!(
-                "collation \"{}\" for encoding \"UTF8\" does not exist",
-                parts.join(".")
-            ))
-        })
+        .ok_or_else(|| DdlError::TypeNotFound(super::collation_not_exist_message(&parts.join("."))))
 }
 
 /// The database's default collation, `pg_collation.oid` 100.
@@ -315,17 +313,14 @@ pub(crate) fn lookup_collation(
         if missing_ok {
             return Ok(None);
         }
-        return Err(DdlError::TableNotFound(format!(
-            "schema \"{s}\" does not exist"
-        )));
+        return Err(DdlError::TableNotFound(super::schema_not_exist_message(s)));
     }
     match interp.resolve_collation(schema, name) {
         Some(c) => Ok(Some(c.oid)),
         None if missing_ok => Ok(None),
         // NameListToString: the name as written, joined, unquoted.
-        None => Err(DdlError::TypeNotFound(format!(
-            "collation \"{}\" for encoding \"UTF8\" does not exist",
-            names.join(".")
+        None => Err(DdlError::TypeNotFound(super::collation_not_exist_message(
+            &names.join("."),
         ))),
     }
 }

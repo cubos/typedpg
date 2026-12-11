@@ -1228,9 +1228,10 @@ fn check_privileges<'a>(
     Ok(out)
 }
 
-/// Resolve the GRANT's grantees (`get_rolespec_oid`): PUBLIC or a role,
-/// interned as external if the catalog didn't know it. `CURRENT_USER` is the
-/// migrations' user, recorded as the bootstrap superuser (the same role).
+/// Resolve the GRANT's grantees (`get_rolespec_oid`): PUBLIC or a role the
+/// catalog knows — naming any other role is PG's `role "x" does not exist`.
+/// `CURRENT_USER` is the migrations' user, recorded as the bootstrap
+/// superuser (the same role).
 fn resolve_grantees(
     interp: &mut PgCatalog,
     grantees: &[Option<typedpg_pg_query::ast::Node>],
@@ -1242,12 +1243,6 @@ fn resolve_grantees(
         };
         match rs.roletype {
             RoleSpecType::RolespecPublic => out.push(Grantee::Public),
-            RoleSpecType::RolespecCstring if !super::session::role_may_exist(&rs.rolename) => {
-                return Err(DdlError::TypeNotFound(format!(
-                    "role \"{}\" does not exist",
-                    rs.rolename
-                )));
-            }
             _ => {
                 let role = resolve_role_spec(interp, rs)?;
                 let role = interp.roles.canonical(role);
@@ -1292,8 +1287,8 @@ pub fn grant(interp: &mut PgCatalog, stmt: &GrantStmt) -> Result<(), DdlError> {
                     continue;
                 };
                 let Some(ns) = interp.namespace_oid(schema) else {
-                    return Err(DdlError::TableNotFound(format!(
-                        "schema \"{schema}\" does not exist"
+                    return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                        schema,
                     )));
                 };
                 targets.extend(targets_in_schema(interp, ns, objtype));
@@ -1466,8 +1461,8 @@ fn resolve_target(
                 return Ok(None);
             };
             let Some(ns) = interp.namespace_oid(schema) else {
-                return Err(DdlError::TableNotFound(format!(
-                    "schema \"{schema}\" does not exist"
+                return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                    schema,
                 )));
             };
             Target::Schema(ns)
@@ -1515,7 +1510,9 @@ fn resolve_target(
             if let Some(name) = node_string(obj)
                 && !super::cluster::tablespace_exists(interp, name)
             {
-                return missing("tablespace", name);
+                return Err(DdlError::TypeNotFound(super::tablespace_not_exist_message(
+                    name,
+                )));
             }
             Target::Other
         }
@@ -2072,8 +2069,8 @@ pub fn alter_default_privileges(
                         continue;
                     };
                     let Some(ns) = interp.namespace_oid(name) else {
-                        return Err(DdlError::TableNotFound(format!(
-                            "schema \"{name}\" does not exist"
+                        return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                            name,
                         )));
                     };
                     schemas.push(ns);
@@ -3356,9 +3353,10 @@ impl PgCatalog {
     }
 
     /// Load one `pg_acl` seed row: the ACL of a built-in object, as
-    /// `aclitem[]` text. Unknown role names intern as external roles (the
-    /// seed's grants name `postgres`, the predefined roles and, in principle,
-    /// roles an extension's script created).
+    /// `aclitem[]` text. A role name the catalog does not hold yet is
+    /// interned (the seed's grants name `postgres`, the predefined roles
+    /// and, in principle, roles an extension's script created — all roles
+    /// a fresh PostgreSQL or its extensions hold).
     pub(crate) fn load_seed_acl(&mut self, row: &SeedAcl) {
         let Some(items) = parse_acl_text(&row.acl) else {
             return;

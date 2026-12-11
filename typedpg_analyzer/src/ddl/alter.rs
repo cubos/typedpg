@@ -76,7 +76,7 @@ pub fn rename(interp: &mut PgCatalog, stmt: &RenameStmt) -> Result<(), DdlError>
         }
         ObjectType::ObjectSubscription => crate::ddl::cluster::rename_subscription(interp, stmt),
         ObjectType::ObjectTablespace => crate::ddl::cluster::rename_tablespace(interp, stmt),
-        ObjectType::ObjectDatabase => crate::ddl::cluster::rename_database(stmt),
+        ObjectType::ObjectDatabase => crate::ddl::cluster::rename_database(interp, stmt),
         ObjectType::ObjectTsconfiguration
         | ObjectType::ObjectTsdictionary
         | ObjectType::ObjectTsparser
@@ -493,8 +493,8 @@ fn rename_schema(interp: &mut PgCatalog, stmt: &RenameStmt) -> Result<(), DdlErr
         if stmt.missing_ok {
             return Ok(());
         }
-        return Err(DdlError::DependencyError(format!(
-            "schema \"{old}\" does not exist"
+        return Err(DdlError::DependencyError(super::schema_not_exist_message(
+            old,
         )));
     };
     // RenameSchema.

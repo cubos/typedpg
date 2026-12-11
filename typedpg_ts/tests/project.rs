@@ -284,7 +284,8 @@ fn a_query_a_configured_role_cannot_run_is_an_error() {
     // The allowed query is generated as usual.
     assert!(read(&root.join("src/db.ts")).contains("\"SELECT name FROM users\""));
 
-    // A role the migrations do not create is the analyzer's error too.
+    // A role neither a fresh PostgreSQL nor the migrations create is the
+    // analyzer's error too.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(
@@ -300,8 +301,9 @@ fn a_query_a_configured_role_cannot_run_is_an_error() {
     assert_eq!(r.diagnostics.len(), 1, "{:?}", r.diagnostics);
     assert!(
         r.diagnostics[0].message.starts_with(
-            "role \"nobody\" does not exist (typedpg can check only the roles the migrations \
-             create)"
+            "role \"nobody\" does not exist (typedpg knows only a fresh \
+             PostgreSQL's objects and what the migrations create; declare an object created \
+             outside them in the database's `extra_migrations`)"
         ),
         "{}",
         r.diagnostics[0].message

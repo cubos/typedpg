@@ -1133,7 +1133,7 @@ pub(crate) fn improper_qualified_name(name: &str, span: Option<SourceSpan>) -> R
 /// a qualified function/operator name whose schema is missing.
 pub(crate) fn schema_does_not_exist(schema: &str, span: Option<SourceSpan>) -> RawError {
     RawError::new(
-        AnalyzeError::UndefinedSchema(format!("schema \"{schema}\" does not exist")),
+        AnalyzeError::UndefinedSchema(crate::ddl::schema_not_exist_message(schema)),
         span,
         None,
     )
@@ -1586,9 +1586,7 @@ pub(crate) fn subquery_must_return_one_column(span: Option<SourceSpan>) -> RawEr
 /// (get_collation_oid). `name` is the collation name as written, qualified
 /// names joined with a dot (NameListToString).
 pub(crate) fn collation_does_not_exist(name: &str) -> AnalyzeError {
-    AnalyzeError::UndefinedObject(format!(
-        "collation \"{name}\" for encoding \"UTF8\" does not exist"
-    ))
+    AnalyzeError::UndefinedObject(crate::ddl::collation_not_exist_message(name))
 }
 
 /// `collation mismatch between explicit collations "A" and "B"` — SQLSTATE

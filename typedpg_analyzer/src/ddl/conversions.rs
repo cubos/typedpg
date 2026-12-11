@@ -247,7 +247,7 @@ pub(crate) fn not_found(interp: &PgCatalog, names: &[&str]) -> DdlError {
     if let [schema, _] = names
         && interp.namespace_oid(schema).is_none()
     {
-        return DdlError::TableNotFound(format!("schema \"{schema}\" does not exist"));
+        return DdlError::TableNotFound(super::schema_not_exist_message(schema));
     }
     DdlError::TypeNotFound(format!("conversion \"{}\" does not exist", names.join(".")))
 }

@@ -9789,8 +9789,8 @@ fn analyze_checks_the_column_list_of_any_relation() {
 fn tablespace_names_and_locations_follow_create_and_rename() {
     // PG 19 CreateTableSpace / RenameTableSpace: an absolute location (an
     // empty one is in-place, which allow_in_place_tablespaces permits), no
-    // reserved `pg_` name; a renamed tablespace goes by its new name — one
-    // the migrations didn't create too, assumed to exist as for placement.
+    // reserved `pg_` name; a renamed tablespace goes by its new name — and
+    // a tablespace the migrations didn't create doesn't exist to rename.
     let created = "CREATE TABLESPACE t LOCATION '/var/lib/postgresql/ts';";
     assert_tablespace_rejections(&[
         (
@@ -9818,6 +9818,11 @@ fn tablespace_names_and_locations_follow_create_and_rename() {
             "ALTER TABLESPACE t RENAME TO u; COMMENT ON TABLESPACE t IS 'x';",
             "tablespace \"t\" does not exist",
         ),
+        (
+            "",
+            "ALTER TABLESPACE dba RENAME TO v;",
+            "tablespace \"dba\" does not exist",
+        ),
     ]);
     let mut db = PgCatalog::new().unwrap();
     db.skip_pg_sanity();
@@ -9826,8 +9831,6 @@ fn tablespace_names_and_locations_follow_create_and_rename() {
         "ALTER TABLESPACE t RENAME TO u;",
         "COMMENT ON TABLESPACE u IS 'x';",
         "DROP TABLESPACE u;",
-        "ALTER TABLESPACE dba RENAME TO v;",
-        "COMMENT ON TABLESPACE v IS 'x';",
         "SET allow_system_table_mods = on;",
         "CREATE TABLESPACE pg_w LOCATION '/var/lib/postgresql/ts';",
     ] {

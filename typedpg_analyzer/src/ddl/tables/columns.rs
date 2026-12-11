@@ -1269,7 +1269,7 @@ fn add_column_to(
     // column IF NOT EXISTS didn't skip).
     for c in &cd.constraints {
         if let Some(ast::Node::Constraint(c)) = c.as_ref() {
-            super::check_tablespace_placement(&c.indexspace)?;
+            super::check_tablespace_placement(interp, &c.indexspace)?;
         }
     }
     let children = inherit::children_of(interp, relid);

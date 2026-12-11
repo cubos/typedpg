@@ -285,16 +285,16 @@ pub fn create_table(interp: &mut PgCatalog, stmt: &CreateStmt) -> Result<(), Ddl
         ));
     }
     super::util::check_relation_name_free(interp, nsoid, &name)?;
-    check_tablespace_placement(&stmt.tablespacename)?;
+    check_tablespace_placement(interp, &stmt.tablespacename)?;
     // The indexes of its PRIMARY KEY / UNIQUE / EXCLUDE constraints
     // (USING INDEX TABLESPACE), created by DefineIndex.
     for elt in stmt.constraints.iter().chain(stmt.table_elts.iter()) {
         match elt.as_ref() {
-            Some(ast::Node::Constraint(c)) => check_tablespace_placement(&c.indexspace)?,
+            Some(ast::Node::Constraint(c)) => check_tablespace_placement(interp, &c.indexspace)?,
             Some(ast::Node::ColumnDef(cd)) => {
                 for c in &cd.constraints {
                     if let Some(ast::Node::Constraint(c)) = c.as_ref() {
-                        check_tablespace_placement(&c.indexspace)?;
+                        check_tablespace_placement(interp, &c.indexspace)?;
                     }
                 }
             }
@@ -1048,16 +1048,23 @@ pub fn create_table(interp: &mut PgCatalog, stmt: &CreateStmt) -> Result<(), Ddl
     Ok(())
 }
 
-/// DefineRelation / ATExecSetTableSpace: pg_global holds only the shared
-/// system catalogs. (Other tablespaces are cluster objects the analyzer
-/// doesn't see: any name is taken to exist.)
-pub(crate) fn check_tablespace_placement(tablespace: &str) -> Result<(), DdlError> {
+/// get_tablespace_oid + DefineRelation / ATExecSetTableSpace's placement
+/// rule: an empty name places nowhere (the default), `pg_global` holds only
+/// the shared system catalogs, and any other tablespace named must exist —
+/// `pg_default`, or one the migrations created.
+pub(crate) fn check_tablespace_placement(
+    interp: &PgCatalog,
+    tablespace: &str,
+) -> Result<(), DdlError> {
+    if tablespace.is_empty() {
+        return Ok(());
+    }
     if tablespace == "pg_global" {
         return Err(DdlError::Parse(
             "only shared relations can be placed in pg_global tablespace".into(),
         ));
     }
-    Ok(())
+    super::cluster::check_tablespace(interp, tablespace)
 }
 
 /// `ALTER {TABLE | INDEX | MATERIALIZED VIEW} ALL IN TABLESPACE a [OWNED
@@ -1065,7 +1072,7 @@ pub(crate) fn check_tablespace_placement(tablespace: &str) -> Result<(), DdlErro
 /// neither in to nor out of pg_global, and the roles must exist. Nothing
 /// the analyzer models changes.
 pub fn alter_table_move_all(
-    _interp: &PgCatalog,
+    interp: &PgCatalog,
     stmt: &typedpg_pg_query::ast::AlterTableMoveAllStmt,
 ) -> Result<(), DdlError> {
     if stmt.orig_tablespacename == "pg_global" || stmt.new_tablespacename == "pg_global" {
@@ -1073,15 +1080,17 @@ pub fn alter_table_move_all(
             "cannot move relations in to or out of pg_global tablespace".into(),
         ));
     }
-    // roleSpecsToIds.
+    // Both tablespaces (get_tablespace_oid) and the roles (roleSpecsToIds)
+    // must exist.
+    super::cluster::check_tablespace(interp, &stmt.orig_tablespacename)?;
+    super::cluster::check_tablespace(interp, &stmt.new_tablespacename)?;
     for role in &stmt.roles {
         if let Some(ast::Node::RoleSpec(r)) = role.as_ref()
             && r.roletype == typedpg_pg_query::ast::RoleSpecType::RolespecCstring
-            && !super::session::role_may_exist(&r.rolename)
+            && !super::roles::role_is_known(interp, &r.rolename)
         {
-            return Err(DdlError::Parse(format!(
-                "role \"{}\" does not exist",
-                r.rolename
+            return Err(DdlError::TypeNotFound(super::role_not_exist_message(
+                &r.rolename,
             )));
         }
     }
@@ -1684,7 +1693,7 @@ fn apply_alter_subtype(
         AlterTableType::AtAddConstraint => {
             // DefineIndex, for a constraint's USING INDEX TABLESPACE.
             if let Some(ast::Node::Constraint(c)) = cmd.def.as_ref() {
-                check_tablespace_placement(&c.indexspace)?;
+                check_tablespace_placement(interp, &c.indexspace)?;
                 // transformIndexConstraint takes a system column as found:
                 // a PRIMARY KEY's not-null constraint on it is refused
                 // first, else DefineIndex refuses the index.
@@ -1779,7 +1788,7 @@ fn apply_alter_subtype(
             interp.clustered_indexes.remove(&relid);
             Ok(())
         }
-        AlterTableType::AtSetTableSpace => check_tablespace_placement(&cmd.name),
+        AlterTableType::AtSetTableSpace => check_tablespace_placement(interp, &cmd.name),
         AlterTableType::AtAddOf => typed::add_of(interp, relid, cmd),
         AlterTableType::AtGenericOptions => crate::ddl::fdw::apply_generic_options(
             interp,

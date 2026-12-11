@@ -4,8 +4,8 @@
 //! the ones the migrations create next to the built-in tablespaces.
 
 use typedpg_pg_query::ast::{
-    self, CreateSubscriptionStmt, CreateTableSpaceStmt, DropSubscriptionStmt, DropTableSpaceStmt,
-    FuncCall,
+    self, AlterTableSpaceOptionsStmt, CreateSubscriptionStmt, CreateTableSpaceStmt,
+    DropSubscriptionStmt, DropTableSpaceStmt, FuncCall,
 };
 
 use super::DdlError;
@@ -57,6 +57,18 @@ fn subscription_mut<'a>(interp: &'a mut PgCatalog, name: &str) -> Option<&'a mut
 pub(crate) fn tablespace_exists(interp: &PgCatalog, name: &str) -> bool {
     matches!(name, "pg_default" | "pg_global")
         || interp.cluster_objects.tablespaces.iter().any(|t| t == name)
+}
+
+/// get_tablespace_oid(..., false): the tablespace a statement names must
+/// exist — `pg_default` / `pg_global`, or one the migrations created.
+pub(crate) fn check_tablespace(interp: &PgCatalog, name: &str) -> Result<(), DdlError> {
+    if tablespace_exists(interp, name) {
+        Ok(())
+    } else {
+        Err(DdlError::TypeNotFound(super::tablespace_not_exist_message(
+            name,
+        )))
+    }
 }
 
 /// get_subscription_oid.
@@ -312,6 +324,10 @@ pub(crate) fn create_tablespace(
     if is_reserved_name(interp, &stmt.tablespacename) {
         return Err(reserved_tablespace_name(&stmt.tablespacename));
     }
+    // `OWNER TO role`: get_rolespec_oid — the role must exist.
+    if let Some(owner) = stmt.owner.as_ref() {
+        super::roles::resolve_role_spec(interp, owner)?;
+    }
     if tablespace_exists(interp, &stmt.tablespacename) {
         return Err(DdlError::DuplicateObject(format!(
             "tablespace \"{}\" already exists",
@@ -339,9 +355,9 @@ fn reserved_tablespace_name(name: &str) -> DdlError {
 }
 
 /// ALTER TABLESPACE ... RENAME TO (RenameTableSpace, PostgreSQL 19): the
-/// new name isn't reserved, has no newline or carriage return and is free.
-/// A tablespace the migrations didn't create is assumed to exist, as for
-/// placement (a DBA creates them); it goes by its new name afterwards.
+/// new name isn't reserved, has no newline or carriage return and is free,
+/// and the tablespace named must exist — `pg_default` / `pg_global`, or one
+/// the migrations created; it goes by its new name afterwards.
 /// (`pg_default` and `pg_global` can be renamed too, but the catalog keeps
 /// their names.)
 pub(crate) fn rename_tablespace(
@@ -362,41 +378,88 @@ pub(crate) fn rename_tablespace(
             "tablespace \"{new}\" already exists"
         )));
     }
-    let objects = &mut interp.cluster_objects.tablespaces;
-    match objects.iter_mut().find(|t| *t == old) {
-        Some(t) => new.clone_into(t),
-        None if !matches!(old.as_str(), "pg_default" | "pg_global") => objects.push(new.clone()),
-        None => {}
+    if !tablespace_exists(interp, old) {
+        if stmt.missing_ok {
+            return Ok(());
+        }
+        return Err(DdlError::TypeNotFound(super::tablespace_not_exist_message(
+            old,
+        )));
+    }
+    if let Some(t) = interp
+        .cluster_objects
+        .tablespaces
+        .iter_mut()
+        .find(|t| *t == old)
+    {
+        new.clone_into(t);
     }
     Ok(())
 }
 
+/// Whether `name` is a database a fresh PostgreSQL holds — `postgres`,
+/// `template0`, `template1` — or the database this catalog runs in, when
+/// the caller told its name ([`PgCatalog::set_database_name`]).
+fn database_exists(interp: &PgCatalog, name: &str) -> bool {
+    matches!(name, "postgres" | "template0" | "template1")
+        || interp.session_identity.database() == Some(name)
+}
+
 /// ALTER DATABASE ... RENAME TO (RenameDatabase, PostgreSQL 19): no
 /// newline or carriage return in the new name, checked before the database
-/// is looked up. Databases are cluster objects the analyzer doesn't see:
-/// the one named is assumed to exist and the new name to be free.
-pub(crate) fn rename_database(stmt: &typedpg_pg_query::ast::RenameStmt) -> Result<(), DdlError> {
+/// is looked up; then the database named must exist (see
+/// [`database_exists`]) and the new name be free.
+pub(crate) fn rename_database(
+    interp: &PgCatalog,
+    stmt: &typedpg_pg_query::ast::RenameStmt,
+) -> Result<(), DdlError> {
     if stmt.newname.contains(['\n', '\r']) {
         return Err(DdlError::Parse(format!(
             "database name \"{}\" contains a newline or carriage return character",
             stmt.newname
         )));
     }
+    if !database_exists(interp, &stmt.subname) {
+        if stmt.missing_ok {
+            return Ok(());
+        }
+        return Err(DdlError::TypeNotFound(format!(
+            "database \"{}\" does not exist",
+            stmt.subname
+        )));
+    }
+    if stmt.newname != stmt.subname && database_exists(interp, &stmt.newname) {
+        return Err(DdlError::DuplicateObject(format!(
+            "database \"{}\" already exists",
+            stmt.newname
+        )));
+    }
     Ok(())
+}
+
+/// `ALTER TABLESPACE name SET / RESET (...)`
+/// (AlterTableSpaceOptions): the tablespace must exist.
+pub(crate) fn alter_tablespace_options(
+    interp: &PgCatalog,
+    stmt: &AlterTableSpaceOptionsStmt,
+) -> Result<(), DdlError> {
+    check_tablespace(interp, &stmt.tablespacename)
 }
 
 pub(crate) fn drop_tablespace(
     interp: &mut PgCatalog,
     stmt: &DropTableSpaceStmt,
 ) -> Result<(), DdlError> {
+    let existed = tablespace_exists(interp, &stmt.tablespacename);
     let objects = &mut interp.cluster_objects.tablespaces;
     let before = objects.len();
     objects.retain(|t| *t != stmt.tablespacename);
     if objects.len() == before && !stmt.missing_ok {
-        return Err(DdlError::TypeNotFound(format!(
-            "tablespace \"{}\" does not exist",
-            stmt.tablespacename
-        )));
+        return Err(DdlError::TypeNotFound(if existed {
+            format!("tablespace \"{}\" does not exist", stmt.tablespacename)
+        } else {
+            super::tablespace_not_exist_message(&stmt.tablespacename)
+        }));
     }
     Ok(())
 }

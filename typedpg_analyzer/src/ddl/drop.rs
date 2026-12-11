@@ -272,8 +272,8 @@ fn drop_relation(
         }
         // RangeVarGetRelidExtended: a schema named explicitly must exist.
         if names.len() > 1 {
-            return Err(DdlError::TableNotFound(format!(
-                "schema \"{schema}\" does not exist"
+            return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                &schema,
             )));
         }
         return Err(DdlError::TableNotFound(format!(
@@ -780,8 +780,8 @@ fn drop_index(
         }
         // RangeVarGetRelidExtended: a schema named explicitly must exist.
         if names.len() > 1 {
-            return Err(DdlError::TableNotFound(format!(
-                "schema \"{schema}\" does not exist"
+            return Err(DdlError::TableNotFound(super::schema_not_exist_message(
+                &schema,
             )));
         }
         return Err(DdlError::DependencyError(format!(
@@ -990,8 +990,8 @@ fn drop_type(
                 if missing_ok {
                     return Ok(());
                 }
-                return Err(DdlError::TypeNotFound(format!(
-                    "schema \"{schema}\" does not exist"
+                return Err(DdlError::TypeNotFound(super::schema_not_exist_message(
+                    &schema,
                 )));
             };
             let Some(type_oid) = interp.type_by_qname.get(&(nsoid, name.clone())).copied() else {
@@ -2137,8 +2137,8 @@ fn drop_schema(
         if missing_ok {
             return Ok(());
         }
-        return Err(DdlError::DependencyError(format!(
-            "schema \"{name}\" does not exist"
+        return Err(DdlError::DependencyError(super::schema_not_exist_message(
+            &name,
         )));
     };
     // findDependentObjects: a built-in schema (`pg_catalog`, `pg_toast`)
