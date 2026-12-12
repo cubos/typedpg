@@ -7,8 +7,9 @@
 //! knows (a constant, a `format()` or concatenation of known values),
 //! `PERFORM`, `RAISE`, assignments, nested `BEGIN ... END` blocks, `RETURN`,
 //! an `IF` or `EXIT WHEN` whose condition it can decide, and loops over
-//! constants (`FOREACH x IN ARRAY ARRAY[...]`, `FOR r IN SELECT * FROM
-//! (VALUES ...)`, `FOR i IN 1..3`), iteration by iteration. A value is
+//! constants (`FOREACH x [SLICE n] IN ARRAY <known array>`, `FOR r IN
+//! SELECT * FROM (VALUES ...)`, `FOR i IN 1..3`), iteration by iteration.
+//! A value is
 //! tracked symbolically ([`super::symbolic`]); a condition is decided from
 //! the variables' values, or from the catalog for the few catalog views
 //! whose rows it holds (`EXISTS (SELECT FROM pg_roles WHERE rolname = ...)`,
@@ -1045,10 +1046,13 @@ impl Run {
                 }
             }
             Stmt::ForeachA(s) => {
-                let elements = (s.slice == 0)
-                    .then(|| expr_query(s.expr.as_ref()))
-                    .flatten()
-                    .and_then(|q| symbolic::array_elements(&Live(self, interp), q));
+                let elements = expr_query(s.expr.as_ref()).and_then(|q| {
+                    if s.slice == 0 {
+                        symbolic::array_elements(&Live(self, interp), q)
+                    } else {
+                        symbolic::array_slices(&Live(self, interp), q, s.slice)
+                    }
+                });
                 match elements {
                     Some(elements) if elements.len() <= MAX_ITERATIONS => {
                         let bindings = elements.into_iter().map(Binding::Value).collect();
@@ -1633,10 +1637,13 @@ impl Run {
                 self.taint_loop(interp, &s.body, target, found);
             }
             Stmt::ForeachA(s) => {
-                let elements = (s.slice == 0)
-                    .then(|| expr_query(s.expr.as_ref()))
-                    .flatten()
-                    .and_then(|q| symbolic::array_elements(self, q));
+                let elements = expr_query(s.expr.as_ref()).and_then(|q| {
+                    if s.slice == 0 {
+                        symbolic::array_elements(self, q)
+                    } else {
+                        symbolic::array_slices(self, q, s.slice)
+                    }
+                });
                 let binding = match elements {
                     Some(elements) => join_bindings(elements.into_iter().map(Binding::Value)),
                     None => Binding::Value(Val::any()),

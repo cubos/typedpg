@@ -426,12 +426,11 @@ pub(crate) fn catalog_role_id(interp: &PgCatalog, name: &str) -> Option<RoleId> 
 }
 
 /// Whether a role named `name` may exist without the catalog holding it:
-/// code the analyzer couldn't follow may have created it (see
-/// [`super::uncertain`]), or it is the connecting user the caller named —
-/// a session cannot run as a role that does not exist.
+/// it is the connecting user the caller named — a session cannot run as
+/// a role that does not exist. (Code the analyzer couldn't follow that
+/// may have created roles fails its statement; see [`super::uncertain`].)
 fn role_may_be_unseen(interp: &PgCatalog, name: &str) -> bool {
-    interp.roles.uncertain.created_roles.contains(name)
-        || interp.session_identity.connecting_user() == Some(name)
+    interp.session_identity.connecting_user() == Some(name)
 }
 
 /// Whether `name` names a role the catalog knows exists (see
@@ -441,9 +440,8 @@ pub(crate) fn role_is_known(interp: &PgCatalog, name: &str) -> bool {
 }
 
 /// The role named `name` (`get_rolespec_oid(..., false)`): it must exist in
-/// the catalog, or be one code the analyzer couldn't follow may have
-/// created — naming any other role is PG's `role "x" does not exist`, with
-/// the `extra_migrations` hint.
+/// the catalog, or be the connecting user — naming any other role is PG's
+/// `role "x" does not exist`, with the `extra_migrations` hint.
 pub(crate) fn role_id_by_name(interp: &mut PgCatalog, name: &str) -> Result<RoleId, DdlError> {
     if let Some(id) = catalog_role_id(interp, name) {
         return Ok(id);
@@ -1208,8 +1206,8 @@ pub fn drop_role(
         };
         let Some(id) = interp.roles.id(&name).map(|id| interp.roles.canonical(id)) else {
             if stmt.missing_ok || role_may_be_unseen(interp, &name) {
-                // `IF EXISTS`, or a role code the analyzer couldn't follow
-                // may have created: nothing the model knows how to drop.
+                // `IF EXISTS`, or the connecting user: nothing the model
+                // knows how to drop.
                 continue;
             }
             return Err(DdlError::TypeNotFound(super::role_not_exist_message(&name)));

@@ -151,6 +151,207 @@ fn loops_over_constants_run_each_iteration() {
     );
 }
 
+/// The setup of the trigger toggling tests, at prefix `p` (unique per
+/// test: roles are cluster-global under `pg_sanity`): a granting
+/// trigger on both tables (it fires on INSERT/UPDATE, so whether it is
+/// disabled is observable: firing it would grant).
+fn trigger_setup(p: &str) -> String {
+    format!(
+        "CREATE ROLE {p}_app;
+         CREATE TABLE {p}_secret (id int);
+         CREATE FUNCTION {p}_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           EXECUTE 'GRANT SELECT ON {p}_secret TO {p}_app';
+           RETURN NEW;
+         END $$;
+         CREATE TABLE {p}_a (x text);
+         CREATE TABLE {p}_b (y text);
+         CREATE TRIGGER {p}_grant_a BEFORE INSERT OR UPDATE ON {p}_a
+           FOR EACH ROW EXECUTE FUNCTION {p}_grant();
+         CREATE TRIGGER {p}_grant_b BEFORE INSERT OR UPDATE ON {p}_b
+           FOR EACH ROW EXECUTE FUNCTION {p}_grant();"
+    )
+}
+
+/// The plain rewrite: `tables` is a constant array (grown with `||`
+/// from its DECLARE default), so the `ALTER TABLE … DISABLE/ENABLE
+/// TRIGGER USER` loops over it are certain statements.
+fn toggling_do_block(p: &str, enable: bool) -> String {
+    let enable_loop = if enable {
+        "FOREACH one IN ARRAY tables LOOP
+           EXECUTE format('ALTER TABLE %I ENABLE TRIGGER USER', one);
+         END LOOP;"
+    } else {
+        ""
+    };
+    format!(
+        "DO $map$
+         DECLARE
+           tables text[] := ARRAY['{p}_a','{p}_b'];
+           one text;
+         BEGIN
+           tables := tables || ARRAY['{p}_a'];
+           FOREACH one IN ARRAY tables LOOP
+             EXECUTE format('ALTER TABLE %I DISABLE TRIGGER USER', one);
+           END LOOP;
+           UPDATE {p}_a SET x = x;
+           {enable_loop}
+         END $map$;"
+    )
+}
+
+/// The migration as first written: `tables` comes from a `SELECT … INTO`
+/// over `unnest` of a known constant. The analyzer evaluates no query,
+/// so the loops over it are not followable and the DO block fails.
+fn toggling_do_block_from_select(p: &str) -> String {
+    format!(
+        "DO $map$
+         DECLARE
+           columns constant text[][] := ARRAY[['{p}_a','x'],['{p}_b','y'],['{p}_a','x']];
+           tables text[];
+           one text;
+         BEGIN
+           SELECT array_agg(DISTINCT t) INTO tables FROM unnest(columns[:][1:1]) AS t;
+           tables := tables || ARRAY['{p}_a'];
+           FOREACH one IN ARRAY tables LOOP
+             EXECUTE format('ALTER TABLE %I DISABLE TRIGGER USER', one);
+           END LOOP;
+           UPDATE {p}_a SET x = x;
+           FOREACH one IN ARRAY tables LOOP
+             EXECUTE format('ALTER TABLE %I ENABLE TRIGGER USER', one);
+           END LOOP;
+         END $map$;"
+    )
+}
+
+#[test]
+fn a_do_block_toggling_triggers_over_known_tables_runs_certainly() {
+    // Disable then enable over the known tables: the UPDATE in between
+    // writes rows with the triggers off (no grant), and afterwards the
+    // triggers are enabled again — an INSERT fires the granting
+    // trigger, which fails that statement.
+    let p = "uncmap";
+    assert_denied_on_secret(
+        &build_db(&[(
+            "0001.sql",
+            &format!("{}\n{}", trigger_setup(p), toggling_do_block(p, true)),
+        )]),
+        p,
+    );
+    let mut db = build_db(&[(
+        "0001.sql",
+        &format!("{}\n{}", trigger_setup(p), toggling_do_block(p, true)),
+    )]);
+    let err = db
+        .apply_migration(
+            "0002_insert.sql",
+            &format!("INSERT INTO {p}_a VALUES ('v');"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "typedpg can't follow what the code this statement runs does to the schema: \
+             it may grant or revoke privileges"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_do_block_disabling_triggers_over_known_tables_leaves_them_disabled() {
+    // Without the enable loop the DISABLE is certain either way: the
+    // trigger state afterwards is exactly what a plain `ALTER TABLE …
+    // DISABLE TRIGGER USER` leaves (the INSERT does not fire it).
+    let p = "uncdis";
+    let mut db = build_db(&[(
+        "0001.sql",
+        &format!("{}\n{}", trigger_setup(p), toggling_do_block(p, false)),
+    )]);
+    db.apply_sql(&format!("INSERT INTO {p}_a VALUES ('v');"))
+        .unwrap();
+    assert_denied_on_secret(&db, p);
+    drop(db);
+    // The same state from the plain statement, for comparison.
+    let db = build_db(&[(
+        "0001.sql",
+        &format!(
+            "{}\nALTER TABLE {p}_a DISABLE TRIGGER USER;\n\
+             ALTER TABLE {p}_b DISABLE TRIGGER USER;",
+            trigger_setup(p)
+        ),
+    )]);
+    assert_denied_on_secret(&db, p);
+}
+
+#[test]
+fn a_do_block_toggling_triggers_over_a_select_into_fails_the_migration() {
+    // No query is evaluated: which tables the loops disable and enable
+    // (and the UPDATE between them) can't be followed, so the DO block
+    // fails — rewrite it over a constant array, as above.
+    let p = "unctogsel";
+    fails_structurally(
+        &[(
+            "0001.sql",
+            &format!("{}\n{}", trigger_setup(p), toggling_do_block_from_select(p)),
+        )],
+        "this DO block",
+        TRIGGERS,
+    );
+}
+
+fn assert_denied_on_secret(db: &PgCatalog, p: &str) {
+    assert_denied(
+        db,
+        &format!("{p}_app"),
+        &format!("SELECT id FROM {p}_secret"),
+        &format!("{p}_secret"),
+    );
+}
+
+#[test]
+fn loops_over_known_array_values_run_each_iteration() {
+    // No query is evaluated: loops run over constants — a literal
+    // (SLICE rows subscripted in the body), a variable's array grown
+    // with `||` from NULL and from a DECLARE default, a subscript
+    // slice of a two-dimensional one.
+    let db = build_db(&[(
+        "0001.sql",
+        "DO $$
+         DECLARE pair text[]; one text;
+         BEGIN
+           FOREACH pair SLICE 1 IN ARRAY ARRAY[['uc_a','x'],['uc_b','y']] LOOP
+             EXECUTE format('CREATE TABLE %I (%I text)', pair[1], pair[2]);
+           END LOOP;
+           FOREACH one IN ARRAY ARRAY['uc_e'] LOOP
+             EXECUTE format('CREATE TABLE %I (id int)', one);
+           END LOOP;
+         END $$;
+         DO $$
+         DECLARE
+           columns constant text[][] := ARRAY[['uc_f','x'],['uc_g','y']];
+           tables text[];
+           one text;
+         BEGIN
+           tables := tables || ARRAY['uc_h'];
+           tables := tables || ARRAY['uc_i','uc_j'];
+           FOREACH one IN ARRAY columns[:][1:1] LOOP
+             EXECUTE format('CREATE TABLE %I (id int)', one);
+           END LOOP;
+           FOREACH one IN ARRAY tables LOOP
+             EXECUTE format('CREATE TABLE %I (id int)', one);
+           END LOOP;
+         END $$;",
+    )]);
+    for table in [
+        "uc_a", "uc_b", "uc_e", "uc_f", "uc_g", "uc_h", "uc_i", "uc_j",
+    ] {
+        relation(&db, table);
+    }
+    db.analyze("SELECT x FROM uc_a").unwrap();
+    db.analyze("SELECT y FROM uc_b").unwrap();
+}
+
 #[test]
 fn search_path_saved_and_restored_through_variables() {
     // An extension script's idiom: save the setting, change it, restore

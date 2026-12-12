@@ -520,7 +520,11 @@ fn write_effects(
             .iter()
             .any(|a| a.attgenerated == Some(crate::pg_catalog::AttGenerated::Stored));
         for trigger in interp.triggers.get(&rel).into_iter().flatten() {
-            if trigger.events & events == 0 {
+            // A disabled trigger (`tgenabled = 'D'`, by `DISABLE
+            // TRIGGER`) fires in no session, whatever its role.
+            if trigger.state == super::triggers::TriggerState::Disabled
+                || trigger.events & events == 0
+            {
                 continue;
             }
             let update_of_skipped = events == TRIGGER_TYPE_UPDATE
