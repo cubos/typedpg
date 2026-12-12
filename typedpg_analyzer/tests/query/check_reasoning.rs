@@ -485,7 +485,14 @@ fn a_case_branch_whose_when_is_refuted_is_never_the_result() {
         &db,
         "SELECT CASE WHEN lvl > 2 THEN x ELSE 0 END AS r FROM k",
     );
-    // A NOT VALID constraint is trusted, a NOT ENFORCED one isn't.
+    // A NOT VALID constraint proves nothing of stored rows until it is
+    // validated; a NOT ENFORCED one never does. After VALIDATE, types.
+    nullable(
+        &db,
+        "SELECT CASE WHEN kind = 'z' THEN NULL ELSE 'x' END AS r FROM kn",
+    );
+    db.apply_sql("ALTER TABLE kn VALIDATE CONSTRAINT kn_kind;")
+        .unwrap();
     nn(
         &db,
         "SELECT CASE WHEN kind = 'z' THEN NULL ELSE 'x' END AS r FROM kn",

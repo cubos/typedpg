@@ -345,6 +345,11 @@ pub(crate) struct DomainConstraint {
     /// What a CHECK's operators and functions resolved to when it was
     /// created (PG keeps them by OID).
     pub(crate) trusted: Option<crate::nonnull::TrustedNodes>,
+    /// `pg_constraint.convalidated`: not added `NOT VALID`, or validated
+    /// since. A value already of the domain type may break a constraint
+    /// that is not validated, so inference over stored values ignores it
+    /// (values being coerced to the domain are still checked).
+    pub(crate) validated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +448,7 @@ fn add_domain_constraint(
         allowed,
         expr,
         trusted,
+        validated: !c.skip_validation,
     });
     Ok(())
 }
@@ -706,6 +712,11 @@ pub fn alter_domain(
                     stmt.name,
                     parts.join("."),
                 )));
+            }
+            if stmt.subtype == AlterDomainType::AdValidateConstraint {
+                for constraint in constraints.iter_mut().filter(|c| c.name == stmt.name) {
+                    constraint.validated = true;
+                }
             }
         }
         // SET DEFAULT: cooked like the domain's own DEFAULT

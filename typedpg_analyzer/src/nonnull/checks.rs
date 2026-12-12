@@ -1,13 +1,15 @@
 //! A table's CHECK constraints as knowledge about its rows.
 //!
-//! Every row of a table satisfies its CHECK constraints: each one is TRUE
-//! or NULL — *not FALSE* — for it. A constraint is assumed to hold as
-//! declared, `NOT VALID` included (only `NOT ENFORCED` ones are skipped):
-//! what the schema states is taken to be true of the data. So are the
-//! constraints PG implies: a partition's bound (`get_qual_from_partbound`:
-//! a range key is never NULL, a list key is one of its values) and a
-//! `MATCH FULL` foreign key's all-or-nothing NULLs. The reasoning over the
-//! clauses they read as lives in [`super::logic`].
+//! Every row of a table satisfies its validated CHECK constraints: each
+//! one is TRUE or NULL — *not FALSE* — for it. Only constraints PG has
+//! checked against every row count (`convalidated` and `conenforced`):
+//! rows older than a `NOT VALID` constraint may break it, and a
+//! deferrable foreign key may be violated until COMMIT, so neither is
+//! evidence about stored rows. So are the constraints PG implies: a
+//! partition's bound (`get_qual_from_partbound`: a range key is never
+//! NULL, a list key is one of its values) and a validated, non-deferrable
+//! `MATCH FULL` foreign key's all-or-nothing NULLs. The reasoning over
+//! the clauses they read as lives in [`super::logic`].
 //!
 //! A comparison (and a `num_nulls` call) is read only when it resolved to
 //! the built-in one when the constraint was created — as PG keeps it, by
@@ -48,27 +50,25 @@ impl ClauseSet {
         // DDL statement runs: it changes the catalog as it goes (a view's
         // nullability is worked out again after a constraint is dropped).
         if crate::expr::inline::resolving() {
-            return Self::build(snapshot, relid, false);
+            return Self::build(snapshot, relid);
         }
         let cache = snapshot.relation_checks.clone();
         if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&relid).cloned()) {
             return hit;
         }
-        let built = Self::build(snapshot, relid, false);
+        let built = Self::build(snapshot, relid);
         if let Ok(mut c) = cache.lock() {
             c.insert(relid, built.clone());
         }
         built
     }
 
-    /// `validated_only`: leave out the `NOT VALID` CHECK constraints and the
-    /// foreign keys' all-or-nothing NULLs — only what PostgreSQL has checked
-    /// of every row there is (see [`Self::fixed_value`]).
-    fn build(
-        snapshot: &PgCatalog,
-        relid: PgClassOid,
-        validated_only: bool,
-    ) -> Option<RelationChecks> {
+    /// Only what PostgreSQL has checked of every row there is: `NOT VALID`
+    /// CHECK constraints (and a foreign key's all-or-nothing NULLs when it
+    /// is `NOT VALID` or deferrable) are left out — rows older than the
+    /// constraint may break it, and a deferrable one may be violated until
+    /// COMMIT (see [`Self::fixed_value`]).
+    fn build(snapshot: &PgCatalog, relid: PgClassOid) -> Option<RelationChecks> {
         let has_children = snapshot.pg_inherits.iter().any(|i| i.inhparent == relid);
         let partitioned = snapshot
             .pg_class
@@ -92,7 +92,7 @@ impl ClauseSet {
                 c.conrelid == relid
                     && c.contype == crate::pg_catalog::ConType::Check
                     && c.conenforced
-                    && (c.convalidated || !validated_only)
+                    && c.convalidated
             })
             .collect();
         constraints.sort_by_key(|c| c.oid);
@@ -130,7 +130,7 @@ impl ClauseSet {
             }
         }
         clauses.extend(partition_clauses(snapshot, relid));
-        if (!has_children || partitioned) && !validated_only {
+        if !has_children || partitioned {
             clauses.extend(match_full_clauses(snapshot, relid));
         }
         if clauses.is_empty() {
@@ -163,7 +163,7 @@ impl ClauseSet {
         else {
             return false;
         };
-        let Some(set) = Self::build(snapshot, relid, true) else {
+        let Some(set) = Self::build(snapshot, relid) else {
             return false;
         };
         let non_null = |c: &str| c == column;
@@ -378,10 +378,11 @@ impl ClauseSet {
 
     /// Whether `new_expr` — a conjunct of an enforced CHECK constraint of
     /// relation `new_relid` of `new_snapshot`, its operators and functions
-    /// resolved as `new_trust` says — is weakly implied by the enforced
+    /// resolved as `new_trust` says — is weakly implied by the validated
     /// CHECK constraints of relation `old_relid` of `old_snapshot`: every
     /// row for which none of them is FALSE is a row for which it isn't
-    /// either. A new constraint on a column may then reject no row the
+    /// either. (`NOT VALID` ones prove nothing of stored rows, so they are
+    /// left out.) A new constraint on a column may then reject no row the
     /// deployed schema let through.
     ///
     /// Columns are compared by name: one whose type or collation differs
@@ -454,6 +455,7 @@ impl ClauseSet {
                 c.conrelid == old_relid
                     && c.contype == crate::pg_catalog::ConType::Check
                     && c.conenforced
+                    && c.convalidated
             })
             .collect();
         constraints.sort_by_key(|c| c.oid);
@@ -534,10 +536,11 @@ impl ClauseSet {
     }
 }
 
-/// The top-level conjuncts of the enforced CHECK constraints of relation
+/// The top-level conjuncts of the validated CHECK constraints of relation
 /// `relid` that bind every row a scan of it returns (a `NO INHERIT` one
-/// doesn't when the relation has children, as in [`RelationChecks::of`]),
-/// each with what its constraint resolved to when it was created.
+/// doesn't when the relation has children, as in [`RelationChecks::of`];
+/// a `NOT VALID` one doesn't bind rows stored before it), each with what
+/// its constraint resolved to when it was created.
 fn binding_conjuncts(
     snapshot: &PgCatalog,
     relid: PgClassOid,
@@ -547,7 +550,10 @@ fn binding_conjuncts(
     let has_children = snapshot.pg_inherits.iter().any(|i| i.inhparent == relid);
     let mut out = Vec::new();
     for con in snapshot.pg_constraint.values().filter(|c| {
-        c.conrelid == relid && c.contype == crate::pg_catalog::ConType::Check && c.conenforced
+        c.conrelid == relid
+            && c.contype == crate::pg_catalog::ConType::Check
+            && c.conenforced
+            && c.convalidated
     }) {
         let Some(def) = snapshot.check_defs.get(&con.oid) else {
             continue;
@@ -896,8 +902,10 @@ fn below_not_null(snapshot: &PgCatalog, rel: PgClassOid, depth: u32) -> HashSet<
 }
 
 /// A `MATCH FULL` foreign key of `relid` over several columns: its
-/// columns are all NULL or none is (`RI_FKey_check` rejects a mix). Not
-/// with the relation's RI triggers disabled.
+/// columns are all NULL or none is (`RI_FKey_check` rejects a mix). Only
+/// a validated, non-deferrable one proves it of stored rows (a `NOT
+/// VALID` one never checked them; a deferrable one may be violated until
+/// COMMIT), and not with the relation's RI triggers disabled.
 fn match_full_clauses(snapshot: &PgCatalog, relid: PgClassOid) -> Vec<Clause> {
     if crate::ddl::tables::inherit::fk_triggers_disabled(snapshot, relid) {
         return Vec::new();
@@ -911,11 +919,12 @@ fn match_full_clauses(snapshot: &PgCatalog, relid: PgClassOid) -> Vec<Clause> {
             c.conrelid == relid
                 && c.contype == crate::pg_catalog::ConType::ForeignKey
                 && c.conenforced
+                && c.convalidated
                 && c.conkey.len() > 1
                 && snapshot
                     .fk_details
                     .get(&c.oid)
-                    .is_some_and(|d| d.match_full())
+                    .is_some_and(|d| d.match_full() && !d.deferrable())
         })
         .collect();
     fks.sort_by_key(|c| c.oid);

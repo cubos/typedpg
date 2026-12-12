@@ -1717,9 +1717,9 @@ fn on_equalities(
 /// keeping every row of one of those ([`NullabilityContext::side_keeps_rows_of`]).
 /// The child's key columns may come through a subquery, CTE, view or
 /// aliased join too, as long as they are passed through from one scan of
-/// the child table (see [`crate::scope::Origin`]). The constraint is
-/// assumed to hold, `NOT VALID` or deferrable as it may be; a `NOT
-/// ENFORCED` one isn't, nor one into a table with row security.
+/// the child table (see [`crate::scope::Origin`]). Only a validated,
+/// non-deferrable, enforced one counts ([`fk_follows`]); nor does one
+/// into a table with row security.
 ///
 /// A join of a table's rows to the same table on the same columns is
 /// matched just the same: each row finds itself (a btree `=` is

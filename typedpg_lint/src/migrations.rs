@@ -2543,6 +2543,9 @@ impl MigrationLinter<'_> {
         self.schema_rule(catalog, Rule::PreferJsonb, |linter, catalog| {
             linter.prefer_jsonb(catalog)
         });
+        self.schema_rule(catalog, Rule::UnvalidatedConstraint, |linter, catalog| {
+            linter.unvalidated_constraint(catalog)
+        });
         self.schema_rule(catalog, Rule::TableWithoutPrimaryKey, |linter, catalog| {
             linter.table_without_primary_key(catalog)
         });
@@ -2984,6 +2987,66 @@ impl MigrationLinter<'_> {
     /// is the one reported. An inheritance child is reported: a primary key
     /// is not inherited (only partitions clone their parent's). Temporary
     /// tables are skipped.
+    /// Constraints left `NOT VALID` at the end of the migrations: rows
+    /// stored before them may break them, so typedpg does not rely on
+    /// them (nullability, foreign-key joins, proofs) until a
+    /// `VALIDATE CONSTRAINT` checks those rows. Only a constraint's own
+    /// row counts — a partition's or child's clone is validated with its
+    /// parent — and a `NOT ENFORCED` one is never validated, so it is
+    /// not reported. Deferrable constraints are a deliberate design (they
+    /// hold at COMMIT), not reported.
+    fn unvalidated_constraint(&self, catalog: &PgCatalog) -> Vec<SchemaFinding> {
+        let mut constraints: Vec<_> = catalog
+            .iter_constraints()
+            .filter(|constraint| {
+                matches!(
+                    constraint.contype,
+                    ConType::Check | ConType::ForeignKey | ConType::NotNull
+                ) && constraint.conenforced
+                    && !constraint.convalidated
+                    && constraint.conislocal
+                    && constraint.coninhcount == 0
+            })
+            .collect();
+        constraints.sort_by_key(|constraint| constraint.oid);
+        let mut out = Vec::new();
+        for constraint in constraints {
+            let Some(class) = catalog.class_row(constraint.conrelid) else {
+                continue;
+            };
+            if !matches!(class.relkind, RelKind::Table | RelKind::Partitioned)
+                || catalog
+                    .namespace_name(class.relnamespace)
+                    .is_some_and(|name| name == "information_schema" || name.starts_with("pg_"))
+            {
+                continue;
+            }
+            let table = qualified_name(catalog, class);
+            let name = quote_identifier(&constraint.conname);
+            let validate = format!("ALTER TABLE {table} VALIDATE CONSTRAINT {name};");
+            out.push(SchemaFinding {
+                object: CreatedObject::Constraint(constraint.oid),
+                raw: RawFinding {
+                    span: 0..0,
+                    message: format!(
+                        "constraint {name} on table {table} is NOT VALID: typedpg \
+                         doesn't rely on it until it is validated"
+                    ),
+                    help: Some(format!(
+                        "{validate} VALIDATE CONSTRAINT takes a SHARE UPDATE EXCLUSIVE \
+                         lock, which doesn't block reads or writes"
+                    )),
+                    fix: Vec::new(),
+                },
+                help_in_new_migration: Some(format!(
+                    "in a new migration: {validate} VALIDATE CONSTRAINT takes a SHARE \
+                     UPDATE EXCLUSIVE lock, which doesn't block reads or writes"
+                )),
+            });
+        }
+        out
+    }
+
     fn table_without_primary_key(&self, catalog: &PgCatalog) -> Vec<SchemaFinding> {
         let with_primary_key: HashSet<PgClassOid> = catalog
             .iter_constraints()
@@ -8273,6 +8336,134 @@ mod tests {
         );
         assert!(
             only(&findings, Rule::TableWithoutPrimaryKey).is_empty(),
+            "{findings:?}"
+        );
+    }
+
+    // ── unvalidated_constraint ───────────────────────────────────────────────
+
+    #[test]
+    fn unvalidated_constraint_reports_constraints_left_not_valid() {
+        let text = "CREATE TABLE users (id integer PRIMARY KEY, email text);
+                    CREATE TABLE posts (id integer PRIMARY KEY, author_id integer, title text);
+                    ALTER TABLE users ADD CONSTRAINT users_email_nn CHECK (email IS NOT NULL) NOT VALID;
+                    ALTER TABLE posts ADD CONSTRAINT posts_author_fk FOREIGN KEY (author_id) REFERENCES users (id) NOT VALID;
+                    ALTER TABLE posts ADD CONSTRAINT posts_title_nn NOT NULL title NOT VALID;
+                    ALTER TABLE posts ADD CONSTRAINT posts_title_check CHECK (title <> '') NOT ENFORCED;
+                    ALTER TABLE posts ADD CONSTRAINT posts_deferred FOREIGN KEY (author_id) REFERENCES users (id) DEFERRABLE INITIALLY DEFERRED;";
+        let findings = lint(
+            &[("001_all.sql", text, MigrationLint::All)],
+            true,
+            &LintOptions::default(),
+        );
+        let found = only(&findings, Rule::UnvalidatedConstraint);
+        let spans: Vec<&str> = found
+            .iter()
+            .map(|f| &text[f.finding.span.clone()])
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                "ALTER TABLE users ADD CONSTRAINT users_email_nn CHECK (email IS NOT NULL) NOT VALID",
+                "ALTER TABLE posts ADD CONSTRAINT posts_author_fk FOREIGN KEY (author_id) REFERENCES users (id) NOT VALID",
+                "ALTER TABLE posts ADD CONSTRAINT posts_title_nn NOT NULL title NOT VALID",
+            ],
+            "{findings:?}"
+        );
+        assert_eq!(found[0].finding.severity, Severity::Warning);
+        assert_eq!(
+            found[0].finding.message,
+            "constraint users_email_nn on table public.users is NOT VALID: typedpg \
+             doesn't rely on it until it is validated"
+        );
+        assert_eq!(
+            found[0].finding.help.as_deref(),
+            Some(
+                "ALTER TABLE public.users VALIDATE CONSTRAINT users_email_nn; VALIDATE \
+                 CONSTRAINT takes a SHARE UPDATE EXCLUSIVE lock, which doesn't block \
+                 reads or writes"
+            )
+        );
+        assert!(found[0].finding.fix.is_empty());
+    }
+
+    #[test]
+    fn unvalidated_constraint_disappears_after_validate() {
+        let findings = lint(
+            &[
+                (
+                    "001_add.sql",
+                    "CREATE TABLE t (id integer PRIMARY KEY, x integer);
+                     ALTER TABLE t ADD CONSTRAINT t_x CHECK (x IS NOT NULL) NOT VALID;",
+                    MigrationLint::All,
+                ),
+                (
+                    "002_validate.sql",
+                    "ALTER TABLE t VALIDATE CONSTRAINT t_x;",
+                    MigrationLint::All,
+                ),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        assert!(
+            only(&findings, Rule::UnvalidatedConstraint).is_empty(),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn unvalidated_constraint_quotes_odd_names() {
+        let text = "CREATE TABLE \"My Table\" (id integer PRIMARY KEY, \"odd col\" integer);
+                    ALTER TABLE \"My Table\" ADD CONSTRAINT \"odd \"\"name\"\"\" CHECK (\"odd col\" IS NOT NULL) NOT VALID;";
+        let findings = lint(
+            &[("001_all.sql", text, MigrationLint::All)],
+            true,
+            &LintOptions::default(),
+        );
+        let found = only(&findings, Rule::UnvalidatedConstraint);
+        assert_eq!(found.len(), 1, "{findings:?}");
+        assert_eq!(
+            found[0].finding.message,
+            "constraint \"odd \"\"name\"\"\" on table public.\"My Table\" is NOT VALID: \
+             typedpg doesn't rely on it until it is validated"
+        );
+        assert_eq!(
+            found[0].finding.help.as_deref(),
+            Some(
+                "ALTER TABLE public.\"My Table\" VALIDATE CONSTRAINT \"odd \"\"name\"\"\"; \
+                 VALIDATE CONSTRAINT takes a SHARE UPDATE EXCLUSIVE lock, which doesn't \
+                 block reads or writes"
+            )
+        );
+    }
+
+    #[test]
+    fn unvalidated_constraint_reports_a_partitioned_parent_once_and_honors_allow() {
+        let text = "CREATE TABLE p (id integer PRIMARY KEY, x integer) PARTITION BY RANGE (id);
+                    CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);
+                    ALTER TABLE p ADD CONSTRAINT p_x CHECK (x IS NOT NULL) NOT VALID;";
+        let findings = lint(
+            &[("001_all.sql", text, MigrationLint::All)],
+            true,
+            &LintOptions::default(),
+        );
+        assert_eq!(
+            only(&findings, Rule::UnvalidatedConstraint).len(),
+            1,
+            "{findings:?}"
+        );
+        let findings = lint(
+            &[(
+                "001_all.sql",
+                "CREATE TABLE t (id integer PRIMARY KEY, x integer);\n-- typedpg-lint: allow(unvalidated_constraint)\nALTER TABLE t ADD CONSTRAINT t_x CHECK (x IS NOT NULL) NOT VALID;",
+                MigrationLint::All,
+            )],
+            true,
+            &LintOptions::default(),
+        );
+        assert!(
+            only(&findings, Rule::UnvalidatedConstraint).is_empty(),
             "{findings:?}"
         );
     }

@@ -107,8 +107,12 @@ pub(crate) fn fk_parent_ok(snapshot: &PgCatalog, rel: crate::oid::PgClassOid) ->
 /// the migrations never let rows skip (no `DISABLE TRIGGER ALL` on either
 /// table, even one enabled again since, nor `session_replication_role`
 /// set to `replica`: [`crate::ddl::tables::inherit::fk_triggers_disabled`]).
-/// The constraint is assumed to hold as declared, `NOT VALID` or
-/// deferrable as it may be.
+/// Only a validated, non-deferrable constraint counts: rows older than a
+/// `NOT VALID` one may have no referenced row, and a deferrable one (`INITIALLY
+/// DEFERRED`, or `INITIALLY IMMEDIATE` after `SET CONSTRAINTS … DEFERRED`)
+/// may be violated until COMMIT. A seed foreign key, whose deferrability
+/// the catalog doesn't record, is taken as non-deferrable (PG's own
+/// catalogs' keys never are).
 pub(crate) fn fk_follows(
     snapshot: &PgCatalog,
     child_rel: crate::oid::PgClassOid,
@@ -132,6 +136,11 @@ pub(crate) fn fk_follows(
             && con.conrelid == child_rel
             && con.confrelid == Some(parent_rel)
             && con.conenforced
+            && con.convalidated
+            && snapshot
+                .fk_details
+                .get(&con.oid)
+                .is_none_or(|d| !d.deferrable())
             && !con.conperiod
             // Not a partition's internal clone (`conparentid`): the one
             // referencing a partitioned table also has clones pointing

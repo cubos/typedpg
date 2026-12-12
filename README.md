@@ -155,6 +155,7 @@ examples and configuration:
 | [`attach_partition_scan`](docs/lint/attach_partition_scan.md) | locking | warning | `ATTACH PARTITION` of an existing table whose validated `CHECK` and `NOT NULL` constraints don't imply the partition bound (proven as PostgreSQL proves it; a `CHECK` alone doesn't make the key `NOT NULL`), so PostgreSQL scans it under lock to check the bound; also the scan of an existing default partition. |
 | [`uncertain_schema_change`](docs/lint/uncertain_schema_change.md) | suspicious | warning | A `DO` block, procedure or PL/pgSQL function a migration runs whose effect typedpg can't follow (a loop over a table's rows, an `EXECUTE` of a computed string), naming what may have changed — privileges, memberships, roles, owners, default privileges, trigger states, settings, row-level security — which role checks then assume at its most permissive. The help suggests the plain `GRANT`s that replace it. (Code that may change the schema's structure fails the migration instead.) |
 | [`table_without_primary_key`](docs/lint/table_without_primary_key.md) | suspicious | warning | A table without a primary key; partitions (which get their parent's) and temporary tables are skipped. |
+| [`unvalidated_constraint`](docs/lint/unvalidated_constraint.md) | suspicious | warning | A constraint left `NOT VALID` at the end of the migrations: typedpg does not rely on it until a `VALIDATE CONSTRAINT` checks the rows stored before it (deferrable constraints are never relied on, and not reported). |
 | [`policy_without_rls`](docs/lint/policy_without_rls.md) | security | error | Row-level security policies on a table whose row-level security is not enabled: they do nothing. |
 | [`rls_without_policy`](docs/lint/rls_without_policy.md) | security | error | Row-level security enabled on a table with no policy, which denies every role but the owner, superusers and `BYPASSRLS` roles. |
 | [`security_definer_without_search_path`](docs/lint/security_definer_without_search_path.md) | security | error | A `SECURITY DEFINER` function or procedure without `SET search_path`, which resolves names along the caller's search path; a SQL-standard (`BEGIN ATOMIC`) body, resolved at creation, is not reported. |
@@ -486,8 +487,9 @@ let rows = sql!(pool,
 // rows[0].titles : Option<Vec<String>>  (no NULL element; NULL with no post)
 ```
 
-The schema counts too, taking its constraints to hold as declared (`NOT VALID`
-included; `NOT ENFORCED` ones say nothing):
+The schema counts too, taking its validated constraints to hold (`NOT VALID`
+ones only once a `VALIDATE CONSTRAINT` has checked the rows stored before
+them, deferrable ones never; `NOT ENFORCED` ones say nothing):
 
 ```rust
 // A LEFT JOIN along a NOT NULL foreign key always finds its row

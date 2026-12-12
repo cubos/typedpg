@@ -285,7 +285,18 @@ impl PgCatalog {
         let mut current = oid;
         for _ in 0..32 {
             let t = self.pg_type.get(&current)?;
-            if t.typtype == TypType::Domain && t.typnotnull {
+            // A NOT NULL domain whose constraint is `NOT VALID` proves
+            // nothing of values already of the type (a seed domain, with
+            // no constraint row, goes by `typnotnull`).
+            let not_valid_nn = self
+                .domain_constraints
+                .get(&current)
+                .into_iter()
+                .flatten()
+                .any(|c| {
+                    c.kind == crate::ddl::types::DomainConstraintKind::NotNull && !c.validated
+                });
+            if t.typtype == TypType::Domain && t.typnotnull && !not_valid_nn {
                 return Some(&t.typname);
             }
             if t.typtype == TypType::Domain {
@@ -481,14 +492,18 @@ impl PgCatalog {
     }
 
     /// Whether no value of type `oid` holds a NULL element: a domain of its
-    /// chain has a CHECK keeping them out. Every value of a domain type
-    /// passed its CHECKs (`NOT VALID` ones are trusted) or is NULL.
+    /// chain has a validated CHECK keeping them out. Every value of a
+    /// domain type passed its validated CHECKs or is NULL; a `NOT VALID`
+    /// one never checked values already of the type.
     pub(crate) fn domain_null_free_elements(&self, oid: PgTypeOid) -> bool {
         self.domain_check_says(oid, |c| c.null_free_elements)
     }
 
     /// The refinement every value of type `oid` has: a domain of its chain
-    /// has a CHECK keeping it finite (see [`Self::domain_null_free_elements`]).
+    /// has a validated CHECK keeping it finite (see
+    /// [`Self::domain_null_free_elements`]; a `NOT VALID` CHECK is left
+    /// out, so a value being coerced to the domain gets no refinement
+    /// from it either — less precise, never wrong).
     pub(crate) fn domain_refinement(&self, oid: PgTypeOid) -> crate::refine::Refinement {
         let mut allowed = crate::refine::Refinement::NONE;
         for d in self.domain_chain(oid) {
@@ -505,6 +520,7 @@ impl PgCatalog {
                 .get(&d)
                 .into_iter()
                 .flatten()
+                .filter(|c| c.validated)
                 .filter_map(|c| c.allowed.as_ref())
             {
                 allowed = allowed.and(a);
@@ -517,7 +533,7 @@ impl PgCatalog {
         }
     }
 
-    /// Whether a CHECK of a domain of `oid`'s chain says `what`.
+    /// Whether a validated CHECK of a domain of `oid`'s chain says `what`.
     fn domain_check_says(
         &self,
         oid: PgTypeOid,
@@ -527,7 +543,7 @@ impl PgCatalog {
             && self.domain_chain(oid).iter().any(|d| {
                 self.domain_constraints
                     .get(d)
-                    .is_some_and(|cs| cs.iter().any(&what))
+                    .is_some_and(|cs| cs.iter().filter(|c| c.validated).any(&what))
             })
     }
 

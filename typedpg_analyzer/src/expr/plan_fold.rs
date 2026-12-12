@@ -2932,11 +2932,14 @@ impl<'a> Group<'a> {
         if names.len() != cr.fields.len() {
             return false;
         }
+        // A `NOT VALID` NOT NULL constraint sets `attnotnull` too, but
+        // rows stored before it may be NULL: only a validated one folds
+        // (PG 19's `var_is_nonnullable` reads the validated flag).
         let not_null = |relid: crate::oid::PgClassOid, col: &str| {
             snapshot
                 .attributes_of(relid)
                 .iter()
-                .any(|a| a.attname == col && a.attnum > 0 && a.attnotnull)
+                .any(|a| a.attname == col && a.attnum > 0 && snapshot.attr_proven_not_null(a))
         };
         match names.as_slice() {
             [alias, col] => {
@@ -3366,7 +3369,12 @@ pub(crate) fn join_may_prove_unique(
     snapshot
         .pg_index
         .values()
-        .filter(|i| i.indrelid == relid && i.indisunique)
+        // A deferrable unique index is no key at statement level.
+        .filter(|i| {
+            i.indrelid == relid
+                && i.indisunique
+                && !snapshot.nonimmediate_indexes.contains(&i.indexrelid)
+        })
         .any(|i| {
             i.indkey
                 .iter()
@@ -4296,10 +4304,11 @@ pub(crate) fn may_be_removed(source: &crate::scope::TableSource, snapshot: &PgCa
         return true;
     };
     !matches!(source.kind, crate::scope::SourceKind::Relation)
-        || snapshot
-            .pg_index
-            .values()
-            .any(|i| i.indrelid == relid && i.indisunique)
+        || snapshot.pg_index.values().any(|i| {
+            i.indrelid == relid
+                && i.indisunique
+                && !snapshot.nonimmediate_indexes.contains(&i.indexrelid)
+        })
 }
 
 /// The relation `rv` names when it certainly is a table (no CTE of its

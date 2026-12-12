@@ -100,6 +100,7 @@ Rules over the schema after the last migration. Each finding is placed on the st
 | [`fk_without_index`](fk_without_index.md) | performance | warning | A foreign key whose referencing columns have no index. |
 | [`redundant_index`](redundant_index.md) | performance | warning | An index another index on the table already covers. |
 | [`fk_type_mismatch`](fk_type_mismatch.md) | performance | warning | A foreign key whose column types differ from the referenced columns. |
+| [`unvalidated_constraint`](unvalidated_constraint.md) | suspicious | warning | A constraint left `NOT VALID`, which typedpg does not rely on until it is validated. |
 | [`table_without_primary_key`](table_without_primary_key.md) | suspicious | warning | A table without a primary key. |
 | [`policy_without_rls`](policy_without_rls.md) | security | error | Row-level security policies on a table that does not enable row-level security. |
 | [`rls_without_policy`](rls_without_policy.md) | security | error | Row-level security enabled on a table with no policy. |

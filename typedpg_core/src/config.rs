@@ -64,7 +64,7 @@
 //! `validate_constraint_blocking`, `attach_partition_scan` and
 //! `uncertain_schema_change`; and the
 //! schema rules `fk_without_index`, `redundant_index`, `fk_type_mismatch`,
-//! `table_without_primary_key`, `policy_without_rls`, `rls_without_policy`,
+//! `unvalidated_constraint`, `table_without_primary_key`, `policy_without_rls`, `rls_without_policy`,
 //! `security_definer_without_search_path`, `prefer_timestamptz`, `prefer_identity`,
 //! `prefer_text`, `prefer_bigint_pk` and `prefer_jsonb`, evaluated over the
 //! migrations' final schema. `deployed_query_breakage` runs with
@@ -250,6 +250,7 @@ pub const LINT_RULES: &[&str] = &[
     "detach_partition_blocking",
     "validate_constraint_blocking",
     "attach_partition_scan",
+    "unvalidated_constraint",
     "table_without_primary_key",
     "policy_without_rls",
     "rls_without_policy",
@@ -1816,7 +1817,8 @@ event_data = "crate::EventData"
              `float_equality`, `fk_type_mismatch`, \
              `lock_without_timeout`, \
              `drop_index_blocking`, `rebuild_blocking`, `detach_partition_blocking`, \
-             `validate_constraint_blocking`, `attach_partition_scan`, `table_without_primary_key`, \
+             `validate_constraint_blocking`, `attach_partition_scan`, `unvalidated_constraint`, \
+             `table_without_primary_key`, \
              `policy_without_rls`, `rls_without_policy`, `security_definer_without_search_path`, \
              `prefer_timestamptz`, `prefer_identity`, `prefer_text`, `prefer_bigint_pk`, \
              `prefer_jsonb`, \

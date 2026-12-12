@@ -18,7 +18,8 @@ pub(crate) enum JoinKind {
 /// A join whose ON clause is a foreign key's equalities: every row of the
 /// referencing (child) side whose key columns are non-NULL has its
 /// referenced (parent) row, so the parent side is never null-extended for
-/// it. The constraint is assumed to hold as declared.
+/// it. Only a validated, non-deferrable foreign key matches (see
+/// `resolve::row_guarantees::fk_follows`).
 #[derive(Debug, Clone)]
 pub(crate) struct FkMatch {
     /// The parent is the join's left side (else its right side).

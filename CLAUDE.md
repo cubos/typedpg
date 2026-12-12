@@ -305,7 +305,12 @@ mirror also *executes* every accepted query, in a rolled-back transaction,
 over adversarial rows it seeds into every table (NULL in each nullable
 column, a second fully-filled row, foreign keys leaving parents unmatched,
 then rows mixing NULL and filled columns so each side of a CHECK tying
-columns together has one)
+columns together has one), plus, when the schema has them, rows breaking
+a `NOT VALID` constraint (dropped inside the rolled-back transaction,
+parents of `NOT VALID` foreign keys deleted under
+`session_replication_role = replica`) and rows a deferrable constraint
+lets stand until COMMIT (`SET CONSTRAINTS ALL DEFERRED`, its parents
+deleted, its unique rows duplicated)
 and fails if a value inferred NOT NULL — a column, a `Some(false)` array
 element, a non-nullable record field — comes back NULL
 (`typedpg_analyzer/src/pg_sanity/soundness.rs`). A divergence there is a
@@ -328,16 +333,25 @@ write-blocking lock without `lock_timeout`, a rewrite, an index build or a scan 
 write-blocking lock on an existing table must be reported. `scripts/run-migration-oracle.sh`
 runs its corpus (docs, the analyzer suite's migrations, generated `ALTER TABLE` & co.).
 
-**Declared constraints are trusted.** Nullability inference may rely on
-what the schema states — a foreign key's referenced row exists, a CHECK
-holds for every row — including `NOT VALID` and deferrable constraints;
-only `NOT ENFORCED` ones are ignored. The exceptions are what PG itself
-doesn't enforce or what can hide rows: row security on a referenced table,
+**Declared constraints are trusted — once validated.** Nullability
+inference may rely on what the schema states — a foreign key's referenced
+row exists, a CHECK holds for every row — but only from constraints PG
+has checked against every row: a `NOT VALID` one counts only after a
+`VALIDATE CONSTRAINT`, and a deferrable one (either `INITIALLY` mode;
+`SET CONSTRAINTS … DEFERRED` can defer an `INITIALLY IMMEDIATE` one too)
+never, for foreign keys, uniqueness or functional-dependency proofs
+alike. `NOT ENFORCED` ones are ignored as before. The lint rule
+`unvalidated_constraint` reports a constraint left `NOT VALID` at the end
+of the migrations. The exceptions are what PG itself doesn't enforce or
+what can hide rows: row security on a referenced table,
 `DISABLE TRIGGER ALL` (which turns foreign-key checks off), foreign keys
 under row locking (EvalPlanQual re-joins a re-fetched row), constraints an
 inheritance child doesn't carry (foreign keys, `NO INHERIT`), and a NOT
 NULL domain on a column without its own NOT NULL (PG stores a NULL already
-of the domain type unchecked).
+of the domain type unchecked). Constraints still bind the rows a
+statement writes — `NOT VALID` included, deferrable ones at COMMIT — so
+errors about written rows (a literal a CHECK rejects, `ON CONFLICT`
+arbiters) are PG's own and unchanged.
 
 **Error-message contract — single-error fidelity only.** When the analyzer
 rejects a query, its message must *start with* PG's server-side message
