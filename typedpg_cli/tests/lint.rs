@@ -2397,3 +2397,47 @@ fn workspace_fix_applies_a_fix_to_a_shared_file_once() {
     let (_, stdout, _) = lint_in(root, &["--workspace", "--format", "json"]);
     assert!(!stdout.contains("redundant_binding"), "{stdout}");
 }
+
+#[test]
+fn a_query_rule_level_does_not_split_a_database() {
+    let dir = workspace("");
+    let root = dir.path();
+    // inbox differs from db only in a query rule's level.
+    put(
+        root,
+        "crates/inbox/Cargo.toml",
+        &member(
+            "inbox",
+            "[package.metadata.typedpg.database]\nmigrations = \"../db/migrations\"\n\
+             roles = [\"analysis_inbox\"]\n\n[package.metadata.typedpg.lint]\n\
+             null_comparison = \"info\"\n",
+        ),
+    );
+    let (_, stdout, stderr) = lint_in(root, &["--workspace", "--format", "json"]);
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect(&stderr);
+    assert_eq!(report["summary"]["databases"], 2, "{stdout}");
+    assert_eq!(report["summary"]["migrations"], 4, "{stdout}");
+    let findings = json_findings(&stdout);
+    let migration: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.1 == "crates/db/migrations/0002_index.sql")
+        .collect();
+    assert_eq!(migration.len(), 1, "{stdout}");
+    // Each crate's query still gets its own level.
+    assert!(findings.contains(&finding(
+        "null_comparison",
+        "crates/inbox/src/lib.rs",
+        4,
+        "inbox",
+        "crates/db/migrations",
+        "info"
+    )));
+    assert!(findings.contains(&finding(
+        "null_comparison",
+        "crates/db/src/lib.rs",
+        4,
+        "db",
+        "crates/db/migrations",
+        "error"
+    )));
+}

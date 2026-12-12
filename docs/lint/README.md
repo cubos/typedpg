@@ -148,8 +148,10 @@ resolve to:
 - the same migrations directory and the same `extra_migrations`, in the same
   order, after each crate's relative paths are resolved;
 - the same `use_transaction`;
-- the same lint configuration for the migrations: the same levels, the same
-  `fail_on`, and the same migration files matched by `ignore`.
+- the same lint configuration for the migrations: the same levels of the
+  migration and schema rules (and `deployed_query_breakage`), the same
+  `fail_on`, and the same migration files matched by `ignore`. A query
+  rule's level doesn't split a database.
 
 Crates that differ in any of these get databases of their own, without an
 error. `roles`, `types` and `simplify` only change how a crate's queries are

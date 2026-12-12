@@ -40,7 +40,7 @@ use typedpg_lint::report::{
 use typedpg_lint::{
     Call as LintCall, CallFinding, CallMethod, Decoding, DeployedKind, DeployedQuery, Deployment,
     Finding, IgnoreSet, Language, LintOptions, MigrationFile, MigrationLint, NewSchema, Rule,
-    RustLabels, deployed_query_breakage, lint_migrations, lint_query_called_as,
+    RustLabels, Severity, deployed_query_breakage, lint_migrations, lint_query_called_as,
 };
 
 /// The directories under the manifest's directory that hold Rust sources.
@@ -385,8 +385,12 @@ struct DbKey {
     /// a workspace run).
     dirs: Vec<PathBuf>,
     use_transaction: bool,
-    /// The lint options its migrations are linted with.
-    options: LintOptions,
+    /// The levels of the rules a migration's findings depend on
+    /// ([`typedpg_lint::MIGRATION_RULES`]): the query rules' levels don't
+    /// split a database.
+    migration_levels: Vec<(Rule, Option<Severity>)>,
+    /// The severity its migrations' findings fail the run at.
+    fail_on: Severity,
     /// The reported migration files `lint.ignore` matches.
     ignored: BTreeSet<String>,
 }
@@ -405,6 +409,9 @@ struct DbUnit {
     crates: Vec<usize>,
     /// What linting its migrations built.
     built: Option<Result<(PgCatalog, NewMigrations), String>>,
+    /// The options its migrations are linted with: the first crate's, whose
+    /// migration levels and `fail_on` every crate using it shares.
+    options: LintOptions,
 }
 
 /// A database's catalog set up for one crate's queries: the parameter
@@ -539,7 +546,8 @@ fn build(
                 name: (!workspace).then(|| db.clone()),
                 dirs: dirs.clone(),
                 use_transaction: resolved.migrations_use_transaction(),
-                options: krate.options.clone(),
+                migration_levels: krate.options.migration_levels(),
+                fail_on: krate.options.fail_on(),
                 ignored,
             };
             let unit = match units.iter().position(|unit| unit.key == key) {
@@ -555,6 +563,7 @@ fn build(
                         files,
                         crates: Vec::new(),
                         built: None,
+                        options: krate.options.clone(),
                     });
                     units.len() - 1
                 }
@@ -623,7 +632,7 @@ fn build(
                 let unit = &units[index];
                 let linting = std::thread::Builder::new()
                     .stack_size(parallel::STACK)
-                    .spawn_scoped(scope, move || lint_database(migrations, &unit.key.options))
+                    .spawn_scoped(scope, move || lint_database(migrations, &unit.options))
                     .expect("failed to spawn a thread");
                 (index, linting)
             })
@@ -642,7 +651,7 @@ fn build(
     });
     for (index, linted) in linted {
         let unit = &mut units[index];
-        let fail_on = unit.key.options.fail_on();
+        let fail_on = unit.options.fail_on();
         let origin = plan
             .root
             .as_ref()
@@ -732,12 +741,9 @@ fn build(
     };
 
     if let Some(reference) = previous_deployment
-        && units.iter().any(|unit| {
-            unit.key
-                .options
-                .level(Rule::DeployedQueryBreakage)
-                .is_some()
-        })
+        && units
+            .iter()
+            .any(|unit| unit.options.level(Rule::DeployedQueryBreakage).is_some())
     {
         deployed_findings(reference, plan, &crates, &units, &variants, &mut report);
     }
@@ -1811,7 +1817,7 @@ fn deployed_findings(
                 catalog,
                 prepare: &|catalog| catalog.assume_finite_parameters(finite),
             },
-            &unit.key.options,
+            &unit.options,
         );
         for migration in findings {
             let file = &new.files[migration.file];
@@ -1836,7 +1842,7 @@ fn deployed_findings(
                 .collect();
             names.sort();
             names.dedup();
-            let fail_on = unit.key.options.fail_on();
+            let fail_on = unit.options.fail_on();
             if names.is_empty() {
                 report.entries.push(Entry {
                     origin: Some(Origin::of_database(&unit.name).failing_on(fail_on)),
