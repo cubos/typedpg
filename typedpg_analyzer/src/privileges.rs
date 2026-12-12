@@ -5466,7 +5466,11 @@ impl PgCatalog {
             .filter(|a| a.attnum > 0)
             .map(|a| crate::expr::RecordField {
                 name: a.attname.clone(),
-                ty: ExprType::scalar_with_typmod(a.atttypid, !a.attnotnull, a.atttypmod),
+                ty: ExprType::scalar_with_typmod(
+                    a.atttypid,
+                    !self.attr_proven_not_null(a),
+                    a.atttypmod,
+                ),
             })
             .collect();
         (!fields.is_empty()).then_some(crate::expr::RecordShape {
