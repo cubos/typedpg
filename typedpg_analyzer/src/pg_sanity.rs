@@ -2210,7 +2210,6 @@ impl PgSanityServer {
         db: &crate::pg_catalog::PgCatalog,
         created: &[String],
     ) -> Option<String> {
-        let created = created;
         if created.is_empty() {
             return None;
         }
