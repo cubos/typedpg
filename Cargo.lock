@@ -3658,6 +3658,7 @@ dependencies = [
  "native-tls",
  "postgres-native-tls",
  "proc-macro2",
+ "serde_json",
  "syn 3.0.10",
  "tempfile",
  "tokio",

@@ -3,6 +3,7 @@ use std::process;
 
 use clap::Parser;
 use typedpg::migrate::MigrationSource;
+use typedpg_cli::lint::Target;
 use typedpg_cli::{MigrateAction, connect, create_migration, run_migrate_action};
 use typedpg_core::config::Config;
 use typedpg_lint::report::Format;
@@ -36,9 +37,18 @@ enum Commands {
     },
     /// Lint every `sql!` query and the database's migrations
     Lint {
-        /// The crate's Cargo.toml.
-        #[arg(long, default_value = "./Cargo.toml")]
-        manifest_path: PathBuf,
+        /// The crate's Cargo.toml (`./Cargo.toml` by default). With
+        /// `--workspace` or `--package`, the workspace is the one it is in,
+        /// as cargo finds it.
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Lint every member of the workspace that has typedpg
+        /// configuration, building each distinct database once.
+        #[arg(long)]
+        workspace: bool,
+        /// Lint only this member of the workspace (repeatable).
+        #[arg(long = "package", short = 'p', value_name = "NAME")]
+        packages: Vec<String>,
         /// How to print the report: `human`, `json` or `sarif`.
         #[arg(long, default_value = "human")]
         format: Format,
@@ -86,16 +96,25 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Commands::Lint {
             manifest_path,
+            workspace,
+            packages,
             format,
             previous_deployment,
             fix,
         } => {
-            match typedpg_cli::lint::run(
-                &manifest_path,
-                format,
-                previous_deployment.as_deref(),
-                fix,
-            ) {
+            let target = if workspace || !packages.is_empty() {
+                Target::Workspace {
+                    manifest: manifest_path.as_deref(),
+                    packages: &packages,
+                }
+            } else {
+                Target::Crate(
+                    manifest_path
+                        .as_deref()
+                        .unwrap_or(Path::new("./Cargo.toml")),
+                )
+            };
+            match typedpg_cli::lint::run(target, format, previous_deployment.as_deref(), fix) {
                 Ok(ok) => Ok(ok),
                 Err(e) => {
                     eprintln!("error: {e}");

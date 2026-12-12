@@ -234,6 +234,7 @@ fn build_lint(
                 path: shown,
                 start: None,
                 message,
+                origin: None,
             }],
             elapsed: start.elapsed(),
             config_error: true,
@@ -357,6 +358,7 @@ fn build_lint(
                 column: pos.col,
             }),
             message: diagnostic.message.clone(),
+            origin: None,
         });
     }
     report.migrations_unchanged = migrations_unchanged;
@@ -450,6 +452,7 @@ fn build_lint(
                             start: position(&file.sql, migration.finding.span.start),
                             end: position(&file.sql, migration.finding.span.end),
                             finding: migration.finding,
+                            origin: None,
                         });
                     }
                 }
@@ -459,6 +462,7 @@ fn build_lint(
                 path: relative(config_path, &root),
                 start: None,
                 message,
+                origin: None,
             }),
         }
     }
@@ -501,6 +505,7 @@ fn build_lint(
                         ),
                         end: position(query.lines.text(), query.source.offset(finding.span.end)),
                         finding: finding.clone(),
+                        origin: None,
                     },
                 };
                 report.entries.push(entry.clone());
@@ -565,6 +570,7 @@ fn build_lint(
                     start: position(&file.sql, migration.finding.span.start),
                     end: position(&file.sql, migration.finding.span.end),
                     finding: migration.finding,
+                    origin: None,
                 });
             }
         }
@@ -616,6 +622,7 @@ fn call_entry(
         start: position(call.lines.text(), span.start),
         end: position(call.lines.text(), span.end),
         finding: finding.clone(),
+        origin: None,
     }
 }
 
@@ -767,6 +774,7 @@ fn apply_fixes(pending: &[PendingFix]) -> FixOutcome {
                     path: shown,
                     start: None,
                     message: error.to_string(),
+                    origin: None,
                 });
                 continue;
             }
@@ -776,6 +784,7 @@ fn apply_fixes(pending: &[PendingFix]) -> FixOutcome {
                 path: shown,
                 start: None,
                 message: "changed while linting; not fixed".to_owned(),
+                origin: None,
             });
             continue;
         }
@@ -792,6 +801,7 @@ fn apply_fixes(pending: &[PendingFix]) -> FixOutcome {
                     path: shown,
                     start: None,
                     message: error.to_string(),
+                    origin: None,
                 });
                 continue;
             }

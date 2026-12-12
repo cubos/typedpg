@@ -123,12 +123,63 @@ Rules over the schema after the last migration. Each finding is placed on the st
 
 ```sh
 cargo typedpg lint [--manifest-path ./Cargo.toml] [--format human|json|sarif] [--previous-deployment <ref>] [--fix]
+cargo typedpg lint --workspace [--package <name>]… [--manifest-path <path>] [--format …] [--previous-deployment <ref>] [--fix]
 npx typedpg lint [--config typedpg.config.json] [--format human|json|sarif] [--previous-deployment <ref>] [--fix]
 ```
 
 Findings go to stdout, the summary to stderr. The run fails (non-zero exit)
 when a finding reaches `fail_on`, or when a query or migration doesn't
 analyze.
+
+### A Cargo workspace: `--workspace` / `--package`
+
+`cargo typedpg lint --workspace` lints every member of the workspace that has
+typedpg configuration in one run; `--package <name>` (repeatable, `-p`) only
+the members it names. `--manifest-path` picks the workspace, as in cargo.
+Members without `[package.metadata.typedpg]` are skipped and counted in the
+summary; naming one with `--package`, or a name that is no member, is an
+error.
+
+Each distinct database is built once, its migrations linted once, and every
+crate's queries are analyzed against the database it uses. Two crates (or a
+crate's named database and another's default one) share a database when they
+resolve to:
+
+- the same migrations directory and the same `extra_migrations`, in the same
+  order, after each crate's relative paths are resolved;
+- the same `use_transaction`;
+- the same lint configuration for the migrations: the same levels, the same
+  `fail_on`, and the same migration files matched by `ignore`.
+
+Crates that differ in any of these get databases of their own, without an
+error. `roles`, `types` and `simplify` only change how a crate's queries are
+checked: each crate keeps its own.
+
+- A migration's finding is reported once per database, in the migration's
+  file; a query's in its crate's file. They are the findings each crate
+  gets alone.
+- Every path is relative to the workspace root. The human report groups by
+  database, then by crate.
+- JSON findings and failures carry `crate` (a package name, or `null` for a
+  migration's finding and a database's failure) and `database` (the
+  migrations directory relative to the root, or `null` for a failure that is
+  no database's); SARIF results carry both in their `properties`. A
+  [`deployed_query_breakage`](deployed_query_breakage.md) finding is reported
+  once for each crate whose deployed query breaks. The JSON summary adds
+  `databases`, `crates`, `skippedCrates` and `failedDatabases` (each database
+  that did not build, with the crates using it). Without `--workspace` or
+  `--package`, neither document changes.
+- The summary reads `linted 1 database (412 migrations) and 26 crates in
+  21.00s`, says how many members were skipped, and names each schema by its
+  migrations directory.
+- A crate whose configuration can't be read, or whose query doesn't analyze,
+  fails that crate; migrations that don't apply fail their database once,
+  and the summary lists the crates using it. The others are still linted;
+  the run fails if anything failed or a finding reached its crate's
+  `fail_on` (a migration's finding: its database's).
+- `--previous-deployment` reads the deployed code once and builds each
+  deployed database once.
+- `--fix` applies a fix found in a file two crates scan once.
 
 ### Levels
 
@@ -181,6 +232,24 @@ An unknown key or value is a configuration error and nothing is checked.
 The `sql!` binding rules are Rust-only keys; `invalid_allow` and
 `internal_error` can't be configured.
 
+### The workspace's block
+
+`[workspace.metadata.typedpg.lint]` in the workspace root's `Cargo.toml`
+configures every member, with or without `--workspace`: a crate linted alone
+finds its workspace as cargo does. A member's own `[package.metadata.typedpg.lint]`
+wins key by key (a rule's or a category's level), its `fail_on` wins when it
+gives one, and the two `ignore` lists add up, each relative to the directory
+of its own `Cargo.toml`. The joined configuration applies to the crate's
+queries and to its migrations.
+
+```toml
+# Cargo.toml at the workspace root
+[workspace.metadata.typedpg.lint]
+fail_on = "warning"
+lock_without_timeout = "off"
+ignore = ["crates/*/tests/**"]
+```
+
 ### `fail_on` / `failOn`
 
 The lowest severity that fails the run: `"error"` (default), `"warning"` or
@@ -188,8 +257,8 @@ The lowest severity that fails the run: `"error"` (default), `"warning"` or
 
 ### `ignore`
 
-Globs relative to the directory of `Cargo.toml` or `typedpg.config.json`,
-with `/`; `*` stays within a directory, `**` crosses them.
+Globs relative to the directory of `Cargo.toml` or `typedpg.config.json`
+(the workspace root's, for `[workspace.metadata.typedpg.lint]`), with `/`; `*` stays within a directory, `**` crosses them.
 
 - Query files: findings are dropped. Queries are still analyzed, and one
   that doesn't compile still fails the run.

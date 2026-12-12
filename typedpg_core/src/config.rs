@@ -111,6 +111,7 @@
 //! reads (a typo, or the retired `domains` / `enums` sections) is an error.
 
 use serde::Deserialize;
+use serde::de::Error as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -432,6 +433,31 @@ struct LintSettings {
 }
 
 impl LintSettings {
+    /// Reject a key that names no rule or category, then validate the
+    /// values.
+    fn check(&self, section: &str) -> Result<(), ConfigError> {
+        if let Some(rule) = self.levels.keys().find(|r| {
+            !LINT_CATEGORIES.contains(&r.as_str())
+                && !LINT_RULES.contains(&r.as_str())
+                && !RUST_LINT_RULES.contains(&r.as_str())
+        }) {
+            let keys = std::iter::once("fail_on")
+                .chain(std::iter::once("ignore"))
+                .chain(LINT_CATEGORIES.iter().copied())
+                .chain(LINT_RULES.iter().copied())
+                .chain(RUST_LINT_RULES.iter().copied())
+                .map(|r| format!("`{r}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ConfigError::UnknownKey {
+                section: section.to_owned(),
+                key: rule.clone(),
+                hint: format!("expected one of {keys}"),
+            });
+        }
+        self.resolve(section).map(|_| ())
+    }
+
     /// Validate and resolve the table.
     fn resolve(&self, section: &str) -> Result<LintConfig, ConfigError> {
         let fail_on = match self.fail_on.as_deref() {
@@ -461,6 +487,181 @@ impl LintSettings {
             levels,
             ignore: self.ignore.clone().unwrap_or_default(),
         })
+    }
+}
+
+/// The section of a workspace root's `Cargo.toml` that configures the lint
+/// of every member.
+pub const WORKSPACE_LINT_SECTION: &str = "workspace.metadata.typedpg.lint";
+
+/// The `[workspace.metadata.typedpg.lint]` block of the workspace a crate is
+/// a member of: joined with each member's own block by
+/// [`Config::lint_in`].
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceLint {
+    /// The workspace root's directory, which [`Self::ignore`] is relative
+    /// to.
+    pub root: PathBuf,
+    settings: LintSettings,
+}
+
+impl WorkspaceLint {
+    /// The lint block of the workspace root whose manifest is `manifest`;
+    /// `None` when it has none.
+    pub fn from_workspace_manifest(manifest: &Path) -> Result<Option<WorkspaceLint>, ConfigError> {
+        let table = read_toml_table(manifest)?;
+        let Some(lint) = table
+            .get("workspace")
+            .and_then(|workspace| workspace.get("metadata"))
+            .and_then(|metadata| metadata.get("typedpg"))
+            .and_then(|typedpg| typedpg.get("lint"))
+        else {
+            return Ok(None);
+        };
+        let settings = LintSettings::deserialize(lint.clone())
+            .map_err(|error| ConfigError::Parse(toml::de::Error::custom(error.to_string())))?;
+        settings.check(WORKSPACE_LINT_SECTION)?;
+        Ok(Some(WorkspaceLint {
+            root: manifest_parent(manifest),
+            settings,
+        }))
+    }
+
+    /// The lint block of the workspace the crate of `manifest` is a member
+    /// of, found as cargo finds the workspace: the root `package.workspace`
+    /// names, else the crate's own manifest when it has `[workspace]`, else
+    /// the nearest ancestor with one, when it lists the crate as a member.
+    /// `None` outside a workspace, or when the workspace has no lint block.
+    pub fn find(manifest: &Path) -> Result<Option<WorkspaceLint>, ConfigError> {
+        let manifest = std::path::absolute(manifest).map_err(|source| ConfigError::Io {
+            path: manifest.to_owned(),
+            source,
+        })?;
+        let table = read_toml_table(&manifest)?;
+        let dir = manifest_parent(&manifest);
+        if let Some(root) = table
+            .get("package")
+            .and_then(|package| package.get("workspace"))
+            .and_then(|root| root.as_str())
+        {
+            return WorkspaceLint::from_workspace_manifest(&dir.join(root).join("Cargo.toml"));
+        }
+        if table.contains_key("workspace") {
+            return WorkspaceLint::from_workspace_manifest(&manifest);
+        }
+        let dir = normalize(&dir);
+        for ancestor in dir.ancestors().skip(1) {
+            let candidate = ancestor.join("Cargo.toml");
+            if !candidate.is_file() {
+                continue;
+            }
+            let Ok(root) = read_toml_table(&candidate) else {
+                continue;
+            };
+            let Some(workspace) = root.get("workspace") else {
+                continue;
+            };
+            let relative = dir.strip_prefix(ancestor).unwrap_or(&dir);
+            return if is_member(workspace, relative) {
+                WorkspaceLint::from_workspace_manifest(&candidate)
+            } else {
+                // Cargo refuses a crate the nearest workspace doesn't list:
+                // there is no workspace to read.
+                Ok(None)
+            };
+        }
+        Ok(None)
+    }
+
+    /// The workspace's `ignore` patterns, relative to [`Self::root`].
+    pub fn ignore(&self) -> Vec<String> {
+        self.settings.ignore.clone().unwrap_or_default()
+    }
+}
+
+/// `manifest`'s directory.
+fn manifest_parent(manifest: &Path) -> PathBuf {
+    match manifest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// `path` with its `.` and `..` components resolved lexically.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn read_toml_table(manifest: &Path) -> Result<toml::Table, ConfigError> {
+    let content = std::fs::read_to_string(manifest).map_err(|source| ConfigError::Io {
+        path: manifest.to_owned(),
+        source,
+    })?;
+    Ok(content.parse::<toml::Table>()?)
+}
+
+/// Whether the crate at `relative` (to the workspace root) is a member of
+/// `[workspace]`: one of its `members` globs matches it and no `exclude`
+/// entry contains it.
+fn is_member(workspace: &toml::Value, relative: &Path) -> bool {
+    let parts: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let list = |key: &str| -> Vec<Vec<String>> {
+        workspace
+            .get(key)
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .map(|pattern| {
+                        normalize(Path::new(pattern))
+                            .components()
+                            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let excluded = list("exclude")
+        .iter()
+        .any(|prefix| parts.len() >= prefix.len() && parts[..prefix.len()] == prefix[..]);
+    let member = list("members").iter().any(|pattern| {
+        pattern.len() == parts.len()
+            && pattern
+                .iter()
+                .zip(&parts)
+                .all(|(pattern, part)| wildcard_match(pattern.as_bytes(), part.as_bytes()))
+    });
+    member && !excluded
+}
+
+/// Whether `text` matches the glob component `pattern` (`*` and `?`).
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    match (pattern.first(), text.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => {
+            wildcard_match(&pattern[1..], text)
+                || (!text.is_empty() && wildcard_match(pattern, &text[1..]))
+        }
+        (Some(b'?'), Some(_)) => wildcard_match(&pattern[1..], &text[1..]),
+        (Some(p), Some(t)) if p == t => wildcard_match(&pattern[1..], &text[1..]),
+        _ => false,
     }
 }
 
@@ -863,27 +1064,7 @@ impl Config {
                 ),
             });
         }
-        let lint_section = format!("{TOP}.lint");
-        if let Some(rule) = self.lint.levels.keys().find(|r| {
-            !LINT_CATEGORIES.contains(&r.as_str())
-                && !LINT_RULES.contains(&r.as_str())
-                && !RUST_LINT_RULES.contains(&r.as_str())
-        }) {
-            let keys = std::iter::once("fail_on")
-                .chain(std::iter::once("ignore"))
-                .chain(LINT_CATEGORIES.iter().copied())
-                .chain(LINT_RULES.iter().copied())
-                .chain(RUST_LINT_RULES.iter().copied())
-                .map(|r| format!("`{r}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ConfigError::UnknownKey {
-                section: lint_section,
-                key: rule.clone(),
-                hint: format!("expected one of {keys}"),
-            });
-        }
-        self.lint.resolve(&lint_section)?;
+        self.lint.check(&format!("{TOP}.lint"))?;
         reject_unknown(
             &self.database.unknown,
             LEGACY_DATABASE_KEYS,
@@ -961,6 +1142,32 @@ impl Config {
                 })
             }
         }
+    }
+}
+
+impl Config {
+    /// The crate's lint settings joined with its workspace's block: rule by
+    /// rule (and category by category) the crate's key wins, and so does
+    /// its `fail_on` when given. The `ignore` returned is the crate's own,
+    /// relative to its manifest's directory; the workspace's,
+    /// [`WorkspaceLint::ignore`], is relative to the workspace root.
+    pub fn lint_in(&self, workspace: Option<&WorkspaceLint>) -> Result<LintConfig, ConfigError> {
+        let section = "package.metadata.typedpg.lint";
+        let Some(workspace) = workspace else {
+            return self.lint.resolve(section);
+        };
+        let mut levels = workspace.settings.levels.clone();
+        levels.extend(self.lint.levels.clone());
+        let joined = LintSettings {
+            fail_on: self
+                .lint
+                .fail_on
+                .clone()
+                .or_else(|| workspace.settings.fail_on.clone()),
+            ignore: self.lint.ignore.clone(),
+            levels,
+        };
+        joined.resolve(section)
     }
 }
 
@@ -1859,5 +2066,92 @@ event_data = "crate::EventData"
             "invalid value `off` for `fail_on` in [package.metadata.typedpg.lint]: expected one \
              of `error`, `warning`, `info`"
         );
+    }
+
+    /// A workspace at a temporary root: `root` is its `Cargo.toml`, each of
+    /// `members` a crate's directory and manifest.
+    fn workspace(root: &str, members: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), root).unwrap();
+        for (path, manifest) in members {
+            std::fs::create_dir_all(dir.path().join(path)).unwrap();
+            std::fs::write(dir.path().join(path).join("Cargo.toml"), manifest).unwrap();
+        }
+        dir
+    }
+
+    const CRATE: &str = "[package]\nname = \"a\"\n\n[package.metadata.typedpg.lint]\n\
+                         null_comparison = \"warning\"\nignore = [\"tests/**\"]\n";
+
+    #[test]
+    fn a_member_joins_its_workspaces_lint_block() {
+        let dir = workspace(
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/out\"]\n\n\
+             [workspace.metadata.typedpg.lint]\nfail_on = \"warning\"\n\
+             null_comparison = \"off\"\nstyle = \"error\"\nignore = [\"gen/**\"]\n",
+            &[("crates/a", CRATE), ("crates/out", CRATE), ("other", CRATE)],
+        );
+        let manifest = dir.path().join("crates/a/Cargo.toml");
+        let workspace = WorkspaceLint::find(&manifest).unwrap().expect("a member");
+        assert_eq!(workspace.root, dir.path());
+        assert_eq!(workspace.ignore(), ["gen/**"]);
+        let config = Config::from_cargo_toml(&manifest).unwrap();
+        let lint = config.lint_in(Some(&workspace)).unwrap();
+        // The crate's key wins, the workspace's others stay; its fail_on
+        // when the crate gives none; the crate's own ignore, relative to it.
+        assert_eq!(lint.levels["null_comparison"], LintLevel::Warning);
+        assert_eq!(lint.levels["style"], LintLevel::Error);
+        assert_eq!(lint.fail_on, LintSeverity::Warning);
+        assert_eq!(lint.ignore, ["tests/**"]);
+        // Without a workspace, the crate's alone.
+        assert_eq!(
+            config.lint_in(None).unwrap(),
+            config.resolve(None).unwrap().lint
+        );
+
+        // An excluded crate, or one the members don't list, has none.
+        for path in ["crates/out", "other"] {
+            let manifest = dir.path().join(path).join("Cargo.toml");
+            assert!(WorkspaceLint::find(&manifest).unwrap().is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_crate_that_is_its_own_workspace_reads_its_block() {
+        let dir = workspace(
+            "[package]\nname = \"a\"\n\n[workspace]\n\n\
+             [workspace.metadata.typedpg.lint]\nfail_on = \"info\"\n",
+            &[],
+        );
+        let manifest = dir.path().join("Cargo.toml");
+        let workspace = WorkspaceLint::find(&manifest).unwrap().unwrap();
+        let config = Config::from_cargo_toml(&manifest).unwrap();
+        assert_eq!(
+            config.lint_in(Some(&workspace)).unwrap().fail_on,
+            LintSeverity::Info
+        );
+    }
+
+    #[test]
+    fn an_invalid_workspace_lint_block_is_an_error_naming_it() {
+        let dir = workspace(
+            "[workspace]\nmembers = [\"a\"]\n\n[workspace.metadata.typedpg.lint]\nbogus = \"off\"\n",
+            &[("a", CRATE)],
+        );
+        let error = WorkspaceLint::find(&dir.path().join("a/Cargo.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("unknown key `bogus` in [workspace.metadata.typedpg.lint]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn member_globs_match_one_component_each() {
+        assert!(wildcard_match(b"*", b"inbox"));
+        assert!(wildcard_match(b"in*x", b"inbox"));
+        assert!(wildcard_match(b"inb?x", b"inbox"));
+        assert!(!wildcard_match(b"in?", b"inbox"));
     }
 }

@@ -4,6 +4,7 @@
 //! The fixture is never built: the test only runs the CLI over its sources
 //! and migrations.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -1721,4 +1722,683 @@ fn lint_analyzes_each_query_as_its_roles() {
     }
     // The call site's role may read it.
     assert!(!all.contains("src/lib.rs:5:"), "{all}");
+}
+
+// ---------------------------------------------------------------------------
+// `--workspace` and `--package`: a temporary Cargo workspace whose crates
+// share databases.
+
+/// Write `text` at `path` under `root`, creating its directories.
+fn put(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A member's manifest: `[package]` named `name`, then `metadata`.
+fn member(name: &str, metadata: &str) -> String {
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n{metadata}"
+    )
+}
+
+/// A query function around `sql`, at line 4 of the file.
+fn query_fn(name: &str, sql: &str) -> String {
+    format!(
+        "use typedpg::sql;\n\npub async fn {name}(pool: &typedpg::Pool) {{\n    let _ = {sql}.fetch_all().await;\n}}\n"
+    )
+}
+
+/// The workspace: `crates/db` and `crates/inbox` share the database of
+/// `crates/db/migrations` (by `./migrations` and `../db/migrations`, as
+/// different roles); `crates/report` uses it as its named database `main`,
+/// and a database of its own by default; `crates/nodb` has no typedpg
+/// configuration. `workspace_lint` is the root's lint block, if any.
+fn workspace(workspace_lint: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(
+        root,
+        "Cargo.toml",
+        &format!("[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n\n{workspace_lint}"),
+    );
+    put(
+        root,
+        "crates/db/migrations/0001_users.sql",
+        "CREATE ROLE analysis_db;\nCREATE ROLE analysis_inbox;\n\
+         CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL);\n\
+         GRANT SELECT ON users TO analysis_db, analysis_inbox;\n",
+    );
+    put(
+        root,
+        "crates/db/migrations/0002_index.sql",
+        "SET lock_timeout = '1s';\nCREATE INDEX users_name_idx ON users (name);\n",
+    );
+    put(
+        root,
+        "crates/db/Cargo.toml",
+        &member(
+            "db",
+            "[package.metadata.typedpg.database]\nmigrations = \"./migrations\"\nroles = [\"analysis_db\"]\n",
+        ),
+    );
+    put(
+        root,
+        "crates/db/src/lib.rs",
+        &query_fn(
+            "db_users",
+            r#"sql!(pool, "SELECT id FROM users WHERE name = NULL")"#,
+        ),
+    );
+    put(
+        root,
+        "crates/inbox/Cargo.toml",
+        &member(
+            "inbox",
+            "[package.metadata.typedpg.database]\nmigrations = \"../db/migrations\"\nroles = [\"analysis_inbox\"]\n",
+        ),
+    );
+    put(
+        root,
+        "crates/inbox/src/lib.rs",
+        &query_fn(
+            "inbox_users",
+            r#"sql!(pool, "SELECT id FROM users WHERE name = NULL")"#,
+        ),
+    );
+    put(
+        root,
+        "crates/report/migrations/0001_events.sql",
+        "CREATE TABLE events (id bigint PRIMARY KEY, at timestamptz NOT NULL);\n",
+    );
+    put(
+        root,
+        "crates/report/migrations/0002_index.sql",
+        "SET lock_timeout = '1s';\nCREATE INDEX events_at_idx ON events (at);\n",
+    );
+    put(
+        root,
+        "crates/report/Cargo.toml",
+        &member(
+            "report",
+            "[package.metadata.typedpg.database]\nmigrations = \"./migrations\"\n\n\
+             [package.metadata.typedpg.databases.main.database]\nmigrations = \"../db/migrations\"\n",
+        ),
+    );
+    put(
+        root,
+        "crates/report/src/lib.rs",
+        &format!(
+            "{}\npub async fn wipe(pool: &typedpg::Pool) {{\n    let _ = typedpg::sql!(pool, \"DELETE FROM events\").execute().await;\n}}\n",
+            query_fn(
+                "report_users",
+                r#"sql!(db = main, pool, "SELECT id FROM users WHERE name = NULL")"#
+            )
+        ),
+    );
+    put(root, "crates/nodb/Cargo.toml", &member("nodb", ""));
+    put(root, "crates/nodb/src/lib.rs", "");
+    dir
+}
+
+/// Run `cargo typedpg lint` with `args` in `dir`.
+fn lint_in(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-typedpg"))
+        .args(["typedpg", "lint"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run `cargo-typedpg`");
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The findings of a JSON report as `(rule, path, line, crate, database,
+/// severity)`, sorted.
+fn json_findings(stdout: &str) -> Vec<(String, String, u64, String, String, String)> {
+    let report: serde_json::Value = serde_json::from_str(stdout).expect(stdout);
+    let text = |value: &serde_json::Value| match value {
+        serde_json::Value::Null => "null".to_owned(),
+        value => value.as_str().expect("a string or null").to_owned(),
+    };
+    let mut findings: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                text(&finding["rule"]),
+                text(&finding["path"]),
+                finding["line"].as_u64().unwrap(),
+                text(&finding["crate"]),
+                text(&finding["database"]),
+                text(&finding["severity"]),
+            )
+        })
+        .collect();
+    findings.sort();
+    findings
+}
+
+fn finding(
+    rule: &str,
+    path: &str,
+    line: u64,
+    krate: &str,
+    database: &str,
+    severity: &str,
+) -> (String, String, u64, String, String, String) {
+    (
+        rule.to_owned(),
+        path.to_owned(),
+        line,
+        krate.to_owned(),
+        database.to_owned(),
+        severity.to_owned(),
+    )
+}
+
+#[test]
+fn workspace_lints_each_database_once_and_attributes_every_finding() {
+    let dir = workspace("");
+    let (code, stdout, stderr) = lint_in(dir.path(), &["--workspace", "--format", "json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    // The migrations of crates/db/migrations are linted once, though three
+    // crates use them (two by different paths, one as a named database).
+    assert_eq!(
+        json_findings(&stdout),
+        [
+            finding(
+                "create_index_blocking",
+                "crates/db/migrations/0002_index.sql",
+                2,
+                "null",
+                "crates/db/migrations",
+                "warning"
+            ),
+            finding(
+                "create_index_blocking",
+                "crates/report/migrations/0002_index.sql",
+                2,
+                "null",
+                "crates/report/migrations",
+                "warning"
+            ),
+            finding(
+                "null_comparison",
+                "crates/db/src/lib.rs",
+                4,
+                "db",
+                "crates/db/migrations",
+                "error"
+            ),
+            finding(
+                "null_comparison",
+                "crates/inbox/src/lib.rs",
+                4,
+                "inbox",
+                "crates/db/migrations",
+                "error"
+            ),
+            finding(
+                "null_comparison",
+                "crates/report/src/lib.rs",
+                4,
+                "report",
+                "crates/db/migrations",
+                "error"
+            ),
+            finding(
+                "unbounded_write",
+                "crates/report/src/lib.rs",
+                8,
+                "report",
+                "crates/report/migrations",
+                "warning"
+            ),
+        ]
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let summary = &report["summary"];
+    assert_eq!(summary["databases"], 2, "{summary}");
+    assert_eq!(summary["crates"], 3, "{summary}");
+    assert_eq!(summary["skippedCrates"], 1, "{summary}");
+    assert_eq!(summary["migrations"], 4, "{summary}");
+    assert_eq!(summary["queries"], 4, "{summary}");
+    let schemas: Vec<&String> = summary["schema"].as_object().unwrap().keys().collect();
+    assert_eq!(
+        schemas,
+        ["crates/db/migrations", "crates/report/migrations"]
+    );
+    // No path is absolute.
+    let root = dir.path().to_string_lossy().into_owned();
+    assert!(!stdout.contains(&root), "{stdout}");
+
+    // Each crate's findings are the ones it gets alone.
+    for (krate, path) in [
+        ("db", "crates/db/src/lib.rs"),
+        ("inbox", "crates/inbox/src/lib.rs"),
+        ("report", "crates/report/src/lib.rs"),
+    ] {
+        let (_, alone, stderr) = lint_in(
+            &dir.path().join("crates").join(krate),
+            &["--format", "json"],
+        );
+        let alone: serde_json::Value = serde_json::from_str(&alone).expect(&stderr);
+        let strip = |findings: &serde_json::Value, prefix: &str| -> Vec<String> {
+            let mut out: Vec<String> = findings
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|finding| {
+                    finding["path"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(&format!("{prefix}src/"))
+                })
+                .map(|finding| {
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        finding["path"].as_str().unwrap().trim_start_matches(prefix),
+                        finding["line"],
+                        finding["column"],
+                        finding["rule"],
+                        finding["message"]
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            strip(
+                &report["findings"],
+                &path[..path.len() - "src/lib.rs".len()]
+            ),
+            strip(&alone["findings"], ""),
+            "{krate}"
+        );
+        // Alone, the JSON has no `crate` or `database`.
+        assert!(alone["findings"][0].get("crate").is_none(), "{alone}");
+        assert!(alone["summary"].get("databases").is_none(), "{alone}");
+    }
+
+    // SARIF carries them in each result's properties.
+    let (_, sarif, _) = lint_in(dir.path(), &["--workspace", "--format", "sarif"]);
+    let sarif: serde_json::Value = serde_json::from_str(&sarif).unwrap();
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 6);
+    let inbox = results
+        .iter()
+        .find(|result| {
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                == "crates/inbox/src/lib.rs"
+        })
+        .unwrap();
+    assert_eq!(
+        inbox["properties"],
+        serde_json::json!({ "crate": "inbox", "database": "crates/db/migrations" })
+    );
+    let migration = results
+        .iter()
+        .find(|result| result["ruleId"] == "create_index_blocking")
+        .unwrap();
+    assert_eq!(migration["properties"]["crate"], serde_json::Value::Null);
+}
+
+#[test]
+fn workspace_human_report_groups_by_database_then_crate() {
+    let dir = workspace("");
+    let (code, stdout, stderr) = lint_in(dir.path(), &["--workspace"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    let at = |needle: &str| {
+        stdout
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} is missing:\n{stdout}"))
+    };
+    let order = [
+        at("━━ database crates/db/migrations"),
+        at("[crates/db/migrations/0002_index.sql:2:1]"),
+        at("── crate db"),
+        at("[crates/db/src/lib.rs:4:"),
+        at("── crate inbox"),
+        at("[crates/inbox/src/lib.rs:4:"),
+        at("── crate report"),
+        at("━━ database crates/report/migrations"),
+        at("[crates/report/migrations/0002_index.sql:2:1]"),
+    ];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{stdout}");
+    assert_eq!(stdout.matches("0002_index.sql:2:1]").count(), 2, "{stdout}");
+    assert!(
+        stderr.contains("\n  linted 2 databases (4 migrations) and 3 crates in "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("\n  skipped 1 crate without typedpg configuration"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("\n  schema (crates/db/migrations): 1 table, 2 indexes"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("\n  schema (crates/report/migrations): 1 table, 2 indexes"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn package_restricts_the_run_to_the_named_members() {
+    let dir = workspace("");
+    let manifest = dir.path().join("crates/report/Cargo.toml");
+    // `--manifest-path` picks the workspace, as in cargo.
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-typedpg"))
+        .args(["typedpg", "lint", "--format", "json", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--package", "inbox", "-p", "db"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["summary"]["crates"], 2, "{stdout}");
+    assert_eq!(report["summary"]["databases"], 1, "{stdout}");
+    assert_eq!(report["summary"]["skippedCrates"], 0, "{stdout}");
+    let crates: BTreeSet<String> = json_findings(&stdout)
+        .into_iter()
+        .map(|finding| finding.3)
+        .collect();
+    assert_eq!(
+        crates,
+        BTreeSet::from(["db".to_owned(), "inbox".to_owned(), "null".to_owned()])
+    );
+
+    let (code, _, stderr) = lint_in(dir.path(), &["--package", "nope"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("package `nope` is not a member of the workspace"),
+        "{stderr}"
+    );
+    let (code, _, stderr) = lint_in(dir.path(), &["--package", "nodb"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains(
+            "package `nodb` has no typedpg configuration ([package.metadata.typedpg] in \
+             crates/nodb/Cargo.toml)"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_workspace_lint_block_joins_each_crates_in_both_modes() {
+    let dir = workspace(
+        "[workspace.metadata.typedpg.lint]\nfail_on = \"warning\"\nnull_comparison = \"warning\"\n\
+         ignore = [\"crates/report/src/**\"]\n",
+    );
+    let root = dir.path();
+    // inbox's own block wins rule by rule, and its `fail_on`.
+    put(
+        root,
+        "crates/inbox/Cargo.toml",
+        &member(
+            "inbox",
+            "[package.metadata.typedpg.database]\nmigrations = \"../db/migrations\"\n\
+             roles = [\"analysis_inbox\"]\n\n[package.metadata.typedpg.lint]\n\
+             null_comparison = \"info\"\nfail_on = \"error\"\n",
+        ),
+    );
+    let (code, stdout, stderr) = lint_in(root, &["--workspace", "--format", "json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        json_findings(&stdout),
+        [
+            // inbox lints the migrations another way: the same directory is
+            // another database for it, and reports its findings itself.
+            finding(
+                "create_index_blocking",
+                "crates/db/migrations/0002_index.sql",
+                2,
+                "null",
+                "crates/db/migrations (1)",
+                "warning"
+            ),
+            finding(
+                "create_index_blocking",
+                "crates/db/migrations/0002_index.sql",
+                2,
+                "null",
+                "crates/db/migrations (2)",
+                "warning"
+            ),
+            finding(
+                "create_index_blocking",
+                "crates/report/migrations/0002_index.sql",
+                2,
+                "null",
+                "crates/report/migrations",
+                "warning"
+            ),
+            finding(
+                "null_comparison",
+                "crates/db/src/lib.rs",
+                4,
+                "db",
+                "crates/db/migrations (1)",
+                "warning"
+            ),
+            finding(
+                "null_comparison",
+                "crates/inbox/src/lib.rs",
+                4,
+                "inbox",
+                "crates/db/migrations (2)",
+                "info"
+            ),
+            // crates/report/src is ignored by the workspace's pattern.
+        ]
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["summary"]["databases"], 3);
+
+    // Each finding is judged by its crate's fail_on: inbox alone passes,
+    // its info and the migration's warning under its own `error`...
+    let (code, stdout, stderr) = lint_in(&root.join("crates/inbox"), &["--format", "sarif"]);
+    let sarif: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        sarif["runs"][0]["invocations"][0]["executionSuccessful"], true,
+        "{stderr}"
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    // ...db alone fails on its warning, with the workspace's fail_on.
+    let (code, stdout, stderr) = lint_in(&root.join("crates/db"), &["--format", "json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("at or above fail_on (warning)"), "{stderr}");
+    assert!(stdout.contains("\"severity\": \"warning\""), "{stdout}");
+    // report alone ignores its sources by the workspace's pattern, relative
+    // to the workspace root.
+    let (_, stdout, _) = lint_in(&root.join("crates/report"), &["--format", "json"]);
+    assert!(!stdout.contains("src/lib.rs"), "{stdout}");
+}
+
+#[test]
+fn a_failing_crate_or_database_does_not_stop_the_others() {
+    let dir = workspace("");
+    let root = dir.path();
+    put(
+        root,
+        "crates/broken/Cargo.toml",
+        &member(
+            "broken",
+            "[package.metadata.typedpg.database]\nmigrations = \"./migrations\"\n",
+        ),
+    );
+    put(
+        root,
+        "crates/broken/migrations/0001_bad.sql",
+        "ALTER TABLE nowhere ADD COLUMN x int;\n",
+    );
+    put(
+        root,
+        "crates/broken/src/lib.rs",
+        &query_fn("broken", r#"sql!(pool, "SELECT 1")"#),
+    );
+    put(
+        root,
+        "crates/badconfig/Cargo.toml",
+        &member("badconfig", "[package.metadata.typedpg]\nbogus = 1\n"),
+    );
+    put(root, "crates/badconfig/src/lib.rs", "");
+    let (code, stdout, stderr) = lint_in(root, &["--workspace", "--format", "json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    // The other crates are still linted.
+    assert_eq!(json_findings(&stdout).len(), 6, "{stdout}");
+    let failures = report["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{stdout}");
+    let broken = failures
+        .iter()
+        .find(|failure| failure["path"] == "crates/broken/migrations")
+        .expect(&stdout);
+    assert_eq!(broken["crate"], serde_json::Value::Null);
+    assert_eq!(broken["database"], "crates/broken/migrations");
+    assert!(
+        broken["message"].as_str().unwrap().contains("nowhere"),
+        "{broken}"
+    );
+    let config = failures
+        .iter()
+        .find(|failure| failure["path"] == "crates/badconfig/Cargo.toml")
+        .expect(&stdout);
+    assert_eq!(config["crate"], "badconfig");
+    assert_eq!(config["database"], serde_json::Value::Null);
+    assert_eq!(
+        report["summary"]["failedDatabases"],
+        serde_json::json!({ "crates/broken/migrations": ["broken"] })
+    );
+    let (_, _, stderr) = lint_in(root, &["--workspace"]);
+    assert!(
+        stderr.contains(
+            "✖ database crates/broken/migrations did not build: the queries of crate broken \
+             were not checked against it"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn workspace_previous_deployment_builds_each_deployed_database_once() {
+    let dir = workspace("");
+    let root = dir.path();
+    // `mirror` runs report's query, as no role: one deployed query, written
+    // in two crates.
+    put(
+        root,
+        "crates/mirror/Cargo.toml",
+        &member(
+            "mirror",
+            "[package.metadata.typedpg.database]\nmigrations = \"../db/migrations\"\n",
+        ),
+    );
+    put(
+        root,
+        "crates/mirror/src/lib.rs",
+        &query_fn(
+            "mirror_users",
+            r#"sql!(pool, "SELECT id FROM users WHERE name = NULL")"#,
+        ),
+    );
+    git(root, &["init", "-q"]);
+    commit_all(root, "deployed");
+    put(
+        root,
+        "crates/db/migrations/0003_drop.sql",
+        "ALTER TABLE users DROP COLUMN name;\n",
+    );
+    let (code, stdout, stderr) = lint_in(
+        root,
+        &[
+            "--workspace",
+            "--format",
+            "json",
+            "--previous-deployment",
+            "HEAD",
+        ],
+    );
+    assert_eq!(code, Some(1), "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    // The unchanged migrations are counted once per database.
+    assert_eq!(report["summary"]["migrations"], 5, "{stdout}");
+    assert_eq!(report["summary"]["migrationsUnchanged"], 4, "{stdout}");
+    // The deployed queries of every crate on the database break: once per
+    // crate, each saying where its query is.
+    let breakage: Vec<&serde_json::Value> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["rule"] == "deployed_query_breakage")
+        .collect();
+    let crates: Vec<&str> = breakage
+        .iter()
+        .map(|finding| finding["crate"].as_str().unwrap())
+        .collect();
+    assert_eq!(crates, ["db", "inbox", "mirror", "report"], "{stdout}");
+    // db's and inbox's queries run as other roles: each is its own deployed
+    // query, and its finding says where it is. mirror's and report's are
+    // one, reported once for each crate.
+    let shared = "this migration breaks the deployed query at crates/mirror/src/lib.rs:4 (also at \
+                  crates/report/src/lib.rs:4) (HEAD)";
+    assert!(
+        breakage[2]["message"].as_str().unwrap().starts_with(shared),
+        "{stdout}"
+    );
+    assert_eq!(breakage[2]["message"], breakage[3]["message"]);
+    for (finding, krate) in breakage.iter().zip(["db", "inbox"]) {
+        assert_eq!(finding["path"], "crates/db/migrations/0003_drop.sql");
+        assert_eq!(finding["database"], "crates/db/migrations");
+        let message = finding["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!(
+                "this migration breaks the deployed query at crates/{krate}/src/lib.rs:4 (HEAD)"
+            )),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn workspace_fix_applies_a_fix_to_a_shared_file_once() {
+    let dir = workspace("");
+    let root = dir.path();
+    put(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\", \"crates/report/examples/nested\"]\nresolver = \"3\"\n",
+    );
+    put(
+        root,
+        "crates/report/examples/nested/Cargo.toml",
+        &member(
+            "nested",
+            "[package.metadata.typedpg.database]\nmigrations = \"../../../db/migrations\"\n",
+        ),
+    );
+    // Both `report` (its examples/) and `nested` scan this file.
+    let shared = "crates/report/examples/nested/src/lib.rs";
+    put(
+        root,
+        shared,
+        "use typedpg::sql;\n\npub async fn one(pool: &typedpg::Pool, id: i64) {\n    let _ = sql!(pool, \"SELECT name FROM users WHERE id = $id\", id = id).fetch_all().await;\n}\n",
+    );
+    let (_, _, stderr) = lint_in(root, &["--workspace", "--fix"]);
+    assert!(stderr.contains("fixed 1 finding in 1 file"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(shared)).unwrap(),
+        "use typedpg::sql;\n\npub async fn one(pool: &typedpg::Pool, id: i64) {\n    let _ = sql!(pool, \"SELECT name FROM users WHERE id = $id\").fetch_all().await;\n}\n"
+    );
+    // The report after the fix is built from the fixed files.
+    let (_, stdout, _) = lint_in(root, &["--workspace", "--format", "json"]);
+    assert!(!stdout.contains("redundant_binding"), "{stdout}");
 }

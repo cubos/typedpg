@@ -280,6 +280,15 @@ the default format; `--format json` prints one JSON document and `--format
 sarif` prints SARIF 2.1.0, both with the analysis failures included (the
 human format keeps them on stderr). In CI:
 
+In a Cargo workspace, `cargo typedpg lint --workspace` lints every member with
+typedpg configuration in one run (`--package <name>` only the ones it names):
+each distinct database is built and its migrations linted once, every
+crate's queries are analyzed against the one it uses, every path is relative
+to the workspace root, and the JSON and SARIF documents say each finding's
+`crate` and `database`. A `[workspace.metadata.typedpg.lint]` block in the
+root `Cargo.toml` configures every member, joined with its own; see
+[`docs/lint`](docs/lint/README.md#a-cargo-workspace---workspace----package).
+
 ```yaml
 - run: cargo install typedpg_cli --locked
 - run: cargo typedpg lint --format sarif > lint.sarif

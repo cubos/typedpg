@@ -2265,6 +2265,7 @@ mod tests {
                 column: 36,
             },
             finding,
+            origin: None,
         };
         let report = report::Report {
             entries: vec![entry(finding), entry(warning), entry(info)],
