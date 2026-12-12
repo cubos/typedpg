@@ -3935,6 +3935,60 @@ mod tests {
         }
     }
 
+    /// A CHECK re-created as its old expression OR one more disjunct, or
+    /// with an `IN` list inside it extended, is implied by the old one:
+    /// every row it accepted still passes. One that conjoins the extra
+    /// disjunct instead, or shrinks the list, still may reject them.
+    #[test]
+    fn a_check_widened_by_an_or_disjunct() {
+        const ITEMS: &str = "CREATE TABLE items (
+                a integer,
+                b integer,
+                kind text,
+                CONSTRAINT items_about_one_thing CHECK ((a IS NULL) <> (b IS NULL)
+                    OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y')))
+            );";
+        let replace = |check: &str| {
+            format!(
+                "ALTER TABLE items DROP CONSTRAINT items_about_one_thing;\n\
+                 ALTER TABLE items ADD CONSTRAINT items_about_one_thing CHECK ({check});"
+            )
+        };
+        let queries = &["INSERT INTO items (a, b, kind) VALUES ($a, $b, $kind)"];
+        for widened in [
+            // The issue: the old expression, plus one more disjunct.
+            "((a IS NULL) <> (b IS NULL)
+             OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y')))
+             OR (a IS NULL AND b IS NULL AND kind = 'z')",
+            // The same widening inside the old expression's `IN` list.
+            "(a IS NULL) <> (b IS NULL)
+             OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y', 'z'))",
+        ] {
+            let findings = check(&[ITEMS], &[&replace(widened)], queries);
+            assert!(findings.is_empty(), "{widened}: {:?}", messages(&findings));
+        }
+        for narrowed in [
+            // The extra disjunct conjoined instead of disjoined.
+            "((a IS NULL) <> (b IS NULL)
+             OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y')))
+             AND kind <> 'x'",
+            // The extra condition conjoined into the old disjunct.
+            "(a IS NULL) <> (b IS NULL)
+             OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y') AND kind = 'z')",
+            // The `IN` list shrunk.
+            "(a IS NULL) <> (b IS NULL)
+             OR (a IS NULL AND b IS NULL AND kind IN ('x'))",
+        ] {
+            let findings = check(&[ITEMS], &[&replace(narrowed)], queries);
+            assert_eq!(findings.len(), 1, "{narrowed}: {:?}", messages(&findings));
+            assert!(
+                messages(&findings)[0].contains("it may reject the rows the deployed code writes"),
+                "{narrowed}: {:?}",
+                messages(&findings)
+            );
+        }
+    }
+
     /// A CHECK re-created with a range widened is no new restriction: a
     /// comparison of the same expression with integer constants whose
     /// interval the old one's contains — the old one being a single

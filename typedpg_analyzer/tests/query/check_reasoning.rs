@@ -908,6 +908,102 @@ fn a_joint_clause_outside_the_where_proves_nothing() {
     );
 }
 
+/// A CHECK re-created as the old expression OR one more disjunct, or with
+/// an `IN` list extended, is implied by the old CHECKs: the arms in which
+/// the new one is FALSE (all of its disjuncts FALSE at once, read exactly)
+/// are mostly arms no row satisfies (`a IS NULL AND a IS NOT NULL`), and
+/// the rest the old constraint refutes. A conjunct added to it, or a
+/// shrunk list, is not implied.
+#[test]
+fn a_check_widened_by_a_disjunct_is_implied_by_the_old_one() {
+    // Whether each conjunct of `items`'s CHECKs over `kind` in the new
+    // catalog is implied by the old one's.
+    let implied = |old_sql: &str, migration: &str| -> Vec<bool> {
+        let mut old = PgCatalog::new().unwrap();
+        old.apply_sql(old_sql).unwrap();
+        let mut new = PgCatalog::new().unwrap();
+        new.apply_sql(old_sql).unwrap();
+        new.apply_sql(migration).unwrap();
+        let relid = new.resolve_table(None, "items").unwrap().oid;
+        let old_relid = old.resolve_table(None, "items").unwrap().oid;
+        new.column_write_constraints(relid, "kind")
+            .iter()
+            .flat_map(|c| &c.parts)
+            .map(|p| new.check_part_implied_by(relid, &p.key, &old, old_relid))
+            .collect()
+    };
+    const OLD: &str = "CREATE TABLE items (a int, b int, kind text,
+        CONSTRAINT items_about_one_thing CHECK ((a IS NULL) <> (b IS NULL)
+            OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y'))));";
+    let replace = |check: &str| {
+        format!(
+            "ALTER TABLE items DROP CONSTRAINT items_about_one_thing;
+             ALTER TABLE items ADD CONSTRAINT items_about_one_thing CHECK ({check});"
+        )
+    };
+    // The old expression plus one more disjunct.
+    assert_eq!(
+        implied(
+            OLD,
+            &replace(
+                "((a IS NULL) <> (b IS NULL)
+                 OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y')))
+                 OR (a IS NULL AND b IS NULL AND kind = 'z')"
+            )
+        ),
+        [true]
+    );
+    // The `IN` list inside it extended.
+    assert_eq!(
+        implied(
+            OLD,
+            &replace(
+                "(a IS NULL) <> (b IS NULL)
+                 OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y', 'z'))"
+            )
+        ),
+        [true]
+    );
+    // The extra disjunct conjoined instead: that conjunct is not implied
+    // (the old expression itself, re-created as it was, is).
+    assert_eq!(
+        implied(
+            OLD,
+            &replace(
+                "((a IS NULL) <> (b IS NULL)
+                 OR (a IS NULL AND b IS NULL AND kind IN ('x', 'y')))
+                 AND kind <> 'x'"
+            )
+        ),
+        [true, false]
+    );
+    // The `IN` list shrunk.
+    assert_eq!(
+        implied(
+            OLD,
+            &replace(
+                "(a IS NULL) <> (b IS NULL)
+                 OR (a IS NULL AND b IS NULL AND kind IN ('x'))"
+            )
+        ),
+        [false]
+    );
+    // A bare `IN` list extended, and shrunk.
+    const LIST: &str = "CREATE TABLE items (kind text,
+        CONSTRAINT items_kind CHECK (kind IN ('x', 'y')));";
+    let replace_list = |check: &str| {
+        format!(
+            "ALTER TABLE items DROP CONSTRAINT items_kind;
+             ALTER TABLE items ADD CONSTRAINT items_kind CHECK ({check});"
+        )
+    };
+    assert_eq!(
+        implied(LIST, &replace_list("kind IN ('x', 'y', 'z')")),
+        [true]
+    );
+    assert_eq!(implied(LIST, &replace_list("kind IN ('x')")), [false]);
+}
+
 /// The refuted arm leaves the other's comparison as the only way the WHERE
 /// is true, so `u.b`'s value is known and a select-list comparison of it is
 /// decided (what the lint's `constant_condition` reports).
