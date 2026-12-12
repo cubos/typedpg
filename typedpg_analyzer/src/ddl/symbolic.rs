@@ -7,13 +7,16 @@
 //! or a concatenation around the parts the analyzer doesn't know. That is
 //! enough to tell what an `EXECUTE format('GRANT %s ON %s TO %I', ...)`
 //! can do — grant to the role the last argument names — without knowing
-//! the privilege or the object. Nothing here evaluates a query: a condition
+//! the privilege or the object. A known array constant (an `ARRAY[...]`
+//! of known values, in a variable, concatenated with `||`, subscripted
+//! or sliced) is kept element by element, so a loop over it is followed
+//! iteration by iteration. Nothing here evaluates a query: a condition
 //! reading the catalog is decided only for the few catalog views whose rows
 //! the analyzer's catalog holds directly (roles, publications).
 
 use typedpg_pg_query::ast::{self, Node};
 
-use super::uncertain::{MaybeMemberships, MaybePrivileges, RoleScope, Uncertain};
+use super::uncertain::Uncertain;
 use crate::pg_catalog::PgCatalog;
 
 /// How many alternatives a value or an `EXECUTE`d string is followed with
@@ -27,6 +30,12 @@ const MAX_ALTERNATIVES: usize = 64;
 pub(crate) enum Val {
     OneOf(Vec<Option<String>>),
     Text(Vec<Piece>),
+    /// A known array constant, nested as PG nests it (`ARRAY[[...], [...]]`
+    /// is an `Array` of `Array`s), lower bounds 1: what a loop over it
+    /// (`FOREACH ... IN ARRAY v`), a subscript (`v[i]`, `v[l:u]`) or a
+    /// concatenation (`v || ARRAY[...]`) is followed with. Its text form
+    /// is not kept: an array used as a string is unknown here.
+    Array(Vec<Val>),
 }
 
 /// A part of a string [`Val`].
@@ -100,6 +109,7 @@ impl Val {
                 one_of_piece(texts)
             }
             Val::Text(pieces) => pieces.clone(),
+            Val::Array(_) => vec![Piece::Hole(Hole::Any)],
         }
     }
 
@@ -115,6 +125,7 @@ impl Val {
                 }
                 _ => Val::any(),
             },
+            Val::Array(_) => Val::any(),
         }
     }
 
@@ -240,6 +251,235 @@ fn is_text_type(type_name: &ast::TypeName) -> bool {
         && type_name.typmods.is_empty()
 }
 
+/// An array type over a text type (`text[]`, `varchar[][]`): a known
+/// array cast to it keeps its elements (their output text is the text
+/// type's).
+fn is_text_array_type(type_name: &ast::TypeName) -> bool {
+    let names: Vec<&str> = type_name
+        .names
+        .iter()
+        .filter_map(|n| string_of(n.as_ref()))
+        .collect();
+    let last = names.last().copied().unwrap_or_default();
+    let elem = last.strip_prefix('_').unwrap_or(last);
+    (!type_name.array_bounds.is_empty() || elem != last)
+        && matches!(
+            elem,
+            "text" | "varchar" | "name" | "bpchar" | "char" | "character varying"
+        )
+        && type_name.typmods.is_empty()
+}
+
+/// The shape of a known array (its dimension lengths), when rectangular,
+/// as PG requires; `[]` for a scalar, `None` for a ragged nest.
+fn array_dims(value: &Val) -> Option<Vec<usize>> {
+    let Val::Array(elems) = value else {
+        return Some(Vec::new());
+    };
+    if elems.is_empty() {
+        return Some(vec![0]);
+    }
+    let first = array_dims(&elems[0])?;
+    if !elems.iter().all(|e| array_dims(e).as_ref() == Some(&first)) {
+        return None;
+    }
+    let mut dims = vec![elems.len()];
+    dims.extend(first);
+    Some(dims)
+}
+
+/// `ARRAY[...]` of known values (`eval_node` on each element, nested
+/// arrays included): a ragged constructor — one PG rejects at runtime —
+/// is not followed.
+fn array_value(scope: &dyn Scope, array: &ast::AArrayExpr) -> Val {
+    let mut elems = Vec::with_capacity(array.elements.len());
+    for e in &array.elements {
+        let Some(e) = e.as_ref() else {
+            return Val::any();
+        };
+        elems.push(eval_node(scope, e));
+    }
+    let nested = elems.iter().any(|v| matches!(v, Val::Array(_)));
+    if nested
+        && (elems.iter().any(|v| !matches!(v, Val::Array(_)))
+            || elems
+                .windows(2)
+                .any(|w| array_dims(&w[0]) != array_dims(&w[1])))
+    {
+        return Val::any();
+    }
+    Val::Array(elems)
+}
+
+/// `left || right`: PG's `||` — text concatenation, or, when either side
+/// is a known array, array concatenation (`array_cat`, `array_append`,
+/// `array_prepend`). A NULL beside an array is a NULL array, the identity
+/// (`v := v || ARRAY[...]` on a variable that starts out NULL); a NULL
+/// beside text makes the text NULL.
+fn concat_values(left: Val, right: Val) -> Val {
+    if matches!(left, Val::Array(_)) || matches!(right, Val::Array(_)) {
+        return array_concat(left, right);
+    }
+    if left.as_known() == Some(&None) || right.as_known() == Some(&None) {
+        return Val::known(None);
+    }
+    let mut pieces = left.pieces();
+    pieces.extend(right.pieces());
+    Val::from_pieces(pieces)
+}
+
+fn array_concat(left: Val, right: Val) -> Val {
+    match (left, right) {
+        (Val::Array(mut a), Val::Array(b)) => {
+            // `array_cat`: the same number of dimensions, the trailing
+            // ones equal, appends along the first.
+            let (dims_a, dims_b) = (
+                array_dims(&Val::Array(a.clone())),
+                array_dims(&Val::Array(b.clone())),
+            );
+            match (dims_a, dims_b) {
+                (Some(da), Some(db)) if da.len() == db.len() && da[1..] == db[1..] => {
+                    a.extend(b);
+                    Val::Array(a)
+                }
+                _ => Val::any(),
+            }
+        }
+        (Val::Array(a), scalar) => {
+            if scalar.as_known() == Some(&None) {
+                Val::Array(a)
+            } else if array_dims(&Val::Array(a.clone())) == Some(vec![a.len()]) {
+                let mut a = a;
+                a.push(scalar);
+                Val::Array(a)
+            } else {
+                Val::any()
+            }
+        }
+        (scalar, Val::Array(mut b)) => {
+            if scalar.as_known() == Some(&None) {
+                Val::Array(b)
+            } else if array_dims(&Val::Array(b.clone())) == Some(vec![b.len()]) {
+                b.insert(0, scalar);
+                Val::Array(b)
+            } else {
+                Val::any()
+            }
+        }
+        _ => Val::any(),
+    }
+}
+
+/// The subscripting of a known array (`arr[i]`, `arr[l:u]`,
+/// `arr[:][1:1]`), as PG's `array_get_element` / `array_get_slice`
+/// compute it with lower bounds 1: a plain subscripting that doesn't
+/// name one element of every dimension, or names one outside, is a NULL
+/// element; slices clamp to the array, an empty slice is `{}`. A slice
+/// mixed with a plain subscript is not followed.
+fn subscript_value(scope: &dyn Scope, ind: &ast::AIndirection) -> Val {
+    fn flatten(ind: &ast::AIndirection) -> Option<(&Node, Vec<&ast::AIndices>)> {
+        let arg = ind.arg.as_ref()?;
+        let (base, mut items) = match arg {
+            Node::AIndirection(inner) => flatten(inner)?,
+            other => (other, Vec::new()),
+        };
+        for item in &ind.indirection {
+            let Some(Node::AIndices(ai)) = item.as_ref() else {
+                return None;
+            };
+            items.push(ai);
+        }
+        Some((base, items))
+    }
+    fn slice_ranges(value: &Val, ranges: &[(i64, i64)]) -> Option<Val> {
+        if ranges.is_empty() {
+            return Some(value.clone());
+        }
+        let Val::Array(elems) = value else {
+            return None;
+        };
+        let (lo, hi) = ranges[0];
+        let mut out = Vec::new();
+        for i in lo..=hi {
+            out.push(slice_ranges(elems.get((i - 1) as usize)?, &ranges[1..])?);
+        }
+        Some(Val::Array(out))
+    }
+    let Some((base_node, items)) = flatten(ind) else {
+        return Val::any();
+    };
+    // One bound: `None` (outer) not followed, `None` (inner) omitted or
+    // NULL — PG reads both as the array's own bound in a slice.
+    let bound = |n: &Option<Node>| -> Option<Option<i64>> {
+        match n {
+            None => Some(None),
+            Some(node) => match eval_node(scope, node).as_known() {
+                Some(None) => Some(None),
+                Some(Some(text)) => text.trim().parse::<i64>().ok().map(Some),
+                None => None,
+            },
+        }
+    };
+    let subs = items
+        .iter()
+        .map(|item| Some((item.is_slice, bound(&item.lidx)?, bound(&item.uidx)?)))
+        .collect::<Option<Vec<_>>>();
+    let Some(subs) = subs else {
+        return Val::any();
+    };
+    let base = eval_node(scope, base_node);
+    if base.as_known() == Some(&None) {
+        return Val::known(None);
+    }
+    if !matches!(base, Val::Array(_)) {
+        return Val::any();
+    }
+    let Some(dims) = array_dims(&base) else {
+        return Val::any();
+    };
+    if subs.iter().any(|(slice, ..)| *slice) {
+        if subs.iter().any(|(slice, ..)| !*slice) || subs.len() > dims.len() {
+            return Val::any();
+        }
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        for (d, &len) in dims.iter().enumerate() {
+            let ub = len as i64;
+            let (lo, hi) = match subs.get(d) {
+                None => (1, ub),
+                Some((_, lo, hi)) => (lo.unwrap_or(1), hi.unwrap_or(ub)),
+            };
+            let (lo, hi) = (lo.max(1), hi.min(ub));
+            if lo > hi {
+                return Val::Array(Vec::new());
+            }
+            ranges.push((lo, hi));
+        }
+        return slice_ranges(&base, &ranges).unwrap_or_else(Val::any);
+    }
+    if subs.len() != dims.len() {
+        return Val::known(None);
+    }
+    let mut cur = base;
+    // A plain subscript's index is `uidx` (`lidx` is its slice lower bound).
+    for (_, _, hi) in subs {
+        let Some(index) = hi else {
+            return Val::known(None);
+        };
+        let Val::Array(elems) = &cur else {
+            return Val::any();
+        };
+        let Some(picked) = index
+            .checked_sub(1)
+            .and_then(|p| usize::try_from(p).ok())
+            .and_then(|p| elems.get(p))
+        else {
+            return Val::known(None);
+        };
+        cur = picked.clone();
+    }
+    cur
+}
+
 pub(crate) fn eval_node(scope: &dyn Scope, node: &Node) -> Val {
     match node {
         Node::AConst(c) => {
@@ -269,9 +509,21 @@ pub(crate) fn eval_node(scope: &dyn Scope, node: &Node) -> Val {
             };
             match cast.type_name.as_deref() {
                 Some(t) if is_text_type(t) => eval_node(scope, arg),
+                Some(t) if is_text_array_type(t) => {
+                    let value = eval_node(scope, arg);
+                    if matches!(value, Val::Array(_)) {
+                        value
+                    } else {
+                        Val::any()
+                    }
+                }
+                // A typed NULL (`NULL::text[]`) is NULL, of that type.
+                _ if matches!(arg, Node::AConst(c) if c.isnull) => Val::known(None),
                 _ => Val::any(),
             }
         }
+        Node::AArrayExpr(array) => array_value(scope, array),
+        Node::AIndirection(ind) => subscript_value(scope, ind),
         Node::AExpr(e)
             if e.kind == ast::AExprKind::AexprOp
                 && function_name(&e.name) == Some("||")
@@ -285,13 +537,7 @@ pub(crate) fn eval_node(scope: &dyn Scope, node: &Node) -> Val {
                 .rexpr
                 .as_ref()
                 .map_or_else(Val::any, |r| eval_node(scope, r));
-            // `NULL || x` is NULL.
-            if left.as_known() == Some(&None) || right.as_known() == Some(&None) {
-                return Val::known(None);
-            }
-            let mut pieces = left.pieces();
-            pieces.extend(right.pieces());
-            Val::from_pieces(pieces)
+            concat_values(left, right)
         }
         Node::CaseExpr(case) => {
             // One of the results, whichever branch is taken.
@@ -411,6 +657,20 @@ fn eval_call(scope: &dyn Scope, call: &ast::FuncCall) -> Val {
             (_, Some(None)) => Val::known(None),
             _ => Val::any(),
         },
+        // `has_table_privilege` / `has_sequence_privilege` /
+        // `has_column_privilege` over constants, answered from the
+        // catalog (pgmq.create's `IF NOT has_column_privilege('pg_monitor',
+        // …) THEN GRANT …`): the catalog is authoritative while nothing
+        // it reads is recorded uncertain.
+        (Some("has_table_privilege"), [role, object, privilege]) => {
+            privilege_answer(scope, Some(role), object, None, privilege, false)
+        }
+        (Some("has_sequence_privilege"), [role, object, privilege]) => {
+            privilege_answer(scope, Some(role), object, None, privilege, true)
+        }
+        (Some("has_column_privilege"), [role, object, column, privilege]) => {
+            privilege_answer(scope, Some(role), object, Some(column), privilege, false)
+        }
         // A PL/pgSQL function the migrations created, run on a copy.
         _ if function_name(&call.funcname).is_none() || scope.catalog().is_some() => scope
             .catalog()
@@ -447,6 +707,92 @@ fn regclass(interp: &PgCatalog, text: &str) -> Val {
     } else {
         Val::known(None)
     }
+}
+
+/// `has_*_privilege(role, object[, column], privilege)` over constants,
+/// answered from the catalog: `Val::any` when the catalog is absent, the
+/// role or object isn't known, the privilege name isn't one (PG would
+/// error), or a recorded change may have altered what the answer reads.
+fn privilege_answer(
+    scope: &dyn Scope,
+    role: Option<&Val>,
+    object: &Val,
+    column: Option<&Val>,
+    privilege: &Val,
+    sequence: bool,
+) -> Val {
+    let text = |v: &Val| -> Option<String> { v.as_known().cloned().flatten() };
+    let (Some(interp), Some(role), Some(object), Some(privilege_name)) = (
+        scope.catalog(),
+        role.and_then(text),
+        text(object),
+        text(privilege),
+    ) else {
+        return Val::any();
+    };
+    let uncertain = &interp.roles.uncertain;
+    if uncertain.catalog
+        || uncertain.privileges
+        || uncertain.memberships
+        || uncertain.roles
+        || uncertain.owners
+        || uncertain.default_acls
+        || interp.roles.id(&role).is_none()
+    {
+        return Val::any();
+    }
+    let Some(relid) = relation_oid(interp, &object) else {
+        return Val::any();
+    };
+    let privilege = match privilege_name.to_ascii_lowercase().as_str() {
+        "select" => crate::ddl::acl::Privilege::Select,
+        "insert" => crate::ddl::acl::Privilege::Insert,
+        "update" => crate::ddl::acl::Privilege::Update,
+        "delete" => crate::ddl::acl::Privilege::Delete,
+        "truncate" => crate::ddl::acl::Privilege::Truncate,
+        "references" => crate::ddl::acl::Privilege::References,
+        "trigger" => crate::ddl::acl::Privilege::Trigger,
+        "execute" => crate::ddl::acl::Privilege::Execute,
+        "usage" => crate::ddl::acl::Privilege::Usage,
+        "create" => crate::ddl::acl::Privilege::Create,
+        "maintain" => crate::ddl::acl::Privilege::Maintain,
+        _ => return Val::any(),
+    };
+    let answer = match column {
+        Some(column) => {
+            let Some(column) = text(column) else {
+                return Val::any();
+            };
+            let Some(attnum) = interp
+                .attributes_of(relid)
+                .iter()
+                .find(|a| a.attname == column)
+                .map(|a| a.attnum)
+            else {
+                return Val::any();
+            };
+            interp.has_column_privilege(&role, relid, attnum, privilege)
+        }
+        None if sequence => interp.has_sequence_privilege(&role, relid, privilege),
+        None => interp.has_table_privilege(&role, relid, privilege),
+    };
+    Val::known(Some(if answer { "t" } else { "f" }.to_owned()))
+}
+
+/// The relation `text` names (a qualified name, or an OID as text), when
+/// the catalog holds it.
+fn relation_oid(interp: &PgCatalog, text: &str) -> Option<crate::oid::PgClassOid> {
+    if let Ok(oid) = text.trim().parse::<std::num::NonZeroU32>() {
+        let oid = crate::oid::PgClassOid::from(oid);
+        return interp.pg_class.get(&oid).map(|c| c.oid);
+    }
+    let name = typedpg_core::QualifiedName::parse_in_schema(text, "").ok()?;
+    let class = if name.schema.is_empty() {
+        interp.resolve_table(None, &name.name)
+    } else {
+        interp.resolve_table(Some(&name.schema), &name.name)
+    };
+    class.map(|c| c.oid)
 }
 
 /// `format(format, args...)` (varlena.c `text_format`): `%s`, `%I`, `%L`
@@ -501,27 +847,59 @@ fn eval_format(format: &str, args: &[Val]) -> Val {
     Val::from_pieces(pieces)
 }
 
-/// The elements of a constant array expression (`ARRAY['a', 'b']`), one
-/// dimension.
+/// The elements of a known array expression (`ARRAY['a', 'b']`, a
+/// variable holding one, a slice of one), flattened: what a `FOREACH`
+/// without `SLICE` assigns each iteration.
 pub(crate) fn array_elements(scope: &dyn Scope, expr: &str) -> Option<Vec<Val>> {
+    fn flatten(value: Val, out: &mut Vec<Val>) {
+        match value {
+            Val::Array(elems) => {
+                for e in elems {
+                    flatten(e, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
     let node = parse_expression(expr)?;
-    let node = match &node {
-        Node::TypeCast(cast) => cast.arg.clone()?,
-        _ => node,
-    };
-    let Node::AArrayExpr(array) = &node else {
+    let Val::Array(elems) = eval_node(scope, &node) else {
         return None;
     };
-    array
-        .elements
-        .iter()
-        .map(|e| {
-            let e = e.as_ref()?;
-            if matches!(e, Node::AArrayExpr(_)) {
-                return None;
-            }
-            Some(eval_node(scope, e))
-        })
+    let mut out = Vec::new();
+    for e in elems {
+        flatten(e, &mut out);
+    }
+    Some(out)
+}
+
+/// The slices of a known array along dimension `slice` (1-based), one
+/// per position: what `FOREACH target SLICE n IN ARRAY expr` assigns
+/// each iteration (the sliced dimension drops out, the rest keep their
+/// order). `None` when the array or the dimension isn't known.
+pub(crate) fn array_slices(scope: &dyn Scope, expr: &str, slice: i32) -> Option<Vec<Val>> {
+    fn slice_at(value: &Val, dim: usize, pos: usize) -> Option<Val> {
+        let Val::Array(elems) = value else {
+            return None;
+        };
+        let picked = elems.get(pos)?;
+        if dim == 0 {
+            Some(picked.clone())
+        } else {
+            slice_at(picked, dim - 1, pos)
+        }
+    }
+    if slice < 1 {
+        return None;
+    }
+    let node = parse_expression(expr)?;
+    let value = eval_node(scope, &node);
+    let dims = array_dims(&value)?;
+    let dim = (slice - 1) as usize;
+    if dim >= dims.len() || !matches!(value, Val::Array(_)) {
+        return None;
+    }
+    (0..dims[dim])
+        .map(|pos| slice_at(&value, dim, pos))
         .collect()
 }
 
@@ -748,7 +1126,11 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
         }
         Node::NullTest(test) => {
             let value = eval_node(scope, test.arg.as_ref()?);
-            let is_null = value.as_known()?.is_none();
+            // A known array is a value, not NULL.
+            let is_null = match &value {
+                Val::Array(_) => false,
+                _ => value.as_known()?.is_none(),
+            };
             Some(match test.nulltesttype {
                 ast::NullTestType::IsNull => is_null,
                 ast::NullTestType::IsNotNull => !is_null,
@@ -893,7 +1275,7 @@ fn catalog_exists(scope: &dyn Scope, interp: &PgCatalog, select: &ast::SelectStm
                 return None;
             }
             let name = value_of(column)?;
-            if uncertain.roles.contains(name) {
+            if uncertain.roles {
                 return None;
             }
             Some(if rv.relname == "pg_user" {
@@ -999,6 +1381,8 @@ pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Un
             .map(|v| vec![Piece::Lit(v.clone())])
             .collect::<Vec<_>>(),
         Val::Text(pieces) => vec![pieces.clone()],
+        // An array as a statement string: no text is kept of it.
+        Val::Array(_) => vec![vec![Piece::Hole(Hole::Any)]],
     };
     for pieces in pieces {
         if pieces == [Piece::Hole(Hole::FunctionDef)] {
@@ -1037,35 +1421,6 @@ pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Un
     }
 }
 
-/// The roles a role list names; a name standing for an unknown part, or
-/// `PUBLIC`, `CURRENT_ROLE` and the like, is any role.
-fn role_scope(specs: &[Option<Node>], scope: &mut RoleScope) {
-    for spec in specs {
-        match spec.as_ref() {
-            Some(Node::RoleSpec(r)) => role_spec(r, scope),
-            _ => scope.add_all(),
-        }
-    }
-}
-
-fn role_spec(spec: &ast::RoleSpec, scope: &mut RoleScope) {
-    if spec.roletype == ast::RoleSpecType::RolespecCstring && !is_unknown_part(&spec.rolename) {
-        scope.add(&spec.rolename);
-    } else {
-        scope.add_all();
-    }
-}
-
-fn named(name: &str) -> RoleScope {
-    let mut scope = RoleScope::default();
-    if is_unknown_part(name) {
-        scope.add_all();
-    } else {
-        scope.add(name);
-    }
-    scope
-}
-
 /// Whether the role statements run as now is certainly a superuser: a
 /// `GRANT` it makes is recorded as made by the object's owner, and one of
 /// a role membership as made by the bootstrap superuser
@@ -1081,7 +1436,7 @@ pub(crate) fn acts_as_superuser(interp: &PgCatalog) -> bool {
     };
     roles
         .id(name)
-        .is_some_and(|id| roles.is_superuser(id) && !uncertain.roles.covers(roles.role_ref(id)))
+        .is_some_and(|id| roles.is_superuser(id) && !uncertain.roles)
 }
 
 /// What SQL `sql`, run by code the analyzer couldn't follow, may change
@@ -1145,111 +1500,27 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
                 s.name.as_str(),
                 "search_path" | "role" | "session_authorization"
             ) && !s.name.is_empty() => {}
-        Node::GrantStmt(g) => {
-            let mut grantees = RoleScope::default();
-            role_scope(&g.grantees, &mut grantees);
-            if g.is_grant {
-                // On the objects that exist: a GRANT creates none.
-                let by_owner = superuser && g.grantor.is_none();
-                let public = grantees.all;
-                gain(uncertain, grantees, false, by_owner, public);
-            } else if g.behavior == ast::DropBehavior::DropCascade {
-                // A cascade takes what the grantees granted on, from anyone:
-                // PUBLIC's grants too.
-                lose(uncertain, RoleScope::every(), false, true);
-            } else {
-                let public = grantees.all;
-                lose(uncertain, grantees, false, public);
-            }
-        }
-        Node::GrantRoleStmt(g) => {
-            let mut granted = RoleScope::default();
-            for role in &g.granted_roles {
-                match role.as_ref() {
-                    Some(Node::AccessPriv(p)) => granted.merge(&named(&p.priv_name)),
-                    _ => granted.add_all(),
-                }
-            }
-            let mut members = RoleScope::default();
-            role_scope(&g.grantee_roles, &mut members);
-            if g.is_grant {
-                let by_bootstrap = superuser && g.grantor.is_none();
-                gain_memberships(uncertain, granted, members, by_bootstrap);
-            } else if g.behavior == ast::DropBehavior::DropCascade {
-                lose_memberships(uncertain, granted, RoleScope::every());
-            } else {
-                lose_memberships(uncertain, granted, members);
-            }
-        }
+        // Privileges are read by every role check afterwards.
+        Node::GrantStmt(_) => uncertain.privileges = true,
+        Node::GrantRoleStmt(_) => uncertain.memberships = true,
         Node::CreateRoleStmt(c) => {
-            let role = named(&c.role);
-            uncertain.roles.merge_scope(&role);
-            uncertain.created_roles.merge(&role);
+            uncertain.roles = true;
             for option in &c.options {
                 let Some(Node::DefElem(d)) = option.as_ref() else {
                     continue;
                 };
-                let mut others = RoleScope::default();
-                if let Some(Node::List(list)) = d.arg.as_ref() {
-                    role_scope(&list.items, &mut others);
-                } else {
-                    others.add_all();
-                }
-                // A superuser's are recorded as the bootstrap superuser's
-                // (`CreateRole`, like `check_role_grantor`).
-                match d.defname.as_str() {
-                    "addroleto" => gain_memberships(uncertain, others, role.clone(), superuser),
-                    "rolemembers" | "adminmembers" => {
-                        gain_memberships(uncertain, role.clone(), others, superuser);
-                    }
-                    _ => {}
+                if matches!(d.defname.as_str(), "addroleto" | "rolemembers" | "adminmembers") {
+                    uncertain.memberships = true;
                 }
             }
         }
-        Node::AlterRoleStmt(a) => {
-            // An attribute may make the role a superuser, or take that:
-            // what it may do reaches the objects created later too.
-            let mut role = RoleScope::default();
-            match a.role.as_deref() {
-                Some(spec) => role_spec(spec, &mut role),
-                None => role.add_all(),
-            }
-            uncertain.roles.merge_scope(&role);
-            gain(uncertain, role.clone(), true, false, false);
-            lose(uncertain, role, true, false);
-        }
-        Node::AlterRoleSetStmt(a) => {
-            let mut role = RoleScope::default();
-            match a.role.as_deref() {
-                Some(spec) => role_spec(spec, &mut role),
-                None => role.add_all(),
-            }
-            uncertain.roles.merge_scope(&role);
-        }
-        Node::DropRoleStmt(d) => {
-            let mut roles = RoleScope::default();
-            role_scope(&d.roles, &mut roles);
-            uncertain.roles.merge_scope(&roles);
-            lose(uncertain, roles.clone(), true, false);
-            lose_memberships(uncertain, roles.clone(), RoleScope::every());
-            lose_memberships(uncertain, RoleScope::every(), roles);
+        Node::AlterRoleStmt(_) | Node::AlterRoleSetStmt(_) | Node::DropRoleStmt(_) => {
+            uncertain.roles = true;
         }
         Node::RenameStmt(r) if r.rename_type == ast::ObjectType::ObjectRole => {
-            // The role's grants follow it to its new name — its default
-            // privileges too, which reach the objects created later.
-            let mut roles = named(&r.subname);
-            roles.merge(&named(&r.newname));
-            uncertain.roles.merge_scope(&roles);
-            // A role may now exist under the new name.
-            uncertain.created_roles.merge(&named(&r.newname));
-            gain(uncertain, roles.clone(), true, false, false);
-            lose(uncertain, roles.clone(), true, false);
-            gain_memberships(uncertain, roles.clone(), RoleScope::every(), false);
-            gain_memberships(uncertain, RoleScope::every(), roles.clone(), false);
-            lose_memberships(uncertain, roles.clone(), RoleScope::every());
-            lose_memberships(uncertain, RoleScope::every(), roles);
+            uncertain.roles = true;
         }
-        Node::AlterOwnerStmt(a) => owner_change(a.newowner.as_deref(), uncertain),
+        Node::AlterOwnerStmt(_) => uncertain.owners = true,
         Node::AlterTableStmt(a) if !a.cmds.is_empty() && a.cmds.iter().all(narrow_alter_table) => {
             for cmd in &a.cmds {
                 let Some(Node::AlterTableCmd(c)) = cmd else {
@@ -1257,7 +1528,7 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
                 };
                 match c.subtype {
                     ast::AlterTableType::AtChangeOwner => {
-                        owner_change(c.newowner.as_deref(), uncertain);
+                        uncertain.owners = true;
                     }
                     // Which triggers fire (not the foreign keys' own: `ALL`
                     // turns those off, which nullability inference reads).
@@ -1274,7 +1545,7 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
                     | ast::AlterTableType::AtResetRelOptions => {}
                     // Row-level security of the tables that exist.
                     _ => {
-                        uncertain.row_security = Some(super::uncertain::Stamp::default());
+                        uncertain.row_security = true;
                     }
                 }
             }
@@ -1305,18 +1576,8 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
         {
             temporary_table(c.into.as_ref().and_then(|i| i.rel.as_deref()), uncertain);
         }
-        Node::AlterDefaultPrivilegesStmt(a) => {
+        Node::AlterDefaultPrivilegesStmt(_) => {
             uncertain.default_acls = true;
-            // The objects created later get these privileges, or lose them
-            // — granted by their owners, who the defaults are for.
-            let mut grantees = RoleScope::default();
-            match a.action.as_deref() {
-                Some(g) => role_scope(&g.grantees, &mut grantees),
-                None => grantees.add_all(),
-            }
-            let public = grantees.all;
-            gain(uncertain, grantees.clone(), true, true, public);
-            lose(uncertain, grantees, true, public);
         }
         _ => uncertain.catalog = true,
     }
@@ -1325,7 +1586,9 @@ pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mu
 /// What call `f` may change when it is a `set_config` the analyzer
 /// doesn't follow (a non-constant one, one run per row): `role`,
 /// `session_authorization` or `search_path` — or a setting it can't tell —
-/// anything, as their `SET` would; any other setting, only the settings.
+/// anything, as their `SET` would; a custom setting (`prefix.name`, read
+/// through `current_setting` in a followed body), only the custom
+/// settings; any other setting, nothing the analyzer reads.
 pub(crate) fn set_config_effects(f: &ast::FuncCall, uncertain: &mut Uncertain) {
     if function_name(&f.funcname) != Some("set_config") {
         return;
@@ -1340,7 +1603,8 @@ pub(crate) fn set_config_effects(f: &ast::FuncCall, uncertain: &mut Uncertain) {
     match name.as_deref() {
         Some("role" | "session_authorization" | "search_path") | None => uncertain.catalog = true,
         Some(n) if is_unknown_part(n) => uncertain.catalog = true,
-        Some(_) => uncertain.settings = true,
+        Some(n) if super::session::CustomSettings::is_custom(n) => uncertain.settings = true,
+        Some(_) => {}
     }
 }
 
@@ -1417,98 +1681,6 @@ fn narrow_alter_table(cmd: &Option<Node>) -> bool {
     ))
 }
 
-/// `ALTER ... OWNER TO new_owner`: the new owner gains the object's
-/// privileges, its old owner — unknown here — loses them. Only an object
-/// that exists can change owners.
-fn owner_change(new_owner: Option<&ast::RoleSpec>, uncertain: &mut Uncertain) {
-    let mut owner = RoleScope::default();
-    match new_owner {
-        Some(spec) => role_spec(spec, &mut owner),
-        None => owner.add_all(),
-    }
-    gain(uncertain, owner, false, false, false);
-    lose(uncertain, RoleScope::every(), false, false);
-    uncertain.owners.add_all();
-}
-
-/// `grantees` may have been granted privileges: on the objects that exist,
-/// or on the ones created later too (`later_objects`); `by_owner`: see
-/// [`MaybePrivileges::by_owner`]; `public`: see [`MaybePrivileges::public`]
-/// (any grantee of a `GRANT` may be PUBLIC; an owner or a role an `ALTER
-/// ROLE` names never is).
-fn gain(
-    uncertain: &mut Uncertain,
-    grantees: RoleScope,
-    later_objects: bool,
-    by_owner: bool,
-    public: bool,
-) {
-    if grantees.is_empty() {
-        return;
-    }
-    let entry = MaybePrivileges {
-        later_objects,
-        by_owner,
-        public,
-        ..MaybePrivileges::new(grantees)
-    };
-    uncertain.merge(&Uncertain {
-        gained_privileges: vec![entry],
-        ..Uncertain::default()
-    });
-}
-
-/// `grantees` may have lost privileges (see [`gain`]); `public`: whether
-/// what PUBLIC holds may be lost — and so, once the loss may be rolled
-/// back ([`Uncertain::make_symmetric`]), held again by every role, the
-/// ones created later too.
-fn lose(uncertain: &mut Uncertain, grantees: RoleScope, later_objects: bool, public: bool) {
-    if grantees.is_empty() {
-        return;
-    }
-    let entry = MaybePrivileges {
-        later_objects,
-        public,
-        ..MaybePrivileges::new(grantees)
-    };
-    uncertain.merge(&Uncertain {
-        lost_privileges: vec![entry],
-        ..Uncertain::default()
-    });
-}
-
-/// `members` may have been made members of `roles`; `by_bootstrap`: see
-/// [`MaybeMemberships::by_bootstrap`].
-fn gain_memberships(
-    uncertain: &mut Uncertain,
-    roles: RoleScope,
-    members: RoleScope,
-    by_bootstrap: bool,
-) {
-    if roles.is_empty() || members.is_empty() {
-        return;
-    }
-    let entry = MaybeMemberships {
-        by_bootstrap,
-        ..MaybeMemberships::new(roles, members)
-    };
-    uncertain.merge(&Uncertain {
-        gained_memberships: vec![entry],
-        ..Uncertain::default()
-    });
-}
-
-/// `members` may no longer be members of `roles`.
-fn lose_memberships(uncertain: &mut Uncertain, roles: RoleScope, members: RoleScope) {
-    if roles.is_empty() || members.is_empty() {
-        return;
-    }
-    uncertain.merge(&Uncertain {
-        lost_memberships: vec![MaybeMemberships::new(roles, members)],
-        ..Uncertain::default()
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,14 +1744,7 @@ mod tests {
         );
         let mut found = Uncertain::default();
         classify_dynamic(&val, BOOTSTRAP, &mut found);
-        let [granted] = found.gained_privileges.as_slice() else {
-            panic!("one grant: {found:?}");
-        };
-        assert!(granted.grantees.contains("app"));
-        assert!(!granted.grantees.contains("other"));
-        // On the objects that exist, as their owners (a superuser ran it).
-        assert!(!granted.later_objects);
-        assert!(granted.by_owner);
+        assert!(found.privileges, "{found:?}");
         assert!(!found.catalog);
     }
 
@@ -1599,14 +1764,53 @@ mod tests {
         );
         let mut found = Uncertain::default();
         classify_dynamic(&val, BOOTSTRAP, &mut found);
-        let role = |id, name| super::super::uncertain::RoleRef {
-            id: super::super::roles::RoleId(id),
-            name,
-            created: false,
-        };
-        let anyone = role(9, "anyone");
-        assert!(found.membership_may_be_gained(role(1, "a"), anyone));
-        assert!(found.membership_may_be_gained(role(2, "b"), anyone));
-        assert!(!found.membership_may_be_gained(role(3, "c"), anyone));
+        assert!(found.memberships, "{found:?}");
+    }
+
+    #[test]
+    fn a_known_array_concatenates_slices_and_subscripts() {
+        let scope = Vars(vec![
+            ("t", Val::Array(vec![text("a"), text("b")])),
+            (
+                "g",
+                Val::Array(vec![
+                    Val::Array(vec![text("a"), text("x")]),
+                    Val::Array(vec![text("b"), text("y")]),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            array_elements(&scope, "t || ARRAY['c']"),
+            Some(vec![text("a"), text("b"), text("c")])
+        );
+        assert_eq!(
+            array_elements(&scope, "ARRAY[['a', 'x'], ['b', 'y']]"),
+            Some(vec![text("a"), text("x"), text("b"), text("y")])
+        );
+        assert_eq!(
+            array_slices(&scope, "ARRAY[['a', 'x'], ['b', 'y']]", 1),
+            Some(vec![
+                Val::Array(vec![text("a"), text("x")]),
+                Val::Array(vec![text("b"), text("y")]),
+            ])
+        );
+        assert_eq!(eval(&scope, "t[2]"), text("b"));
+        assert_eq!(eval(&scope, "t[3]"), Val::known(None));
+        assert_eq!(
+            eval(&scope, "(ARRAY[['a', 'x'], ['b', 'y']])[2][1]"),
+            text("b")
+        );
+        assert_eq!(
+            array_elements(&scope, "g[:][1:1]"),
+            Some(vec![text("a"), text("b")])
+        );
+        // A scalar element joins a text concatenation as text.
+        assert_eq!(eval(&scope, "'x' || t[1]"), text("xa"));
+        // A variable that starts out NULL grows by `|| ARRAY[...]`.
+        let scope = Vars(vec![("t", Val::known(None))]);
+        assert_eq!(
+            array_elements(&scope, "t || ARRAY['a']"),
+            Some(vec![text("a")])
+        );
     }
 }

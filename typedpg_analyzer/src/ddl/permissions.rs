@@ -10,14 +10,16 @@
 //! migrations created, or a predefined one — and that is not a superuser.
 //! The migrations' own user is superuser-equivalent, and a role the
 //! migrations merely name may be a superuser: nothing is checked for them.
-//! Nor once what may differ from the catalog covers the role (see
-//! [`super::uncertain`]); the privilege lookups themselves read the
-//! catalog's upper bound, and an owner that may differ passes. A check
-//! that may pass passes.
+//! Nor once a change the analyzer couldn't follow may have altered the
+//! role or the catalog (see [`super::uncertain`]). A check that may pass
+//! passes: within a statement, an owner change it recorded makes every
+//! ownership check pass.
 //!
 //! The checks run before the statement is applied, and only for objects
 //! that exist: a statement naming a missing object fails as it would
-//! anyway.
+//! anyway. Within a statement that already recorded a change the
+//! analyzer can't follow (see [`super::uncertain`]), the checks it could
+//! not certainly make are skipped: the statement fails at its end.
 
 use typedpg_pg_query::NodeRef;
 use typedpg_pg_query::ast::{self, AlterTableType, ConstrType, Node, ObjectType};
@@ -85,10 +87,7 @@ pub(crate) fn restricted(db: &PgCatalog, role: RoleId) -> bool {
         return false;
     };
     let known = r.created || super::session::PREDEFINED_ROLES.contains(&r.name.as_str());
-    known
-        && !r.superuser
-        && !roles.uncertain.catalog
-        && !roles.uncertain.roles.covers(roles.role_ref(role))
+    known && !r.superuser && !roles.uncertain.catalog && !roles.uncertain.roles
 }
 
 struct Checker<'a> {
@@ -120,11 +119,11 @@ fn relkind_word(relkind: RelKind) -> &'static str {
 }
 
 impl Checker<'_> {
-    /// `object_ownercheck` / `has_privs_of_role(role, owner)`. An object
-    /// that existed when an uncertain change may have changed owners may
-    /// be anyone's.
+    /// `object_ownercheck` / `has_privs_of_role(role, owner)`. Within a
+    /// statement recording an owner change the analyzer couldn't follow,
+    /// any object may be the role's (the statement fails at its end).
     fn owns(&self, object: AclObject) -> bool {
-        self.db.roles.uncertain.owner_may_differ(object.oid().get())
+        self.db.roles.uncertain.owners
             || self
                 .db
                 .roles

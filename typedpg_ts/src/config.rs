@@ -36,7 +36,7 @@
 //! `createIndexBlocking`, `addConstraintScan`, `setNotNullScan`,
 //! `alterTableRewrite`, `lockWithoutTimeout`, `dropIndexBlocking`,
 //! `rebuildBlocking`, `detachPartitionBlocking`, `validateConstraintBlocking`,
-//! `attachPartitionScan` and `uncertainSchemaChange`; the schema rules `fkWithoutIndex`,
+//! `attachPartitionScan`; the schema rules `fkWithoutIndex`,
 //! `redundantIndex`, `fkTypeMismatch`, `tableWithoutPrimaryKey`,
 //! `policyWithoutRls`, `rlsWithoutPolicy`, `securityDefinerWithoutSearchPath`,
 //! `preferTimestamptz`, `preferIdentity`, `preferText`, `preferBigintPk` and

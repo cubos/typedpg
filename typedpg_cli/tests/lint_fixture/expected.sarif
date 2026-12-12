@@ -970,21 +970,6 @@
               }
             },
             {
-              "id": "uncertain_schema_change",
-              "shortDescription": {
-                "text": "a migration statement whose effect the analyzer can't follow, so what it may have changed is no longer checked"
-              },
-              "helpUri": "https://github.com/cubos/typedpg/blob/main/docs/lint/uncertain_schema_change.md",
-              "defaultConfiguration": {
-                "level": "warning"
-              },
-              "properties": {
-                "tags": [
-                  "suspicious"
-                ]
-              }
-            },
-            {
               "id": "invalid_allow",
               "shortDescription": {
                 "text": "a malformed or unknown rule name in a typedpg-lint comment"

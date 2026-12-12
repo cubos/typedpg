@@ -38,9 +38,9 @@
 //! `fk_without_index`) are checked against PostgreSQL's catalog once every
 //! file is replayed: each finding names an object the catalog shows as the
 //! rule describes, and each such object is reported. `redundant_index` is
-//! not checked, nor `uncertain_schema_change`, which reports what typedpg
-//! itself can't know (the `pg_sanity` oracles check that what it records
-//! as uncertain covers what PostgreSQL did).
+//! not checked. (Code typedpg can't follow that may change what it reads
+//! fails its migration statement instead — the analyzer's `pg_sanity`
+//! oracles take that error as expected.)
 //!
 //! What is deliberately not held against a rule: a `SET TABLESPACE`
 //! reported as a copy (tablespaces are not tracked), an `ATTACH PARTITION`

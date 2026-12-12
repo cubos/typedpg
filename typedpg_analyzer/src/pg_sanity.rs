@@ -1060,11 +1060,8 @@ impl PgSanityServer {
             .unwrap_or_else(|e| panic!("pg_sanity: privilege comparison BEGIN failed: {e}"));
         let mut divergence = None;
         // Every created role, plus the predefined roles that carry implicit
-        // privileges: they exercise the model's special cases. A role code
-        // the analyzer couldn't follow may have dropped may not exist (see
-        // `ddl::uncertain`).
+        // privileges: they exercise the model's special cases.
         let mut subjects = created;
-        subjects.retain(|role| !db.roles.uncertain.roles.contains(role));
         for role in [
             "pg_read_all_data",
             "pg_write_all_data",
@@ -1104,32 +1101,14 @@ impl PgSanityServer {
         }
         let ignored = std::env::var("PG_SANITY_CATALOG_IGNORE").unwrap_or_default();
         let ignored: Vec<&str> = ignored.split('|').filter(|s| !s.is_empty()).collect();
-        // Routines code the analyzer couldn't follow may have redefined
-        // (see `ddl::uncertain`) are compared only for existing — not their
-        // parameter defaults nor what they depend on (a language, a
-        // transform, a SQL-standard body's objects); triggers it may have
-        // enabled or disabled, but for their state; default privileges it
-        // may have altered, but for what their rows depend on.
-        let row_security_uncertain = db.roles.uncertain.row_security.is_some();
-        let routines_uncertain = db.roles.uncertain.routines;
-        let triggers_uncertain = db.roles.uncertain.triggers;
-        let default_acls_uncertain = db.roles.uncertain.default_acls;
+        // Code the analyzer couldn't follow that changes anything compared
+        // here fails its migration statement instead (see
+        // `ddl::uncertain`): the catalogs part there (`pg_sanity_tainted`),
+        // so what is compared here is compared exactly.
         let differences: Vec<String> = self
             .catalog_differences(db)
             .into_iter()
             .filter(|line| !ignored.iter().any(|s| line.contains(s)))
-            .filter(|line| {
-                !(routines_uncertain
-                    && (line.starts_with("pg_proc ")
-                        && (line.contains(" in the analyzer, ") || line.contains(") defaults"))
-                        || line.starts_with("pg_depend function ")))
-                    && !(triggers_uncertain
-                        && line.starts_with("pg_trigger ")
-                        && line.contains(": tgenabled is "))
-                    && !(default_acls_uncertain
-                        && line.starts_with("pg_depend default privileges of "))
-                    && !(row_security_uncertain && line.contains("rowsecurity"))
-            })
             .collect();
         if differences.is_empty() {
             return;
@@ -2212,11 +2191,6 @@ impl PgSanityServer {
             })
             .filter(|(role, member, grantor, ..)| interesting(role, member, grantor))
             .collect();
-        // A membership code the analyzer couldn't follow may have granted
-        // or revoked is not compared (see `ddl::uncertain`).
-        let uncertain = &db.roles.uncertain;
-        pg_rows.retain(|(role, member, ..)| !uncertain.memberships_may_differ(role, member));
-        model_rows.retain(|(role, member, ..)| !uncertain.memberships_may_differ(role, member));
         pg_rows.sort();
         model_rows.sort();
         if pg_rows != model_rows {
@@ -2236,15 +2210,6 @@ impl PgSanityServer {
         db: &crate::pg_catalog::PgCatalog,
         created: &[String],
     ) -> Option<String> {
-        // A role code the analyzer couldn't follow may have created,
-        // altered or dropped is not compared (see `ddl::uncertain`).
-        let uncertain = &db.roles.uncertain;
-        let created: Vec<String> = created
-            .iter()
-            .filter(|name| !uncertain.roles.contains(name) && !uncertain.catalog)
-            .cloned()
-            .collect();
-        let created = created.as_slice();
         if created.is_empty() {
             return None;
         }
@@ -2313,11 +2278,6 @@ impl PgSanityServer {
         created: &[String],
         session_user: &str,
     ) -> Option<String> {
-        // Default privileges code the analyzer couldn't follow may have
-        // changed are not compared (see `ddl::uncertain`).
-        if db.roles.uncertain.default_acls || db.roles.uncertain.catalog {
-            return None;
-        }
         let mut names = created.to_vec();
         if !names.iter().any(|name| name == session_user) {
             names.push(session_user.to_owned());
@@ -2427,9 +2387,6 @@ impl PgSanityServer {
                             pg: &HashMap<(String, String), String>|
          -> Option<String> {
             let mut seen: Vec<(String, String)> = Vec::new();
-            // Owners code the analyzer couldn't follow may have changed are
-            // not compared (see `ddl::uncertain`).
-            let uncertain = &db.roles.uncertain.owners;
             for (key, owner) in ours {
                 let Some(pg_owner) = pg.get(&key) else {
                     return Some(format!(
@@ -2438,8 +2395,7 @@ impl PgSanityServer {
                     ));
                 };
                 let ours = pg_role_name(db, owner, session_user);
-                if ours != *pg_owner && !uncertain.contains(&ours) && !uncertain.contains(pg_owner)
-                {
+                if ours != *pg_owner {
                     return Some(format!(
                         "pg_sanity: owner mismatch of {what} {}: model says \"{ours}\", PG says \
                          \"{pg_owner}\"",
@@ -3339,20 +3295,16 @@ fn render_pg_error(e: &postgres::Error) -> String {
     }
 }
 
-/// The analyzer's answer to a privilege question PostgreSQL answered
-/// `theirs`: what `ours` says — at both bounds of an uncertain catalog (see
-/// `ddl::uncertain`), where PG agreeing with either bound agrees.
-fn within_bounds(db: &crate::pg_catalog::PgCatalog, theirs: bool, ours: impl Fn() -> bool) -> bool {
-    use crate::ddl::uncertain::{Bound, with_bound};
-    let upper = with_bound(Bound::Upper, &ours);
-    if upper == theirs || !db.roles.uncertain.privileges() {
-        return upper;
-    }
-    if with_bound(Bound::Lower, &ours) == theirs {
-        theirs
-    } else {
-        upper
-    }
+/// The analyzer's answer to a privilege question PostgreSQL answered:
+/// what `ours` says. (Code the analyzer couldn't follow that changes
+/// privileges fails its migration statement instead — see
+/// `ddl::uncertain` — so there is one catalog to read, not two bounds.)
+fn within_bounds(
+    _db: &crate::pg_catalog::PgCatalog,
+    _theirs: bool,
+    ours: impl Fn() -> bool,
+) -> bool {
+    ours()
 }
 
 /// Enforce the contract: the analyzer's error message must begin with the

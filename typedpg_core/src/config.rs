@@ -61,8 +61,7 @@
 //! rules `create_index_blocking`, `add_constraint_scan`,
 //! `set_not_null_scan`, `alter_table_rewrite`, `lock_without_timeout`,
 //! `drop_index_blocking`, `rebuild_blocking`, `detach_partition_blocking`,
-//! `validate_constraint_blocking`, `attach_partition_scan` and
-//! `uncertain_schema_change`; and the
+//! `validate_constraint_blocking` and `attach_partition_scan`; and the
 //! schema rules `fk_without_index`, `redundant_index`, `fk_type_mismatch`,
 //! `unvalidated_constraint`, `table_without_primary_key`, `policy_without_rls`, `rls_without_policy`,
 //! `security_definer_without_search_path`, `prefer_timestamptz`, `prefer_identity`,
@@ -267,7 +266,6 @@ pub const LINT_RULES: &[&str] = &[
     "comma_join",
     "ordinal_reference",
     "boolean_comparison",
-    "uncertain_schema_change",
 ];
 
 /// The lint categories, one per [`LINT_RULES`] rule but the two meta rules:
@@ -1824,7 +1822,7 @@ event_data = "crate::EventData"
              `prefer_jsonb`, \
              `fetch_one_multiple_rows`, `fetch_all_single_row`, `unused_returning`, \
              `deployed_query_breakage`, `comma_join`, `ordinal_reference`, `boolean_comparison`, \
-             `uncertain_schema_change`, `redundant_binding`, `renaming_binding`"
+             `redundant_binding`, `renaming_binding`"
         );
         // A TypeScript-only rule is not a key here: the `sql!` macro rejects
         // text for a jsonb parameter at compile time.

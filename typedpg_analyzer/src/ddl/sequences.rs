@@ -216,12 +216,6 @@ pub(crate) fn create_owned_sequence(
         owning = (other, other_attnum);
     }
     let seq_oid = insert_sequence_relation(interp, nsoid, name, owner)?;
-    // The table's owner owns it, whoever that is.
-    super::acl::owner_inherited(
-        interp,
-        super::acl::AclObject::Relation(seq_oid),
-        super::acl::AclObject::Relation(relid),
-    );
     // generateSerialExtraStmts: the sequence is as persistent as its table
     // (a temporary table's sequence is in the temporary schema), unless
     // LOGGED / UNLOGGED says otherwise.
