@@ -671,22 +671,63 @@ fn inline_cnf(f: &ast::FuncCall, cx: &Cx<'_>) -> Option<Vec<Vec<Vec<Lit>>>> {
     Some(clauses)
 }
 
+/// Whether `arm` can hold of no row: it says a subject both NULL and
+/// non-NULL (`x IS NULL AND x IS NOT NULL`, an `AllNonNull` over a column
+/// also said NULL, or a `SomeNonNull` whose every column is). Such an arm
+/// covers no row, so dropping it changes no reading — and keeps a product
+/// whose raw arm count passes [`MAX_ARMS`] mostly of arms like these (the
+/// FALSE reading of an `OR` of three disjuncts conjoined) within it.
+fn arm_impossible(arm: &[Lit]) -> bool {
+    let is_null = |c: &String| arm.iter().any(|l| matches!(l, Lit::IsNull(x) if x == c));
+    arm.iter().any(|l| match l {
+        Lit::NotNull(c) => is_null(c),
+        Lit::AllNonNull(cs) => cs.iter().any(is_null),
+        Lit::SomeNonNull(cs) => cs.iter().all(is_null),
+        _ => false,
+    })
+}
+
+/// Whether `a` and `b` say the same literals, in whatever order (and
+/// however often) the product that joined them put them: the same set
+/// both ways, so `[x, x]` (`x`) is not taken for `[x, y]` (`x AND y`).
+fn same_arm(a: &[Lit], b: &[Lit]) -> bool {
+    a.iter().all(|l| b.contains(l)) && b.iter().all(|l| a.contains(l))
+}
+
+/// Push `arm` onto `out` unless no row satisfies it or an arm already
+/// there says the same; `false` past [`MAX_ARMS`] arms kept.
+fn keep_arm(out: &mut Vec<Vec<Lit>>, arm: Vec<Lit>) -> bool {
+    if arm_impossible(&arm) || out.iter().any(|o| same_arm(o, &arm)) {
+        return true;
+    }
+    out.push(arm);
+    out.len() <= MAX_ARMS
+}
+
 /// Every arm of `a` joined with every arm of `b`; `None` past
-/// [`MAX_ARMS`].
+/// [`MAX_ARMS`] arms that can hold of some row.
 fn product(a: &[Vec<Lit>], b: &[Vec<Lit>]) -> Option<Vec<Vec<Lit>>> {
     let mut out = Vec::new();
     for x in a {
         for y in b {
-            out.push(x.iter().chain(y).cloned().collect());
+            if !keep_arm(&mut out, x.iter().chain(y).cloned().collect()) {
+                return None;
+            }
         }
     }
-    (out.len() <= MAX_ARMS).then_some(out)
+    Some(out)
 }
 
-/// Both arm lists; `None` past [`MAX_ARMS`].
-fn either(mut a: Vec<Vec<Lit>>, b: Vec<Vec<Lit>>) -> Option<Vec<Vec<Lit>>> {
-    a.extend(b);
-    (a.len() <= MAX_ARMS).then_some(a)
+/// Both arm lists; `None` past [`MAX_ARMS`] arms that can hold of some
+/// row.
+fn either(a: Vec<Vec<Lit>>, b: Vec<Vec<Lit>>) -> Option<Vec<Vec<Lit>>> {
+    let mut out = Vec::new();
+    for arm in a.into_iter().chain(b) {
+        if !keep_arm(&mut out, arm) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// One arm of one literal.
@@ -1482,5 +1523,20 @@ mod tests {
                 "a subject over an aggregate"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::*;
+
+    #[test]
+    fn arms_are_the_same_only_as_the_same_set_of_literals() {
+        let x = Lit::IsNull("x".to_owned());
+        let y = Lit::IsNull("y".to_owned());
+        assert!(same_arm(&[x.clone(), y.clone()], &[y.clone(), x.clone()]));
+        assert!(same_arm(&[x.clone(), x.clone()], std::slice::from_ref(&x)));
+        assert!(!same_arm(&[x.clone(), x.clone()], &[x.clone(), y.clone()]));
+        assert!(!same_arm(&[x.clone(), y.clone()], &[x.clone(), x.clone()]));
     }
 }
