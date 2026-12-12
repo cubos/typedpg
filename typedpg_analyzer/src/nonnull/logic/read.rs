@@ -687,10 +687,11 @@ fn arm_impossible(arm: &[Lit]) -> bool {
     })
 }
 
-/// Whether `a` and `b` say the same literals, in whatever order the
-/// product that joined them put them.
+/// Whether `a` and `b` say the same literals, in whatever order (and
+/// however often) the product that joined them put them: the same set
+/// both ways, so `[x, x]` (`x`) is not taken for `[x, y]` (`x AND y`).
 fn same_arm(a: &[Lit], b: &[Lit]) -> bool {
-    a.len() == b.len() && a.iter().all(|l| b.contains(l))
+    a.iter().all(|l| b.contains(l)) && b.iter().all(|l| a.contains(l))
 }
 
 /// Push `arm` onto `out` unless no row satisfies it or an arm already
@@ -1522,5 +1523,20 @@ mod tests {
                 "a subject over an aggregate"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::*;
+
+    #[test]
+    fn arms_are_the_same_only_as_the_same_set_of_literals() {
+        let x = Lit::IsNull("x".to_owned());
+        let y = Lit::IsNull("y".to_owned());
+        assert!(same_arm(&[x.clone(), y.clone()], &[y.clone(), x.clone()]));
+        assert!(same_arm(&[x.clone(), x.clone()], std::slice::from_ref(&x)));
+        assert!(!same_arm(&[x.clone(), x.clone()], &[x.clone(), y.clone()]));
+        assert!(!same_arm(&[x.clone(), y.clone()], &[x.clone(), x.clone()]));
     }
 }
