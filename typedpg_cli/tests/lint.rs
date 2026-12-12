@@ -2346,16 +2346,11 @@ fn workspace_previous_deployment_builds_each_deployed_database_once() {
         .collect();
     assert_eq!(crates, ["db", "inbox", "mirror", "report"], "{stdout}");
     // db's and inbox's queries run as other roles: each is its own deployed
-    // query, and its finding says where it is. mirror's and report's are
-    // one, reported once for each crate.
-    let shared = "this migration breaks the deployed query at crates/mirror/src/lib.rs:4 (also at \
-                  crates/report/src/lib.rs:4) (HEAD)";
-    assert!(
-        breakage[2]["message"].as_str().unwrap().starts_with(shared),
-        "{stdout}"
-    );
-    assert_eq!(breakage[2]["message"], breakage[3]["message"]);
-    for (finding, krate) in breakage.iter().zip(["db", "inbox"]) {
+    // query. mirror's and report's are one, checked once, and reported once
+    // for each crate, naming only where that crate has it.
+    assert_eq!(breakage[2]["path"], breakage[3]["path"]);
+    assert_eq!(breakage[2]["line"], breakage[3]["line"]);
+    for (finding, krate) in breakage.iter().zip(crates) {
         assert_eq!(finding["path"], "crates/db/migrations/0003_drop.sql");
         assert_eq!(finding["database"], "crates/db/migrations");
         let message = finding["message"].as_str().unwrap();

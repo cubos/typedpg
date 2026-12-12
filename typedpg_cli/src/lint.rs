@@ -1826,7 +1826,8 @@ fn deployed_findings(
                 report.entries.push(entry);
                 continue;
             }
-            // Once per crate whose deployed query breaks.
+            // Once per crate whose deployed query breaks, each naming only
+            // where its own crate has the query.
             let mut names: Vec<&str> = group
                 .locations
                 .iter()
@@ -1844,7 +1845,18 @@ fn deployed_findings(
                 continue;
             }
             for name in names {
+                let locations: Vec<&str> = group
+                    .locations
+                    .iter()
+                    .filter(|(location, owner)| {
+                        owner == name && mentions(&entry.finding.message, location)
+                    })
+                    .map(|(location, _)| location.as_str())
+                    .collect();
+                let mut finding = entry.finding.clone();
+                finding.message = with_locations(&finding.message, reference, &locations);
                 report.entries.push(Entry {
+                    finding,
                     origin: Some(
                         Origin::of_crate(name, Some(unit.name.clone())).failing_on(fail_on),
                     ),
@@ -1853,6 +1865,27 @@ fn deployed_findings(
             }
         }
     }
+}
+
+/// A `deployed_query_breakage` message (`this migration breaks the deployed
+/// query at A (also at B, C) (ref): …`) naming only `locations`, in their
+/// order; as it is when it is not of that shape.
+fn with_locations(message: &str, reference: &str, locations: &[&str]) -> String {
+    let Some(rest) = message.strip_prefix("this migration breaks ") else {
+        return message.to_owned();
+    };
+    let Some(end) = rest.find(&format!(" ({reference}): ")) else {
+        return message.to_owned();
+    };
+    let location = match locations {
+        [] => return message.to_owned(),
+        [one] => format!("the deployed query at {one}"),
+        [first, rest @ ..] => format!(
+            "the deployed query at {first} (also at {})",
+            rest.join(", ")
+        ),
+    };
+    format!("this migration breaks {location}{}", &rest[end..])
 }
 
 /// Whether a `deployed_query_breakage` message names `location`
