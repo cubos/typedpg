@@ -2043,7 +2043,15 @@ fn add_index_constraint(
                     )));
                 }
             }
+            let inherited = super::inherit::not_null_constraint(interp, relid, attnum)
+                .filter(|con| !con.conislocal)
+                .map(|con| con.oid);
             super::inherit::require_pk_not_null(interp, relid, &colname, true)?;
+            // ... and, as SET NOT NULL does, an inherited one becomes local
+            // too (still inherited), in a partition as in a plain child.
+            if let Some(con) = inherited.and_then(|oid| interp.pg_constraint.get_mut(&oid)) {
+                con.conislocal = true;
+            }
         }
     }
     // index_constraint_create inserts the row without checking the name:
@@ -2194,12 +2202,13 @@ fn validate_check_expression_for_table(
     Ok(())
 }
 
-/// Copy what `LIKE source INCLUDING CONSTRAINTS / INDEXES` asks for onto the
-/// freshly-created relation (`transformTableLikeClause` /
+/// Copy what `LIKE source INCLUDING CONSTRAINTS / INDEXES / STATISTICS` asks
+/// for onto the freshly-created relation (`transformTableLikeClause` /
 /// `expandTableLikeClause`): CHECK constraints keep their names, indexes are
 /// cloned (`generateClonedIndexStmt`) under names chosen like
 /// `ChooseIndexName` — `<rel>_pkey`, `<rel>_<cols>_key` for constraint
-/// indexes, `<rel>_<cols>_idx` otherwise.
+/// indexes, `<rel>_<cols>_idx` otherwise — and statistics objects are
+/// cloned too ([`crate::ddl::statistics::clone_for_like`]).
 pub(crate) fn copy_like_constraints(
     interp: &mut PgCatalog,
     relid: PgClassOid,
@@ -2363,6 +2372,10 @@ pub(crate) fn copy_like_constraints(
                 }
             }
         }
+    }
+
+    if like.options & super::merge::LIKE_STATISTICS != 0 {
+        crate::ddl::statistics::clone_for_like(interp, like.source, relid)?;
     }
     Ok(())
 }

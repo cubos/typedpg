@@ -591,3 +591,39 @@ fn constraint_names_collide_in_create_table_like_pg() {
         ]
     );
 }
+
+#[test]
+fn primary_key_using_index_makes_the_inherited_not_null_local() {
+    // PostgreSQL 19: ADD PRIMARY KEY USING INDEX sets its columns NOT NULL
+    // as SET NOT NULL does, which marks an inherited not-null constraint
+    // local — in a partition as in a plain inheritance child — and leaves
+    // it inherited once.
+    let partition = "CREATE TABLE p (id int8 NOT NULL) PARTITION BY RANGE (id);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO (100);
+         CREATE UNIQUE INDEX i ON p1 (id);
+         ALTER TABLE p1 ADD CONSTRAINT k PRIMARY KEY USING INDEX i;";
+    let child = "CREATE TABLE h (id int8 NOT NULL);
+         CREATE TABLE c () INHERITS (h);
+         CREATE UNIQUE INDEX ci ON c (id);
+         ALTER TABLE c ADD CONSTRAINT ck PRIMARY KEY USING INDEX ci;";
+    let db = build_db(&[("0001.sql", partition), ("0002.sql", child)]);
+    assert_eq!(
+        not_nulls(&db, "p1"),
+        vec![nn("p_id_not_null", true, false, true, 1)]
+    );
+    assert_eq!(
+        not_nulls(&db, "c"),
+        vec![nn("h_id_not_null", true, false, true, 1)]
+    );
+    // A later DROP NOT NULL on the parent leaves the child's.
+    let db = build_db(&[
+        ("0001.sql", child),
+        ("0002.sql", "ALTER TABLE h ALTER COLUMN id DROP NOT NULL;"),
+    ]);
+    assert!(!attnotnull(&db, "h", "id"));
+    assert!(attnotnull(&db, "c", "id"));
+    assert_eq!(
+        not_nulls(&db, "c"),
+        vec![nn("h_id_not_null", true, false, true, 0)]
+    );
+}
