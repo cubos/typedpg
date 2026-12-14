@@ -6973,6 +6973,25 @@ mod tests {
         );
     }
 
+    /// A LIKE copy's default calls the source's sequence without owning
+    /// it (`pg_get_serial_sequence` is empty): only the source is serial.
+    #[test]
+    fn prefer_identity_skips_like_copy_of_serial() {
+        let findings = lint(
+            &[(
+                "001_like.sql",
+                "CREATE TABLE t8 (id serial PRIMARY KEY, v text);\n\
+                 CREATE TABLE lk (LIKE t8 INCLUDING DEFAULTS);",
+                MigrationLint::All,
+            )],
+            true,
+            &opinion_options(&[Rule::PreferIdentity]),
+        );
+        let found = only(&findings, Rule::PreferIdentity);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].finding.message, "public.t8.id is a serial column");
+    }
+
     #[test]
     fn prefer_text_reports_bounded_varchar_and_char() {
         let found = only(&opinion_findings(&[Rule::PreferText]), Rule::PreferText);

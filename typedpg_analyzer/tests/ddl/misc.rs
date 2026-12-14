@@ -10442,3 +10442,73 @@ fn a_row_no_partition_takes_is_rejected_only_where_the_insert_runs() {
         assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
     }
 }
+
+#[test]
+fn like_including_statistics_clones_extended_statistics() {
+    // expandTableLikeClause → generateClonedExtStatsStmt (PostgreSQL 19):
+    // each statistics object of the source, unnamed on the copy — so named
+    // `<table>_<columns>_stat`, its plain columns first, an expression's
+    // part `expr`, a taken name numbered — and dropped with a column it
+    // reads.
+    let setup = "CREATE TABLE t41 (a int, d date);
+                 CREATE STATISTICS st (ndistinct) ON a, d FROM t41;
+                 CREATE STATISTICS sx ON (t41.a + 1), d FROM t41;
+                 CREATE STATISTICS sw ON ((t41).a * 2) FROM t41;";
+    let exists = |name: &str| format!("statistics object \"{name}\" already exists");
+    for (like, names) in [
+        (
+            "CREATE TABLE lk (LIKE t41 INCLUDING STATISTICS);",
+            &["lk_a_d_stat", "lk_d_expr_stat", "lk_expr_stat"][..],
+        ),
+        (
+            "CREATE TABLE lk (LIKE t41 INCLUDING ALL);",
+            &["lk_a_d_stat", "lk_d_expr_stat", "lk_expr_stat"][..],
+        ),
+        (
+            "CREATE STATISTICS lk_a_d_stat ON a, d FROM t41;
+             CREATE TABLE lk (LIKE t41 INCLUDING STATISTICS);",
+            &["lk_a_d_stat1"][..],
+        ),
+    ] {
+        for name in names {
+            assert_ddl_err!(
+                try_apply(&[
+                    ("0001.sql", setup),
+                    ("0002.sql", like),
+                    (
+                        "0003.sql",
+                        &format!("CREATE STATISTICS {name} ON a, d FROM lk;")
+                    ),
+                ]),
+                DdlError::DuplicateObject(_),
+                &exists(name),
+            );
+        }
+    }
+    // Nothing is copied without the option, or excluded.
+    for like in [
+        "CREATE TABLE lk (LIKE t41);",
+        "CREATE TABLE lk (LIKE t41 INCLUDING ALL EXCLUDING STATISTICS);",
+    ] {
+        build_db(&[
+            ("0001.sql", setup),
+            ("0002.sql", like),
+            ("0003.sql", "CREATE STATISTICS lk_a_d_stat ON a, d FROM lk;"),
+        ]);
+    }
+    // The copy depends on the copy's columns.
+    build_db(&[
+        ("0001.sql", setup),
+        (
+            "0002.sql",
+            "CREATE TABLE lk (LIKE t41 INCLUDING STATISTICS);",
+        ),
+        (
+            "0003.sql",
+            "ALTER TABLE lk DROP COLUMN a;
+             ALTER TABLE lk ADD COLUMN a int;
+             CREATE STATISTICS lk_a_d_stat ON a, d FROM lk;
+             CREATE STATISTICS lk_d_expr_stat ON a, d FROM lk;",
+        ),
+    ]);
+}
