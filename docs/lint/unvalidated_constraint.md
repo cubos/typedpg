@@ -51,12 +51,22 @@ inheritance child's clone is validated with its parent, so only the
 constraint as written is reported, once. `NOT ENFORCED` constraints are
 never validated and say nothing, so they are not reported.
 
+A domain's `CHECK` added `NOT VALID` (`ALTER DOMAIN … ADD CONSTRAINT … NOT
+VALID`) is reported too, as `constraint dc on domain public.dnn is NOT
+VALID`. Its help gives the two ways out that the `ALTER DOMAIN` finding
+of [`add_constraint_scan`](add_constraint_scan.md) gives: `ALTER DOMAIN …
+VALIDATE CONSTRAINT` checks every column of the domain under a `SHARE`
+lock, which blocks writes to their tables, so run it while they are small,
+or put the `CHECK` on each column instead.
+
 A later `VALIDATE CONSTRAINT` — in the same file after a `COMMIT`, or in
 a later migration — clears the finding.
 
 ## Not reported
 
 - A constraint validated by the end of the migrations.
+- A domain's constraint written in `CREATE DOMAIN`, added without `NOT
+  VALID`, or a domain's `NOT NULL`.
 - A constraint created on a new table: PostgreSQL validates those as it
   creates them.
 - Migrations already deployed (unchanged from `--previous-deployment`):
