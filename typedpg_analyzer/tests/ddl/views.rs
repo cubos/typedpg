@@ -1294,6 +1294,304 @@ fn view_nullability_follows_drop_not_null() {
     );
 }
 
+// ── View nullability follows the table hierarchy ───────────────────────────
+
+/// Apply `migrations` and check each query's columns against `after`;
+/// without the last migration, every one of those columns is NOT NULL.
+#[track_caller]
+fn follows_hierarchy(migrations: &[&str], queries: &[(&str, Vec<ColSpec>)]) {
+    let named: Vec<(&str, &str)> = migrations.iter().map(|m| ("m.sql", *m)).collect();
+    let before = build_db(&named[..named.len() - 1]);
+    let after = build_db(&named);
+    for (query, cols) in queries {
+        let all_not_null = cols
+            .iter()
+            .map(|col| ColSpec {
+                nullable: false,
+                ..col.clone()
+            })
+            .collect();
+        assert_cols(&before.analyze(query).unwrap(), all_not_null);
+        assert_cols(&after.analyze(query).unwrap(), cols.clone());
+    }
+}
+
+#[test]
+fn view_nullability_follows_default_partition_created() {
+    // A: PG 19 returns the NULL key the default partition holds through vp
+    // and through vv, the view over it.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (k int, v text) PARTITION BY RANGE (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+             CREATE VIEW vp AS SELECT k, v FROM p;
+             CREATE VIEW vv AS SELECT k FROM vp;",
+            "CREATE TABLE pd PARTITION OF p DEFAULT;
+             INSERT INTO pd VALUES (NULL, 'x');",
+        ],
+        &[
+            ("SELECT k FROM vp", vec![cn("k", int4())]),
+            ("SELECT k FROM vv", vec![cn("k", int4())]),
+        ],
+    );
+}
+
+#[test]
+fn view_nullability_follows_default_partition_attached() {
+    // A2.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (k int, v text) PARTITION BY RANGE (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+             CREATE TABLE pd (k int, v text);
+             CREATE VIEW vp AS SELECT k, v FROM p;
+             CREATE VIEW vv AS SELECT k FROM vp;",
+            "ALTER TABLE p ATTACH PARTITION pd DEFAULT;
+             INSERT INTO pd VALUES (NULL, 'x');",
+        ],
+        &[
+            ("SELECT k FROM vp", vec![cn("k", int4())]),
+            ("SELECT k FROM vv", vec![cn("k", int4())]),
+        ],
+    );
+}
+
+#[test]
+fn view_nullability_follows_null_list_partition() {
+    // A3.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (k int) PARTITION BY LIST (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+             CREATE VIEW vp AS SELECT k FROM p;",
+            "CREATE TABLE pn PARTITION OF p FOR VALUES IN (NULL);
+             INSERT INTO pn VALUES (NULL);",
+        ],
+        &[("SELECT k FROM vp", vec![cn("k", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_subpartition_created() {
+    // A4: the new partition is p1's, the view p's.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (k int, v int) PARTITION BY RANGE (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (v);
+             CREATE TABLE p11 PARTITION OF p1 FOR VALUES FROM (0) TO (10);
+             CREATE VIEW vp AS SELECT k, v FROM p;",
+            "CREATE TABLE p1d PARTITION OF p1 DEFAULT;
+             INSERT INTO p1d VALUES (1, NULL);",
+        ],
+        &[("SELECT k, v FROM vp", vec![c("k", int4()), cn("v", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_inheritance_child_created() {
+    // B1.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (a int NOT NULL NO INHERIT);
+             CREATE VIEW v AS SELECT a FROM p;",
+            "CREATE TABLE c (a int) INHERITS (p);
+             INSERT INTO c VALUES (NULL);",
+        ],
+        &[("SELECT a FROM v", vec![cn("a", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_alter_inherit() {
+    // B2.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (a int NOT NULL NO INHERIT);
+             CREATE TABLE c (a int);
+             INSERT INTO c VALUES (NULL);
+             CREATE VIEW v AS SELECT a FROM p;",
+            "ALTER TABLE c INHERIT p;",
+        ],
+        &[("SELECT a FROM v", vec![cn("a", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_grandchild_created() {
+    // B3.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (a int NOT NULL NO INHERIT);
+             CREATE TABLE c (a int NOT NULL NO INHERIT) INHERITS (p);
+             CREATE VIEW vp AS SELECT a FROM p;
+             CREATE VIEW vc AS SELECT a FROM c;",
+            "CREATE TABLE g (a int) INHERITS (c);
+             INSERT INTO g VALUES (NULL);",
+        ],
+        &[
+            ("SELECT a FROM vp", vec![cn("a", int4())]),
+            ("SELECT a FROM vc", vec![cn("a", int4())]),
+        ],
+    );
+}
+
+#[test]
+fn view_nullability_kept_by_not_null_child() {
+    // B4: the child guarantees the column too.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (a int NOT NULL NO INHERIT);
+             CREATE VIEW v AS SELECT a FROM p;",
+            "CREATE TABLE c (a int NOT NULL) INHERITS (p);",
+        ],
+        &[("SELECT a FROM v", vec![c("a", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_child_of_no_inherit_check() {
+    // B5: the parent's CHECK doesn't bind the child.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (a int CHECK (a IS NOT NULL) NO INHERIT);
+             CREATE VIEW v AS SELECT a FROM p;",
+            "CREATE TABLE c (a int) INHERITS (p);
+             INSERT INTO c VALUES (NULL);",
+        ],
+        &[("SELECT a FROM v", vec![cn("a", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_child_drop_not_null() {
+    // E.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (a int NOT NULL NO INHERIT);
+             CREATE TABLE c (a int NOT NULL) INHERITS (p);
+             CREATE VIEW v AS SELECT a FROM p;",
+            "ALTER TABLE c ALTER a DROP NOT NULL;
+             INSERT INTO c VALUES (NULL);",
+        ],
+        &[("SELECT a FROM v", vec![cn("a", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_grandchild_drop_not_null() {
+    // E2.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (a int NOT NULL NO INHERIT);
+             CREATE TABLE c (a int NOT NULL NO INHERIT) INHERITS (p);
+             CREATE TABLE g (a int NOT NULL) INHERITS (c);
+             CREATE VIEW vp AS SELECT a FROM p;
+             CREATE VIEW vc AS SELECT a FROM c;",
+            "ALTER TABLE g ALTER a DROP NOT NULL;
+             INSERT INTO g VALUES (NULL);",
+        ],
+        &[
+            ("SELECT a FROM vp", vec![cn("a", int4())]),
+            ("SELECT a FROM vc", vec![cn("a", int4())]),
+        ],
+    );
+}
+
+const DETACHED_PARTITION: &str = "CREATE TABLE t (id int, a int4) PARTITION BY LIST ((a + 1));
+     CREATE TABLE t_p0 PARTITION OF t FOR VALUES IN (0, 100);
+     CREATE VIEW v AS SELECT a FROM t_p0;
+     CREATE MATERIALIZED VIEW mv AS SELECT a FROM t_p0;";
+
+#[test]
+fn view_nullability_follows_detach_partition() {
+    // C: only the partition's bound kept `a` NOT NULL.
+    follows_hierarchy(
+        &[DETACHED_PARTITION, "ALTER TABLE t DETACH PARTITION t_p0;"],
+        &[
+            ("SELECT a FROM v", vec![cn("a", int4())]),
+            ("SELECT a FROM mv", vec![cn("a", int4())]),
+        ],
+    );
+}
+
+#[test]
+fn view_nullability_follows_partition_attached_again() {
+    // C2: the bound holds again for the view; the materialized view's rows
+    // are those of its last REFRESH.
+    let mut migrations = vec![
+        ("0001.sql", DETACHED_PARTITION),
+        ("0002.sql", "ALTER TABLE t DETACH PARTITION t_p0;"),
+        (
+            "0003.sql",
+            "ALTER TABLE t ATTACH PARTITION t_p0 FOR VALUES IN (0, 100);",
+        ),
+    ];
+    let db = build_db(&migrations);
+    assert_cols(
+        &db.analyze("SELECT a FROM v").unwrap(),
+        vec![c("a", int4())],
+    );
+    assert_cols(
+        &db.analyze("SELECT a FROM mv").unwrap(),
+        vec![cn("a", int4())],
+    );
+    migrations.push(("0004.sql", "REFRESH MATERIALIZED VIEW mv;"));
+    let db = build_db(&migrations);
+    assert_cols(
+        &db.analyze("SELECT a FROM mv").unwrap(),
+        vec![c("a", int4())],
+    );
+}
+
+#[test]
+fn view_nullability_follows_detached_subpartition() {
+    // C3: `id` stays NOT NULL by t_p0_1's own bound.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE t (id int, a int4) PARTITION BY LIST ((a + 1));
+             CREATE TABLE t_p0 PARTITION OF t FOR VALUES IN (0, 100) PARTITION BY RANGE (id);
+             CREATE TABLE t_p0_1 PARTITION OF t_p0 FOR VALUES FROM (0) TO (10);
+             CREATE VIEW v AS SELECT id, a FROM t_p0_1;",
+            "ALTER TABLE t DETACH PARTITION t_p0;
+             INSERT INTO t_p0_1 VALUES (1, NULL);",
+        ],
+        &[(
+            "SELECT id, a FROM v",
+            vec![c("id", int4()), cn("a", int4())],
+        )],
+    );
+}
+
+#[test]
+fn view_nullability_follows_parent_constraint_dropped() {
+    // D: the CHECK leaves p1 with p's.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (k int, v int CHECK (v IS NOT NULL)) PARTITION BY RANGE (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+             CREATE VIEW v1 AS SELECT k, v FROM p1;",
+            "ALTER TABLE p DROP CONSTRAINT p_v_check;
+             INSERT INTO p1 VALUES (1, NULL);",
+        ],
+        &[("SELECT k, v FROM v1", vec![c("k", int4()), cn("v", int4())])],
+    );
+}
+
+#[test]
+fn view_nullability_follows_inherited_constraint_dropped() {
+    // D2.
+    follows_hierarchy(
+        &[
+            "CREATE TABLE p (v int CHECK (v IS NOT NULL));
+             CREATE TABLE c () INHERITS (p);
+             CREATE VIEW vc AS SELECT v FROM c;",
+            "ALTER TABLE p DROP CONSTRAINT p_v_check;
+             INSERT INTO c VALUES (NULL);",
+        ],
+        &[("SELECT v FROM vc", vec![cn("v", int4())])],
+    );
+}
+
 #[test]
 fn view_nullability_follows_set_not_null_and_domains() {
     let db = build_db(&[(
