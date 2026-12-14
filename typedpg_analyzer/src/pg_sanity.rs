@@ -36,6 +36,7 @@ mod catalog_exprs;
 mod catalog_extras;
 mod catalog_state;
 mod soundness;
+pub use soundness::SoundnessStats;
 
 /// What the `deployed_query_breakage` oracle (`typedpg_lint`) reuses of
 /// the mirror: scratch databases, the seeder, text-format parameters, raw
@@ -119,6 +120,11 @@ pub enum DivergenceKind {
     /// columns and parameters, or returns other rows (or fails where the
     /// original doesn't) over the adversarial data.
     Simplification,
+    /// Query: under `PG_SANITY_STRICT_SEED=1`, the nullability oracle
+    /// read a relation the seeder left empty, or the query failed in
+    /// every scenario: its promises were checked over part of the
+    /// adversarial data, or none.
+    UnseededRead,
 }
 
 impl std::fmt::Display for Divergence {
@@ -659,6 +665,11 @@ impl PgSanityServer {
             .prepare(written)
             .unwrap_or_else(|e| panic!("pg_sanity: the written query must prepare: {e}"));
         self.check_simplification(catalog, written, ours, &original, finite_params)
+    }
+
+    /// The nullability oracle's counters so far.
+    pub(crate) fn soundness_stats(&self) -> SoundnessStats {
+        self.soundness.stats()
     }
 
     /// Run the lint oracle's `probes` next to `analysis_sql` (see

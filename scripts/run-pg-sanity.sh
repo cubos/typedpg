@@ -140,6 +140,8 @@ echo "pg_sanity: running tests..."
 
 # The nullability soundness oracle (typedpg_analyzer/src/pg_sanity/
 # soundness.rs) appends each catalog's counters here; summed up below.
+# PG_SANITY_STRICT_SEED=1 (off by default, in CI too) fails a query that
+# read a table the seeder could not fill, or that ran in no scenario.
 TYPEDPG_SOUNDNESS_STATS="$(mktemp -t typedpg-soundness.XXXXXX)"
 export TYPEDPG_SOUNDNESS_STATS
 # The lint oracle (typedpg_lint/src/rules/oracle.rs) appends its own here.
@@ -163,6 +165,8 @@ awk -F'\t' '
     END {
         printf "  queries executed over adversarial data: %d (%d scenario runs, %d failed at runtime)\n",
             n["checked"], n["executions"], n["exec_errors"]
+        printf "    of which read a table the seeder could not fill: %d; executed in no scenario: %d\n",
+            n["read_unseeded"], n["never_executed"]
         line = ""
         for (s in runs) line = line sprintf(" %s=%d", s, runs[s])
         printf "    successful runs per scenario:%s\n", line

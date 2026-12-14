@@ -2533,6 +2533,35 @@ impl PgCatalog {
         .flatten()
     }
 
+    /// Run the mirror's checks of a query (the nullability oracle's
+    /// included) on `analysis` as if the analyzer had produced it for
+    /// `sql`: the divergence, if any. For testing the oracle itself with
+    /// analyses no analyzer would produce (a column forged NOT NULL).
+    #[cfg(feature = "pg_sanity")]
+    pub fn pg_sanity_check_analysis(
+        &self,
+        sql: &str,
+        analysis: &AnalyzedQuery,
+    ) -> Option<crate::pg_sanity::Divergence> {
+        let (analysis_sql, _) = self.analyze_with_sql(sql);
+        let finite = self.finite_param_oids();
+        self.with_pg_sanity(|server| {
+            server.compare_analyze_matches(self, &analysis_sql, &Ok(analysis.clone()), &finite)
+        })
+        .flatten()
+    }
+
+    /// The nullability oracle's counters so far (what
+    /// `$TYPEDPG_SOUNDNESS_STATS` gets when the mirror drops), or `None`
+    /// without a live mirror.
+    #[cfg(feature = "pg_sanity")]
+    pub fn pg_sanity_soundness_stats(&self) -> Option<crate::pg_sanity::SoundnessStats> {
+        if self.pg_sanity_tainted || self.pg_sanity_skip {
+            return None;
+        }
+        self.with_pg_sanity(|server| server.soundness_stats())
+    }
+
     /// Analyze `sql` and cross-check the result against the embedded PG
     /// sanity mirror **without panicking** on divergence. Returns the
     /// analyzer's own result alongside an optional [`Divergence`] describing

@@ -76,7 +76,9 @@ mod privileges;
 #[doc(hidden)]
 pub use pg_sanity::support as pg_sanity_support;
 #[cfg(feature = "pg_sanity")]
-pub use pg_sanity::{CLAIM_VIOLATED, Divergence, DivergenceKind, LintProbe, LintProbeResult};
+pub use pg_sanity::{
+    CLAIM_VIOLATED, Divergence, DivergenceKind, LintProbe, LintProbeResult, SoundnessStats,
+};
 mod range_input;
 mod refine;
 mod refine_bounds;
