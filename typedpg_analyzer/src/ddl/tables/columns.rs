@@ -2521,7 +2521,8 @@ fn recheck_dependents_of_retyped_column(
                         .find(|a| a.attnum == attnum)
                         .cloned()
                 };
-                for (&fk, &pk) in con.conkey.iter().zip(&con.confkey) {
+                let keys = con.conkey.len().min(con.confkey.len());
+                for (i, (&fk, &pk)) in con.conkey.iter().zip(&con.confkey).enumerate() {
                     let (Some(fk), Some(pk)) = (column(con.conrelid, fk), column(target, pk))
                     else {
                         continue;
@@ -2531,6 +2532,7 @@ fn recheck_dependents_of_retyped_column(
                         pk.atttypid,
                         fk.atttypid,
                         con.conperiod,
+                        con.conperiod && i + 1 == keys,
                     ) {
                         return Err(DdlError::DependencyError(format!(
                             "foreign key constraint \"{}\" cannot be implemented (Key columns \

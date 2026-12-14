@@ -146,27 +146,30 @@ fn check_referenced_attrs(
 }
 
 /// Whether a referencing column of type `fktype` can reference one of type
-/// `pktype` through the referenced index's operator class — for a temporal
-/// key's GiST opclass or a polymorphic btree one, only the same type (both
-/// must resolve the polymorphic input alike); for a concrete btree opclass,
-/// a cross-type member of its family or implicit casts of both types to
-/// the opclass type.
+/// `pktype` through the referenced index's operator class (a temporal
+/// key's index is a GiST one, `gist`) — for the `PERIOD` column or a
+/// polymorphic opclass, only the same type (both must resolve the
+/// polymorphic input alike); otherwise a cross-type member of a btree
+/// family or implicit casts of both types to the opclass type (btree_gist's
+/// families have no cross-type members, so `int4` references an `int8`
+/// temporal key through the cast to `int8`, as in PG).
 pub(super) fn fk_types_compatible(
     interp: &PgCatalog,
     pktype: PgTypeOid,
     fktype: PgTypeOid,
     gist: bool,
+    period: bool,
 ) -> bool {
     let pkbase = interp.unwrap_domain(pktype);
     let fkbase = interp.unwrap_domain(fktype);
     if pkbase == fkbase {
         return true;
     }
-    if gist {
+    if period {
         return false;
     }
-    let Some(opcintype) = crate::ddl::opclass::default_opclass_intype(interp, pkbase, "btree")
-    else {
+    let am = if gist { "gist" } else { "btree" };
+    let Some(opcintype) = crate::ddl::opclass::default_opclass_intype(interp, pkbase, am) else {
         return false;
     };
     if interp
@@ -176,9 +179,10 @@ pub(super) fn fk_types_compatible(
     {
         return false;
     }
-    if BTREE_CROSS_TYPE_FAMILIES
-        .iter()
-        .any(|family| family.contains(&opcintype) && family.contains(&fkbase))
+    if !gist
+        && BTREE_CROSS_TYPE_FAMILIES
+            .iter()
+            .any(|family| family.contains(&opcintype) && family.contains(&fkbase))
     {
         return true;
     }
@@ -394,7 +398,8 @@ pub(super) fn add_foreign_key(
     // The equality (or, for the PERIOD column, overlaps) operators: a
     // temporal key's index is a GiST one.
     for (i, ((fkattnum, fktype), (pkattnum, pktype))) in fk.iter().zip(&pk).enumerate() {
-        if !fk_types_compatible(interp, *pktype, *fktype, pk_has_without_overlaps) {
+        let period = pk_has_without_overlaps && i + 1 == fk.len();
+        if !fk_types_compatible(interp, *pktype, *fktype, pk_has_without_overlaps, period) {
             return Err(DdlError::DependencyError(format!(
                 "foreign key constraint \"{conname}\" cannot be implemented (Key columns \
                  \"{}\" of the referencing table and \"{}\" of the referenced table are of \
