@@ -1045,6 +1045,13 @@ pub fn create_table(interp: &mut PgCatalog, stmt: &CreateStmt) -> Result<(), Ddl
     super::acl::type_created_dependent(interp, composite_oid, owner);
     super::acl::type_created_dependent(interp, array_oid, owner);
 
+    // A new partition or inheritance child adds its rows to its ancestors'
+    // scans: their views' nullability is derived again.
+    if !parents.is_empty() {
+        let tables = crate::ddl::views::hierarchy_of(interp, class_oid);
+        crate::ddl::views::refresh_hierarchy_view_nullability(interp, tables, true);
+    }
+
     Ok(())
 }
 
@@ -1651,7 +1658,31 @@ fn apply_alter_cmd(
             typed_dependents = typed::typed_table_dependents(interp, relid, cascade)?;
         }
     }
+    // A change to the hierarchy, or to what holds across it, changes the
+    // rows a scan of the tables above and below `relid` returns: a new or
+    // detached partition or child, a child's column losing its NOT NULL, a
+    // constraint dropped from every table that inherited it. The views of
+    // each of those tables, before and after, are derived again.
+    let hierarchy_before = matches!(
+        subtype,
+        AlterTableType::AtAttachPartition
+            | AlterTableType::AtDetachPartition
+            | AlterTableType::AtDetachPartitionFinalize
+            | AlterTableType::AtAddInherit
+            | AlterTableType::AtDropInherit
+            | AlterTableType::AtDropNotNull
+            | AlterTableType::AtDropConstraint
+    )
+    .then(|| crate::ddl::views::hierarchy_of(interp, relid));
     apply_alter_subtype(interp, relid, cmd, rec, subtype)?;
+    if let Some(mut tables) = hierarchy_before {
+        for t in crate::ddl::views::hierarchy_of(interp, relid) {
+            if !tables.contains(&t) {
+                tables.push(t);
+            }
+        }
+        crate::ddl::views::refresh_hierarchy_view_nullability(interp, tables, true);
+    }
     // A view's nullability may rest on what this relaxes — a foreign key, a
     // CHECK, a referenced table's rows all being visible, its triggers
     // enforcing a foreign key: derive it again.

@@ -2055,6 +2055,46 @@ pub(crate) fn refresh_dependent_view_nullability(
     rederive_view_nullability(interp, views, relaxing, None);
 }
 
+/// The tables of `relid`'s hierarchy: `relid`, every table above it (its
+/// parents, theirs, …) and every table
+/// below it (partitions and inheritance children, at any depth): the
+/// tables whose scans a change to `relid`'s place in the hierarchy, or to
+/// what it passes down to its descendants, can change.
+pub(crate) fn hierarchy_of(interp: &PgCatalog, relid: PgClassOid) -> Vec<PgClassOid> {
+    let mut out = vec![relid];
+    let mut todo = vec![relid];
+    while let Some(r) = todo.pop() {
+        for i in interp.pg_inherits.iter().filter(|i| i.inhrelid == r) {
+            if !out.contains(&i.inhparent) {
+                out.push(i.inhparent);
+                todo.push(i.inhparent);
+            }
+        }
+    }
+    for d in crate::resolve::inheritance_descendants(interp, relid) {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// [`refresh_dependent_view_nullability`] over each of `tables` at once
+/// (each view, and each view reading one, derived once).
+pub(crate) fn refresh_hierarchy_view_nullability(
+    interp: &mut PgCatalog,
+    tables: Vec<PgClassOid>,
+    relaxing: bool,
+) {
+    let mut views: Vec<PgClassOid> = tables
+        .into_iter()
+        .flat_map(|t| find_dependent_views(interp, t))
+        .collect();
+    views.sort();
+    views.dedup();
+    rederive_view_nullability(interp, views, relaxing, None);
+}
+
 /// Re-derive the nullability of `views` and of the views reading those (see
 /// [`refresh_dependent_view_nullability`]). A materialized view keeps the
 /// NOT NULL-ness of the rows it holds, only ever losing it — unless it is
