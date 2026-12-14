@@ -19,7 +19,7 @@ pub(crate) struct Reading {
     order: Option<DateOrder>,
     /// The TimeZone's offset, seconds east of UTC, when it has one fixed
     /// offset.
-    zone_east: Option<i32>,
+    pub(super) zone_east: Option<i32>,
     /// Whether IntervalStyle is `sql_standard`.
     sql_standard: Option<bool>,
 }

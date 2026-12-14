@@ -17,6 +17,7 @@ mod attach_scan;
 mod float;
 mod numeric;
 mod read;
+mod types;
 pub(crate) use attach_scan::attach_scans;
 pub(crate) use numeric::NumericKey;
 use read::Reading;
@@ -223,6 +224,15 @@ pub(crate) enum Datum {
     /// A string key value, compared by equality only (its order depends
     /// on the collation).
     Text(String),
+    /// A value of a type the analyzer doesn't order (`inet`, `jsonb`,
+    /// `bytea`, …), by its input text: equal to the same text of the same
+    /// type (one input reads to one value), and to nothing else as far as
+    /// the analyzer knows — two different texts may still be one value
+    /// (`'10.0.0.1'` and `'10.0.0.1/32'`).
+    SameInput(PgTypeOid, String),
+    /// An array of constants (`ARRAY[1, 2]`), compared element by element
+    /// and then by length, as array_cmp does for one dimension.
+    Array(Vec<Datum>),
     /// Anything else: equal to nothing, ordered against nothing.
     Opaque,
 }
@@ -384,8 +394,16 @@ pub(crate) fn bound_of(
 /// (`Datum::Opaque`) is taken to be any value (for the catalog oracle).
 #[cfg(feature = "pg_sanity")]
 pub(crate) fn same_bound(a: &Bound, b: &Bound) -> bool {
+    // A value kept by its input text is printed back by the type's output
+    // function, which may spell it otherwise (`B'101'` as `'101'`): any
+    // value, like an opaque one.
     fn datum(a: &Datum, b: &Datum) -> bool {
-        matches!(a, Datum::Opaque) || matches!(b, Datum::Opaque) || a == b
+        let any = |d: &Datum| match d {
+            Datum::Opaque | Datum::SameInput(..) => true,
+            Datum::Array(e) => e.iter().any(|d| !orderable(d)),
+            _ => false,
+        };
+        any(a) || any(b) || a == b
     }
     fn range(a: &[RangeDatum], b: &[RangeDatum]) -> bool {
         a.len() == b.len()
@@ -779,7 +797,18 @@ fn normalize(
         {
             string_value(interp, v, part_key, key)
         }
-        _ => None,
+        // timetz_in reads a time without a zone in the session's TimeZone.
+        _ if types::ordered(interp, key).is_some() => types::ordered(interp, key)
+            .and_then(|kind| {
+                types::ordered_value(interp, v, part_key, key, kind, reading.zone_east)
+            })
+            .map(Datum::Int),
+        _ if types::same_input(interp, key) => types::same_input_value(interp, v, key),
+        _ => interp
+            .get_type(key)
+            .filter(|t| t.typcategory == crate::pg_catalog::TypCategory::Array)
+            .and_then(|t| t.typelem)
+            .and_then(|elem| types::array_value(interp, v, part_key, elem, reading)),
     };
     value.unwrap_or(Datum::Opaque)
 }
@@ -1072,10 +1101,25 @@ fn round_numeric(text: &str) -> Option<i128> {
 /// under a collation not ordering by code point is compared for equality
 /// only).
 fn orderable(d: &Datum) -> bool {
-    matches!(
-        d,
-        Datum::Int(_) | Datum::Numeric(_) | Datum::Float(_) | Datum::CodePoints(_)
-    )
+    match d {
+        Datum::Int(_) | Datum::Numeric(_) | Datum::Float(_) | Datum::CodePoints(_) => true,
+        Datum::Array(elements) => elements.iter().all(orderable),
+        _ => false,
+    }
+}
+
+/// Whether two values of one key are known to be equal, though they can't
+/// be ordered: equal strings under any collation (every built-in one is
+/// deterministic: equal strings compare equal), the same input text of one
+/// type, arrays of such values.
+fn known_equal(a: &Datum, b: &Datum) -> bool {
+    match (a, b) {
+        (Datum::Text(_) | Datum::SameInput(..), _) => a == b,
+        (Datum::Array(x), Datum::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p == q || known_equal(p, q))
+        }
+        _ => false,
+    }
 }
 
 /// Compare two range bound tuples: `None` when some value can't be
@@ -1093,7 +1137,15 @@ fn cmp_range(a: &[RangeDatum], b: &[RangeDatum]) -> Option<std::cmp::Ordering> {
                 return None;
             }
             (RangeDatum::Value(p), RangeDatum::Value(q)) => {
-                if !orderable(p) || std::mem::discriminant(p) != std::mem::discriminant(q) {
+                // Two values known equal go on to the next column, whatever
+                // their order.
+                if !orderable(p) && known_equal(p, q) {
+                    continue;
+                }
+                if !orderable(p)
+                    || !orderable(q)
+                    || std::mem::discriminant(p) != std::mem::discriminant(q)
+                {
                     return None;
                 }
                 match p.cmp(q) {
@@ -1422,7 +1474,10 @@ fn route_row_opt<'a>(
                     found = Some(*child);
                     break;
                 }
-                decided &= !values.contains(&Some(Datum::Opaque));
+                // A value known by its input text may equal another text.
+                decided &= !values.contains(&Some(Datum::Opaque))
+                    && !value.as_ref().is_some_and(by_input)
+                    && !values.iter().flatten().any(by_input);
             }
         }
         // A NULL in a range key goes to the default partition.
@@ -1456,6 +1511,16 @@ fn route_row_opt<'a>(
         None => return None,
     };
     route_row_opt(interp, target, value_of)
+}
+
+/// A value the analyzer knows by its input text: different texts may be
+/// one value.
+fn by_input(d: &Datum) -> bool {
+    match d {
+        Datum::SameInput(..) => true,
+        Datum::Array(e) => e.iter().any(by_input),
+        _ => false,
+    }
 }
 
 /// Whether integer `i` is a value of integer type `ty` (any other type:

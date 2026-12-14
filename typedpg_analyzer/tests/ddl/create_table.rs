@@ -3078,6 +3078,146 @@ fn a_cast_null_in_a_range_bound_is_rejected() {
 }
 
 #[test]
+fn partition_bounds_of_more_built_in_types_are_compared() {
+    // check_new_partition_bound compares with the key's btree comparison:
+    // PG 19.0 rejects each pair. The simple types are ordered (oid, xid8,
+    // pg_lsn, money, time, timetz, "char"); the others are equal when
+    // their input texts are; arrays of constants element by element.
+    let overlap = "partition \"t2\" would overlap partition \"t1\"";
+    for (key, v1, v2) in [
+        ("oid", "5", "5"),
+        ("oid", "'5'", "5"),
+        ("bytea", r"'\x01'", r"'\x01'"),
+        ("money", "'1.00'", "'1.00'"),
+        ("money", "'1.00'", "'$1'"),
+        ("inet", "'10.0.0.1'", "'10.0.0.1'"),
+        ("cidr", "'10.0.0.0/8'", "'10.0.0.0/8'"),
+        ("macaddr", "'08:00:2b:01:02:03'", "'08:00:2b:01:02:03'"),
+        ("bit(3)", "B'101'", "B'101'"),
+        ("varbit", "B'101'", "B'101'"),
+        ("time", "'12:00'", "'12:00'"),
+        ("time", "'12:00'", "'12:00:00'"),
+        ("time(0)", "'12:00:00.4'", "'12:00'"),
+        ("timetz", "'12:00+00'", "'12:00+00'"),
+        ("tid", "'(0,1)'", "'(0,1)'"),
+        ("jsonb", "'1'", "'1'"),
+        ("tsvector", "'a'", "'a'"),
+        ("pg_lsn", "'0/1'", "'0/1'"),
+        ("pg_lsn", "'0/A'", "'0/a'"),
+        ("xid8", "'1'", "'1'"),
+        ("int2vector", "'1 2'", "'1 2'"),
+        ("int4range", "'[1,2)'", "'[1,2)'"),
+        ("\"char\"", "'a'", "'a'"),
+        ("int[]", "ARRAY[1,2]", "ARRAY[1,2]"),
+        ("int[]", "ARRAY[1,2]", "ARRAY[1,2.1]"),
+        ("text[]", "ARRAY['a']", "ARRAY['a']"),
+    ] {
+        let setup = format!(
+            "CREATE TABLE t (a {key}) PARTITION BY LIST (a);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({v1});"
+        );
+        let stmt = format!("CREATE TABLE t2 PARTITION OF t FOR VALUES IN ({v2});");
+        let err = try_apply(&[("0001.sql", &setup), ("0002.sql", &stmt)]).expect_err(&stmt);
+        assert!(
+            err.to_string().starts_with(overlap),
+            "{key}: {stmt}\n  got: {err}"
+        );
+    }
+    // Different values, or texts the analyzer can't tell equal, stay apart.
+    for (key, v1, v2) in [
+        ("oid", "5", "6"),
+        ("money", "'1.00'", "'1.01'"),
+        ("time", "'12:00'", "'12:00:01'"),
+        // timetz_cmp: the same instant in two zones is two values.
+        ("timetz", "'12:00+00'", "'13:00+01'"),
+        ("inet", "'10.0.0.1'", "'10.0.0.2'"),
+        ("pg_lsn", "'0/1'", "'0/2'"),
+        ("\"char\"", "'a'", "'b'"),
+        ("int[]", "ARRAY[1,2]", "ARRAY[1,2,3]"),
+        ("int[]", "ARRAY[1,2]", "ARRAY[2,1]"),
+    ] {
+        let setup = format!(
+            "CREATE TABLE t (a {key}) PARTITION BY LIST (a);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({v1});"
+        );
+        let stmt = format!("CREATE TABLE t2 PARTITION OF t FOR VALUES IN ({v2});");
+        try_apply(&[("0001.sql", &setup), ("0002.sql", &stmt)])
+            .unwrap_or_else(|e| panic!("{key}: {stmt}\n  got: {e}"));
+    }
+}
+
+#[test]
+fn ranges_of_ordered_built_in_types_may_be_empty() {
+    for (key, bound) in [
+        ("oid", "FROM (200) TO (100)"),
+        ("oid", "FROM ('100') TO (100)"),
+        ("time", "FROM ('13:00') TO ('12:00')"),
+        ("pg_lsn", "FROM ('1/0') TO ('0/FFFFFFFF')"),
+        ("money", "FROM ('2.00') TO ('1.99')"),
+        ("xid8", "FROM ('10') TO ('9')"),
+        ("int[]", "FROM (ARRAY[1,2]) TO (ARRAY[1])"),
+        // The same text of a type only compared by equality.
+        ("inet", "FROM ('10.0.0.1') TO ('10.0.0.1')"),
+    ] {
+        let err = try_apply(&[(
+            "0001.sql",
+            &format!(
+                "CREATE TABLE t (a {key}) PARTITION BY RANGE (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES {bound};"
+            ),
+        )])
+        .expect_err(bound);
+        assert!(
+            err.to_string()
+                .starts_with("empty range bound specified for partition \"t1\""),
+            "{key}: {bound}\n  got: {err}"
+        );
+    }
+    build_db(&[(
+        "0001.sql",
+        "CREATE TABLE t (a oid) PARTITION BY RANGE (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (100) TO (200);
+         CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (200) TO (4294967295);",
+    )]);
+}
+
+#[test]
+fn text_range_bounds_under_any_collation_may_be_equal() {
+    // Equal strings are equal under every built-in collation (each is
+    // deterministic): FROM ('a') TO ('a') is empty in the database's
+    // default collation too. Their order is still not known here.
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE t (a text) PARTITION BY RANGE (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('a') TO ('a');",
+    )])
+    .expect_err("an empty range");
+    assert!(
+        err.to_string()
+            .starts_with("empty range bound specified for partition \"t1\""),
+        "got: {err}"
+    );
+    // Reversed bounds are not known to be: the order is the collation's
+    // (PostgreSQL rejects this one under C).
+    build_db(&[(
+        "0001.sql",
+        "CREATE TABLE t (a text) PARTITION BY RANGE (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('b') TO ('a');",
+    )]);
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE t (a text, b int) PARTITION BY RANGE (a, b);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('a', 5) TO ('a', 1);",
+    )])
+    .expect_err("an empty range");
+    assert!(
+        err.to_string()
+            .starts_with("empty range bound specified for partition \"t1\""),
+        "got: {err}"
+    );
+}
+
+#[test]
 fn partition_bound_overlaps_are_found_for_every_key_type() {
     // check_new_partition_bound compares bounds with the key's btree
     // comparison, whatever the type, after evaluating them: PG 19.0 rejects
