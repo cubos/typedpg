@@ -10269,3 +10269,48 @@ fn retyping_a_without_overlaps_column_adds_the_key_again() {
          ALTER TABLE r ALTER COLUMN id TYPE bigint;",
     )]);
 }
+
+#[test]
+fn a_row_no_partition_takes_is_rejected_only_where_the_insert_runs() {
+    // ExecFindPartition raises `no partition of relation … found for row`
+    // (23514) as the row is routed: never for a plain EXPLAIN, a SQL
+    // function body or a rule action as it is created, or a PREPARE.
+    let setup = "CREATE TABLE p (id int NOT NULL, v int NOT NULL, w text, PRIMARY KEY (id))
+                     PARTITION BY LIST (id);
+                 CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+                 CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3, 4);";
+    let stored = "CREATE FUNCTION g() RETURNS void LANGUAGE sql
+                      AS 'INSERT INTO p VALUES (99, 1, ''x'')';
+                  CREATE RULE r AS ON INSERT TO p1 DO ALSO INSERT INTO p VALUES (99, 1, 'x');
+                  PREPARE q AS INSERT INTO p VALUES (99, 1, 'x');
+                  EXPLAIN INSERT INTO p VALUES (99, 1, 'x');";
+    let db = build_db(&[("0001.sql", setup), ("0002.sql", stored)]);
+    db.analyze("EXPLAIN INSERT INTO p VALUES (99, 1, 'x')")
+        .unwrap();
+    let msg = r#"no partition of relation "p" found for row"#;
+    for sql in [
+        "INSERT INTO p VALUES (99, 1, 'x')",
+        "EXPLAIN ANALYZE INSERT INTO p VALUES (99, 1, 'x')",
+        "EXPLAIN (ANALYZE) INSERT INTO p VALUES (99, 1, 'x')",
+    ] {
+        match db.analyze(sql) {
+            Err(AnalyzeError::CheckViolation(m)) => {
+                assert!(m.starts_with(msg), "{sql}\n  got: {m}");
+            }
+            other => panic!("{sql}: expected {msg:?}, got {other:?}"),
+        }
+    }
+    for stmt in [
+        "INSERT INTO p VALUES (99, 1, 'x');",
+        "EXECUTE q;",
+        "EXPLAIN ANALYZE INSERT INTO p VALUES (99, 1, 'x');",
+    ] {
+        let err = try_apply(&[
+            ("0001.sql", setup),
+            ("0002.sql", stored),
+            ("0003.sql", stmt),
+        ])
+        .expect_err(stmt);
+        assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
+    }
+}

@@ -1637,7 +1637,10 @@ fn null_domain_cast_error(val: Option<&ast::Node>, snapshot: &PgCatalog) -> Opti
 /// target is partitioned and the analyzer can tell (see
 /// `partbound::route_row`), else the target itself. Plus the routing
 /// failure when the analyzer can tell no partition takes the row — unless
-/// a DO INSTEAD rule replaces the INSERT.
+/// a DO INSTEAD rule replaces the INSERT, or the statement isn't run (a
+/// rule action, SQL function body, prepared statement or plain EXPLAIN):
+/// ExecFindPartition raises it only as the row is routed. The route is
+/// noted for the privilege and trigger checks all the same.
 fn row_relation<'a>(
     tgt: &InsertTarget,
     items: &[Option<&'a ast::Node>],
@@ -1666,7 +1669,8 @@ fn row_relation<'a>(
         .unwrap_or_else(|| (tgt.oid, tgt.relname.clone()));
     let unrouted = match route {
         Route::NoPartition(parent)
-            if !returning_rewritten(snapshot, tgt.oid, &[DmlEvent::Insert]) =>
+            if super::executes()
+                && !returning_rewritten(snapshot, tgt.oid, &[DmlEvent::Insert]) =>
         {
             RowViolation::no_partition(parent, snapshot)
         }
