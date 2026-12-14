@@ -321,7 +321,11 @@ fn apply_migration_here(
                     // What it would have done, had it run, is uncertain.
                     db.roll_back_to(&start);
                     let mut found = uncertain::Uncertain::default();
-                    symbolic::classify_statement(stmt, symbolic::Runner::of(db), &mut found);
+                    symbolic::classify_top_level_statement(
+                        stmt,
+                        symbolic::Runner::of(db),
+                        &mut found,
+                    );
                     do_block::record(db, &found);
                     Ok(())
                 }
@@ -667,6 +671,12 @@ pub(super) fn note_user_code(db: &mut PgCatalog) {
 /// Apply a single parsed statement, noting what it does to foreign-key
 /// checks (`fk_bypass`).
 fn apply_statement(db: &mut PgCatalog, stmt: &ast::Node) -> Result<(), DdlError> {
+    // A statement a `DO` block or a routine's body runs is not top-level:
+    // what PreventInTransactionBlock refuses fails first (a migration's
+    // own statements are checked by its transaction, `txblock`).
+    if do_block::running_body() {
+        txblock::check_in_body(db, stmt)?;
+    }
     // Under a role the privilege checks apply to, the search path holds
     // only the schemas it may use, which the previous statement may have
     // changed.

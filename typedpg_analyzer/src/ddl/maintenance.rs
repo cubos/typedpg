@@ -495,14 +495,10 @@ fn check_concurrent_repack(interp: &mut PgCatalog, relid: PgClassOid) -> Result<
     }
 }
 
-/// PreventInTransactionBlock: `what` can't run inside a transaction block.
+/// PreventInTransactionBlock (see
+/// [`super::txblock::prevent_in_transaction_block`]).
 fn prevent_in_transaction_block(interp: &PgCatalog, what: &str) -> Result<(), DdlError> {
-    if interp.in_transaction_block {
-        return Err(DdlError::UnsupportedDdl(format!(
-            "{what} cannot run inside a transaction block"
-        )));
-    }
-    Ok(())
+    super::txblock::prevent_in_transaction_block(interp, what)
 }
 
 /// REINDEX INDEX / TABLE / SCHEMA.

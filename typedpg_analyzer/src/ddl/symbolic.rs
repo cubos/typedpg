@@ -1455,8 +1455,26 @@ pub(crate) fn classify_sql(sql: &str, runner: Runner<'_>, uncertain: &mut Uncert
 
 /// What statement `stmt`, run by code the analyzer couldn't follow, may
 /// change (`runner`: see [`Runner`]): what it does itself, and what the
-/// user code it runs does (see [`super::calls`]).
+/// user code it runs does (see [`super::calls`]). The code is a function's
+/// body: a statement PreventInTransactionBlock refuses there only fails,
+/// and changes nothing.
 pub(crate) fn classify_statement(stmt: &Node, runner: Runner<'_>, uncertain: &mut Uncertain) {
+    if runner
+        .catalog
+        .is_some_and(|interp| super::txblock::forbidden_in_block(interp, stmt).is_some())
+    {
+        return;
+    }
+    classify_top_level_statement(stmt, runner, uncertain);
+}
+
+/// [`classify_statement`] of a migration's own statement, which runs at the
+/// top level.
+pub(crate) fn classify_top_level_statement(
+    stmt: &Node,
+    runner: Runner<'_>,
+    uncertain: &mut Uncertain,
+) {
     let superuser = runner.superuser;
     if let Some(interp) = runner.catalog {
         super::calls::statement_calls(interp, stmt, superuser, uncertain);
