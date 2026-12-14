@@ -10067,6 +10067,82 @@ $$;
     }
 
     #[test]
+    fn a_detach_scan_is_held_against_postgresql_only_when_the_partition_has_rows() {
+        // RI_PartitionRemove_Check scans the referencing table only for the
+        // detached partition's rows: the migration oracle checks the claim
+        // only then, counting rows the migration itself inserted.
+        let schema = "CREATE TABLE p (id int PRIMARY KEY, v text NOT NULL) PARTITION BY LIST (id);
+                      CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+                      CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+                      CREATE TABLE c (id int PRIMARY KEY, pid int NOT NULL REFERENCES p (id));";
+        let detach = "ALTER TABLE p DETACH PARTITION p1;";
+        for (case, files, checked) in [
+            ("3a", vec![schema, detach], false),
+            (
+                "3b",
+                vec![
+                    schema,
+                    "INSERT INTO p VALUES (1, 'x');\nALTER TABLE p DETACH PARTITION p1;",
+                ],
+                true,
+            ),
+            (
+                "3c",
+                vec![
+                    schema,
+                    "INSERT INTO p VALUES (2, 'x'); INSERT INTO c VALUES (1, 2);\n\
+                     ALTER TABLE p DETACH PARTITION p1;",
+                ],
+                false,
+            ),
+            (
+                "3d",
+                vec![schema, "INSERT INTO p VALUES (1, 'x');", detach],
+                true,
+            ),
+        ] {
+            let files: Vec<(String, &str, MigrationLint)> = files
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| (format!("{:03}.sql", i + 1), *sql, MigrationLint::All))
+                .collect();
+            let files: Vec<(&str, &str, MigrationLint)> = files
+                .iter()
+                .map(|(path, sql, lint)| (path.as_str(), *sql, *lint))
+                .collect();
+            #[cfg(feature = "pg_sanity")]
+            crate::rules::oracle::take_stats();
+            let findings = lint(&files, true, &LintOptions::default());
+            let found = only(&findings, Rule::AddConstraintScan);
+            assert_eq!(found.len(), 1, "{case}: {findings:?}");
+            assert!(
+                found[0]
+                    .finding
+                    .message
+                    .starts_with("DETACH PARTITION checks that no row of public.c"),
+                "{case}: {found:?}"
+            );
+            #[cfg(feature = "pg_sanity")]
+            {
+                let stats = crate::rules::oracle::take_stats();
+                let outcome = |what: &str| {
+                    stats
+                        .get(&("add_constraint_scan".to_owned(), what.to_owned()))
+                        .copied()
+                        .unwrap_or(0)
+                };
+                assert_eq!(
+                    (outcome("claim held"), outcome("claim inconclusive")),
+                    if checked { (1, 0) } else { (0, 1) },
+                    "{case}: {stats:?}"
+                );
+            }
+            #[cfg(not(feature = "pg_sanity"))]
+            let _ = checked;
+        }
+    }
+
+    #[test]
     fn migration_rules_follow_what_postgresql_adopts_or_checks() {
         let run = |base: &str, sql: &str| {
             lint(

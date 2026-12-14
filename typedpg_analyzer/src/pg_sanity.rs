@@ -193,7 +193,7 @@ pub(crate) struct PgSanityServer {
     /// or role check. For the lint oracle (`typedpg_lint`'s `pg_sanity`
     /// feature), which needs the schema and seeded rows, and whose crate's
     /// tests build catalogs the mirror can't follow (clones sharing one
-    /// server, migrations the runner's transaction wraps).
+    /// server).
     mirror_only: bool,
     /// Every migration sent to the server, with its outcome: the repro the
     /// catalog oracle prints.
@@ -207,6 +207,10 @@ pub(crate) struct PgSanityServer {
     /// The database's `search_path` setting the query session follows (see
     /// [`Self::sync_query_search_path`]).
     database_search_path: Option<String>,
+    /// How the analyzer runs migrations (`PgCatalog::migration_runner`),
+    /// which the mirror follows: `None`, each migration as one bare simple
+    /// query; `Some(use_transaction)`, as the migration runner sends it.
+    pub(crate) migration_runner: Option<bool>,
 }
 
 /// One catalog at a time in a database a test names (see
@@ -423,6 +427,7 @@ impl PgSanityServer {
             catalog_diverged: false,
             _db_lock: db_lock,
             database_search_path: None,
+            migration_runner: None,
         })
     }
 
@@ -524,15 +529,26 @@ impl PgSanityServer {
         pg_result
     }
 
-    /// One run of migration `sql` (see [`Self::run_migration`]): sent as one
-    /// simple query, then `COMMIT`, or `ROLLBACK` when it failed.
+    /// One run of migration `sql` (see [`Self::run_migration`]), sent the
+    /// way the analyzer took it ([`Self::migration_runner`]): as one simple
+    /// query; inside the runner's `BEGIN` when the runner wraps it
+    /// (`use_transaction`, without `-- no-transaction`); or else one
+    /// statement at a time, as the runner splits it
+    /// (`typedpg_core::migrations::split_statements`). Then `COMMIT`, or
+    /// `ROLLBACK` when it failed.
     fn run_migration_once(&mut self, sql: &str) -> Result<(), postgres::Error> {
         let lock =
             writes_shared_catalog(sql).then(|| SharedCatalogLock::acquire(&self.admin_conn_str));
-        let pg_result = self
-            .client
-            .batch_execute(sql)
-            .and_then(|()| self.client.batch_execute("COMMIT"));
+        let no_transaction = typedpg_core::migration_marker::has_no_transaction_marker(sql);
+        let pg_result = match self.migration_runner {
+            None => self.client.batch_execute(sql),
+            Some(true) if !no_transaction => self
+                .client
+                .batch_execute("BEGIN")
+                .and_then(|()| self.client.batch_execute(sql)),
+            Some(_) => self.run_each_statement(sql),
+        }
+        .and_then(|()| self.client.batch_execute("COMMIT"));
         if pg_result.is_err() {
             self.client.batch_execute("ROLLBACK").unwrap_or_else(|e| {
                 panic!(
@@ -543,6 +559,30 @@ impl PgSanityServer {
         }
         drop(lock);
         pg_result
+    }
+
+    /// A migration the runner doesn't wrap, sent as the runner sends it: one
+    /// statement at a time, each a query of its own, stopping at the first
+    /// that fails. One that ends inside a block it opened fails as the
+    /// runner fails it (`left_transaction_open_message`), its block rolled
+    /// back: the server answers a `SAVEPOINT` only inside a block.
+    fn run_each_statement(&mut self, sql: &str) -> Result<(), postgres::Error> {
+        for statement in typedpg_core::migrations::split_statements(sql) {
+            self.client.batch_execute(statement)?;
+        }
+        if self
+            .client
+            .batch_execute("SAVEPOINT pg_sanity_open")
+            .is_err()
+        {
+            return Ok(());
+        }
+        self.client.batch_execute("ROLLBACK")?;
+        let message = typedpg_core::migrations::machine::left_transaction_open_check_message()
+            .replace('\'', "''");
+        self.client.batch_execute(&format!(
+            "DO $pg_sanity$ BEGIN RAISE EXCEPTION USING MESSAGE = '{message}'; END $pg_sanity$"
+        ))
     }
 
     /// The application's queries run in new sessions, which start with the
