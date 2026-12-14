@@ -1169,7 +1169,12 @@ fn claim(rule: Rule, message: &str, o: &Observation) -> Option<Result<(), String
             ACCESS_EXCLUSIVE,
         ),
         Rule::AddConstraintScan => scanned(between(message, "validates every row of ", " under ")?),
-        Rule::SetNotNullScan => scanned(between(message, "scans every row of ", " under a lock")?),
+        // The inheriting tables an ADD PRIMARY KEY or ALTER CONSTRAINT …
+        // INHERIT scans are listed, each one claimed.
+        Rule::SetNotNullScan => between(message, "scans every row of ", " under a lock")?
+            .split(", ")
+            .map(scanned)
+            .fold(None, and),
         Rule::AttachPartitionScan => {
             let table = match between(
                 message,

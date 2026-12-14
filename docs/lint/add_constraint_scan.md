@@ -72,12 +72,18 @@ On a table created by an earlier migration file, an `ALTER TABLE` that:
   ENFORCED`), which validates it;
 - gives a virtual generated column a new expression (`SET EXPRESSION`)
   while a `CHECK` or `NOT NULL` reads it;
-- detaches a partition of a table a foreign key references: PostgreSQL
-  checks every row of the referencing table.
+- detaches a partition of a table a foreign key references, even a `NOT
+  ENFORCED` one: PostgreSQL checks every row of the referencing table. A
+  plain table's foreign key to the partition itself is not checked; a
+  partitioned table's is.
 
 A partitioned table with no partition (and a foreign table) has no rows to
 check, and is not reported; neither is a foreign key every partition
-already has (validated), which PostgreSQL adopts instead of checking.
+already has (validated), which PostgreSQL adopts instead of checking. It
+adopts only an identical one: the same columns, referenced table and
+referenced columns, `ON DELETE` and `ON UPDATE` actions, `MATCH` type and
+`DEFERRABLE` / `INITIALLY DEFERRED`. A partition whose foreign key differs
+in any of them gets a new one, validated over its rows.
 
 And an `ALTER DOMAIN` that adds a `CHECK` (even `NOT VALID`'s later
 `VALIDATE CONSTRAINT`) or a `NOT NULL` to a domain a table uses: it checks

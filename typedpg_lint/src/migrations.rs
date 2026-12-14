@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use typedpg_analyzer::{
-    AttGenerated, ConType, DdlError, MigrationObserver, MigrationStatement, PgAttribute, PgCatalog,
-    PgClass, PgClassOid, PgCollationOid, PgConstraint, PgConstraintOid, PgIndex, PgProcOid,
-    PgTypeOid, ProKind, RelKind, TypCategory,
+    AttGenerated, ConType, DdlError, LintForeignKeyOptions, MigrationObserver, MigrationStatement,
+    PgAttribute, PgCatalog, PgClass, PgClassOid, PgCollationOid, PgConstraint, PgConstraintOid,
+    PgIndex, PgProcOid, PgTypeOid, ProKind, RelKind, TypCategory,
 };
 use typedpg_core::{QualifiedName, quote_identifier};
 use typedpg_pg_query::ast::{
@@ -1023,7 +1023,8 @@ impl MigrationLinter<'_> {
                             // one from a partitioned table to the partition
                             // itself (each of its partitions' clones is
                             // checked); a plain table's foreign key to the
-                            // partition is not (verified on PostgreSQL 19).
+                            // partition is not. NOT ENFORCED ones are
+                            // checked too (verified on PostgreSQL 19).
                             constraint.contype == ConType::ForeignKey
                                 && (constraint.confrelid == Some(relid)
                                     || (constraint.confrelid.is_some()
@@ -1031,7 +1032,6 @@ impl MigrationLinter<'_> {
                                         && catalog.class_row(constraint.conrelid).is_some_and(
                                             |class| class.relkind == RelKind::Partitioned,
                                         )))
-                                && constraint.conenforced
                         })
                         .filter_map(|constraint| catalog.class_row(constraint.conrelid))
                         .filter(|class| {
@@ -1234,10 +1234,16 @@ impl MigrationLinter<'_> {
         let mut columns = Vec::new();
         let mut set_not_null = false;
         let mut virtual_columns = Vec::new();
+        let mut inherited = Vec::new();
         for command in &alter.cmds {
             let Some(command) = alter_command(command.as_ref()) else {
                 continue;
             };
+            if let Some(finding) = self.descendants_not_null_scan(catalog, relation, relid, command)
+            {
+                inherited.push(finding);
+                continue;
+            }
             // A new virtual generated column declared NOT NULL has its
             // expression checked over every row (ATExecAddColumn sets
             // verify_new_notnull): no rewrite, but a scan. Nothing proves a
@@ -1310,6 +1316,7 @@ impl MigrationLinter<'_> {
                         command.def.as_ref(),
                         Some(N::Constraint(constraint))
                             if constraint.contype == ConstrType::ConstrPrimary
+                                && !constraint.indexname.is_empty()
                     )
                 })
             });
@@ -1330,7 +1337,121 @@ impl MigrationLinter<'_> {
                 fix: Vec::new(),
             });
         }
+        out.extend(inherited);
         out
+    }
+
+    /// The scan of the inheriting tables `command` makes: a plain `ADD
+    /// PRIMARY KEY` on an inheritance parent gives its children the columns'
+    /// NOT NULL (ATPrepAddPrimaryKey), and `ALTER CONSTRAINT … INHERIT` on a
+    /// NO INHERIT not-null constraint gives it to them
+    /// (ATExecAlterConstrInheritability); each descendant whose column is
+    /// not already proven NOT NULL is scanned.
+    fn descendants_not_null_scan(
+        &self,
+        catalog: &PgCatalog,
+        relation: &typedpg_pg_query::ast::RangeVar,
+        relid: PgClassOid,
+        command: &typedpg_pg_query::ast::AlterTableCmd,
+    ) -> Option<RawFinding> {
+        let (what, columns): (&str, Vec<String>) = match (command.subtype, command.def.as_ref()) {
+            // Under ONLY every child must already be NOT NULL, or the
+            // command fails. A partitioned table's partitions get the
+            // primary key's index built, which other rules report.
+            (AlterTableType::AtAddConstraint, Some(N::Constraint(constraint)))
+                if constraint.contype == ConstrType::ConstrPrimary
+                    && constraint.indexname.is_empty()
+                    && relation.inh
+                    && catalog
+                        .class_row(relid)
+                        .is_some_and(|class| class.relkind == RelKind::Table) =>
+            {
+                (
+                    "ADD PRIMARY KEY",
+                    constraint
+                        .keys
+                        .iter()
+                        .filter_map(|key| string_node(key.as_ref()))
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+            (AlterTableType::AtAlterConstraint, Some(N::AtAlterConstraint(change)))
+                if change.alter_inheritability && !change.noinherit =>
+            {
+                let constraint = catalog.iter_constraints().find(|constraint| {
+                    constraint.conrelid == relid
+                        && constraint.conname == change.conname
+                        && constraint.contype == ConType::NotNull
+                        && constraint.connoinherit
+                })?;
+                let column = catalog
+                    .attributes_of(relid)
+                    .iter()
+                    .find(|attribute| constraint.conkey.first() == Some(&attribute.attnum))?;
+                ("ALTER CONSTRAINT … INHERIT", vec![column.attname.clone()])
+            }
+            _ => return None,
+        };
+        let mut scanned: Vec<(PgClassOid, Vec<&str>)> = Vec::new();
+        let mut tree = descendants(catalog, relid);
+        tree.sort();
+        for child in tree {
+            if !self.pre_existing.contains(&child) {
+                continue;
+            }
+            let missing: Vec<&str> = columns
+                .iter()
+                .map(String::as_str)
+                .filter(|column| {
+                    catalog
+                        .attributes_of(child)
+                        .iter()
+                        .any(|attribute| attribute.attname == *column)
+                        && !not_null_without_scan(catalog, child, column, false, 0)
+                })
+                .collect();
+            if !missing.is_empty() {
+                scanned.push((child, missing));
+            }
+        }
+        if scanned.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = scanned
+            .iter()
+            .filter_map(|(child, _)| catalog.class_row(*child))
+            .map(|class| qualified_name(catalog, class))
+            .collect();
+        let steps: Vec<String> = scanned
+            .iter()
+            .zip(&names)
+            .map(|((_, missing), name)| {
+                let columns: Vec<String> = missing
+                    .iter()
+                    .map(|column| quote_identifier(column))
+                    .collect();
+                format!(
+                    "on {name}, add CHECK ({} IS NOT NULL) NOT VALID, VALIDATE it, then SET NOT \
+                     NULL",
+                    columns.join(" IS NOT NULL AND ")
+                )
+            })
+            .collect();
+        Some(RawFinding {
+            span: 0..0,
+            message: format!(
+                "{what} sets NOT NULL on the tables inheriting from {}, which scans every row of \
+                 {} under a lock",
+                qualified_name(catalog, catalog.class_row(relid)?),
+                names.join(", ")
+            ),
+            help: Some(format!(
+                "make the columns NOT NULL on the inheriting tables first: {}",
+                steps.join("; ")
+            )),
+            fix: Vec::new(),
+        })
     }
 
     fn alter_table_rewrite(
@@ -5116,9 +5237,9 @@ fn primary_key_index_columns<'a>(
 }
 
 /// Whether a foreign key added to the partitioned table `relid` is, on
-/// every partition with rows, an existing validated foreign key with the
-/// same columns to the same table, which PostgreSQL adopts instead of
-/// validating again (tryAttachPartitionForeignKey).
+/// every partition with rows, an existing validated foreign key identical
+/// to it, which PostgreSQL adopts instead of validating again
+/// (tryAttachPartitionForeignKey).
 fn adopted_by_every_partition(
     catalog: &PgCatalog,
     relid: PgClassOid,
@@ -5131,18 +5252,9 @@ fn adopted_by_every_partition(
     {
         return false;
     }
-    let Some(referenced) = constraint
-        .pktable
-        .as_ref()
-        .and_then(|relation| resolve_relation(catalog, relation))
-    else {
+    let Some(added) = AddedForeignKey::of(catalog, constraint) else {
         return false;
     };
-    let columns: Vec<&str> = constraint
-        .fk_attrs
-        .iter()
-        .filter_map(|node| string_node(node.as_ref()))
-        .collect();
     let leaves: Vec<PgClassOid> = descendants(catalog, relid)
         .into_iter()
         .filter(|leaf| {
@@ -5151,35 +5263,86 @@ fn adopted_by_every_partition(
                 .is_some_and(|class| class.relkind == RelKind::Table)
         })
         .collect();
-    !columns.is_empty()
-        && leaves.iter().all(|&leaf| {
-            catalog.iter_constraints().any(|existing| {
-                existing.conrelid == leaf
-                    && existing.convalidated
-                    && existing.conenforced
-                    && same_foreign_key(catalog, existing, referenced.oid, &columns)
-            })
+    leaves.iter().all(|&leaf| {
+        catalog.iter_constraints().any(|existing| {
+            existing.conrelid == leaf
+                && existing.convalidated
+                && existing.conenforced
+                && added.adopts(catalog, existing)
         })
+    })
 }
 
-/// Whether `existing` is a foreign key of its own (not inherited) from
-/// `columns` to `referenced`: one an added foreign key adopts.
-fn same_foreign_key(
-    catalog: &PgCatalog,
-    existing: &typedpg_analyzer::PgConstraint,
+/// A foreign key an `ADD CONSTRAINT` declares, as a partition's own
+/// foreign key must match it to be adopted (tryAttachPartitionForeignKey):
+/// the same columns, referenced table and referenced columns, actions,
+/// match type and deferrability.
+struct AddedForeignKey<'a> {
+    columns: Vec<&'a str>,
     referenced: PgClassOid,
-    columns: &[&str],
-) -> bool {
-    existing.contype == ConType::ForeignKey
-        && existing.confrelid == Some(referenced)
-        && existing.coninhcount == 0
-        && existing.conkey.len() == columns.len()
-        && existing.conkey.iter().zip(columns).all(|(attnum, name)| {
-            catalog
-                .attributes_of(existing.conrelid)
+    referenced_columns: Vec<i16>,
+    options: LintForeignKeyOptions,
+}
+
+impl<'a> AddedForeignKey<'a> {
+    fn of(catalog: &PgCatalog, constraint: &'a typedpg_pg_query::ast::Constraint) -> Option<Self> {
+        let referenced = resolve_relation(catalog, constraint.pktable.as_ref()?)?.oid;
+        let columns: Vec<&str> = constraint
+            .fk_attrs
+            .iter()
+            .filter_map(|node| string_node(node.as_ref()))
+            .collect();
+        // No referenced columns: the referenced table's primary key.
+        let referenced_columns: Vec<i16> = if constraint.pk_attrs.is_empty() {
+            let index = catalog
+                .iter_indexes()
+                .find(|index| index.indrelid == referenced && index.indisprimary)?;
+            let keys = usize::try_from(index.indnkeyatts).unwrap_or(0);
+            index.indkey.iter().take(keys).copied().collect()
+        } else {
+            constraint
+                .pk_attrs
                 .iter()
-                .any(|attribute| attribute.attnum == *attnum && attribute.attname == *name)
+                .map(|node| {
+                    let name = string_node(node.as_ref())?;
+                    catalog
+                        .attributes_of(referenced)
+                        .iter()
+                        .find(|attribute| attribute.attname == name)
+                        .map(|attribute| attribute.attnum)
+                })
+                .collect::<Option<_>>()?
+        };
+        (!columns.is_empty() && columns.len() == referenced_columns.len()).then(|| {
+            AddedForeignKey {
+                columns,
+                referenced,
+                referenced_columns,
+                options: LintForeignKeyOptions::of(constraint),
+            }
         })
+    }
+
+    /// Whether `existing` is a foreign key of its own (not inherited)
+    /// identical to this one: one the added foreign key adopts.
+    fn adopts(&self, catalog: &PgCatalog, existing: &typedpg_analyzer::PgConstraint) -> bool {
+        existing.contype == ConType::ForeignKey
+            && existing.confrelid == Some(self.referenced)
+            && existing.coninhcount == 0
+            && existing.confkey == self.referenced_columns
+            && existing.conkey.len() == self.columns.len()
+            && existing
+                .conkey
+                .iter()
+                .zip(&self.columns)
+                .all(|(attnum, name)| {
+                    catalog
+                        .attributes_of(existing.conrelid)
+                        .iter()
+                        .any(|attribute| attribute.attnum == *attnum && attribute.attname == *name)
+                })
+            && catalog.lint_foreign_key_options(existing.oid) == self.options
+    }
 }
 
 /// The referenced table of the foreign key `constraint` adds to `relid`,
@@ -5191,20 +5354,12 @@ fn partition_foreign_key_adopted(
     relid: PgClassOid,
     constraint: &typedpg_pg_query::ast::Constraint,
 ) -> Option<PgClassOid> {
-    let referenced = resolve_relation(catalog, constraint.pktable.as_ref()?)?;
-    let columns: Vec<&str> = constraint
-        .fk_attrs
-        .iter()
-        .filter_map(|node| string_node(node.as_ref()))
-        .collect();
+    let added = AddedForeignKey::of(catalog, constraint)?;
     let partitions = descendants(catalog, relid);
     catalog
         .iter_constraints()
-        .any(|existing| {
-            partitions.contains(&existing.conrelid)
-                && same_foreign_key(catalog, existing, referenced.oid, &columns)
-        })
-        .then_some(referenced.oid)
+        .any(|existing| partitions.contains(&existing.conrelid) && added.adopts(catalog, existing))
+        .then_some(added.referenced)
 }
 
 /// Whether `relid` has rows a scan or a rewrite reads: a plain table, or a
@@ -10582,5 +10737,276 @@ $$;
             )],
             "{findings:?}"
         );
+    }
+
+    /// The messages `rule` reports on the last of `files`, each a migration.
+    fn last_file(files: &[&str], rule: Rule) -> Vec<String> {
+        let names: Vec<String> = (1..=files.len()).map(|n| format!("{n:03}.sql")).collect();
+        let files: Vec<(&str, &str, MigrationLint)> = names
+            .iter()
+            .zip(files)
+            .map(|(name, sql)| (name.as_str(), *sql, MigrationLint::All))
+            .collect();
+        let findings = lint(&files, true, &LintOptions::default());
+        only(&findings, rule)
+            .into_iter()
+            .filter(|finding| finding.file == files.len() - 1)
+            .map(|finding| finding.finding.message)
+            .collect()
+    }
+
+    const FK_BASE: &str = "
+        CREATE TABLE users (id bigint PRIMARY KEY, alt bigint UNIQUE);
+        CREATE TABLE m (id bigint NOT NULL, user_id bigint, ref bigint, PRIMARY KEY (id))
+            PARTITION BY RANGE (id);
+        CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+        CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1000) TO (2000);";
+
+    #[test]
+    fn add_constraint_scan_sees_partition_foreign_keys_that_differ() {
+        let parent =
+            "ALTER TABLE m ADD CONSTRAINT m_user_fk FOREIGN KEY (user_id) REFERENCES users (id);";
+        let leaves = |m1: &str, m2: &str| {
+            format!(
+                "ALTER TABLE m1 ADD CONSTRAINT m1_user_fk FOREIGN KEY (user_id) {m1};
+                 ALTER TABLE m2 ADD CONSTRAINT m2_user_fk FOREIGN KEY (user_id) {m2};"
+            )
+        };
+        let plain = "REFERENCES users (id)";
+        let scan = ["adding a constraint validates every row of public.m under a lock"];
+        // A: every way a partition's foreign key differs.
+        for option in [
+            "DEFERRABLE INITIALLY DEFERRED",
+            "ON DELETE CASCADE",
+            "ON UPDATE CASCADE",
+            "MATCH FULL",
+        ] {
+            let other = format!("{plain} {option}");
+            assert_eq!(
+                last_file(
+                    &[FK_BASE, &leaves(&other, &other), parent],
+                    Rule::AddConstraintScan
+                ),
+                scan,
+                "{option}"
+            );
+        }
+        let other = "REFERENCES users (alt)";
+        assert_eq!(
+            last_file(
+                &[FK_BASE, &leaves(other, other), parent],
+                Rule::AddConstraintScan
+            ),
+            scan
+        );
+        // A2: one partition differs.
+        let deferrable = format!("{plain} DEFERRABLE");
+        assert_eq!(
+            last_file(
+                &[FK_BASE, &leaves(plain, &deferrable), parent],
+                Rule::AddConstraintScan
+            ),
+            scan
+        );
+        // Identical partition foreign keys are adopted.
+        assert_eq!(
+            last_file(
+                &[FK_BASE, &leaves(plain, plain), parent],
+                Rule::AddConstraintScan
+            ),
+            Vec::<String>::new()
+        );
+        // Referencing the primary key by default is the same key.
+        assert_eq!(
+            last_file(
+                &[
+                    FK_BASE,
+                    &leaves("REFERENCES users", "REFERENCES users"),
+                    parent
+                ],
+                Rule::AddConstraintScan
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn self_referencing_partition_foreign_keys_that_differ_are_not_adopted() {
+        // A3: the partitions' self-references are deferrable: none is
+        // adopted, so the parent's is validated and no partition's
+        // triggers on m are dropped.
+        let deferred = "REFERENCES m (id) DEFERRABLE INITIALLY DEFERRED";
+        let leaves = |m1: &str| {
+            format!(
+                "ALTER TABLE m1 ADD CONSTRAINT m1_ref_fk FOREIGN KEY (ref) {m1};
+                 ALTER TABLE m2 ADD CONSTRAINT m2_ref_fk FOREIGN KEY (ref) {deferred};"
+            )
+        };
+        let parent = "ALTER TABLE m ADD CONSTRAINT m_ref_fk FOREIGN KEY (ref) REFERENCES m (id);";
+        let different = [FK_BASE, &leaves(deferred), parent];
+        assert_eq!(
+            last_file(&different, Rule::AddConstraintScan),
+            ["adding a constraint validates every row of public.m under a lock"]
+        );
+        let lock = last_file(&different, Rule::LockWithoutTimeout);
+        assert!(
+            lock.iter()
+                .all(|message| !message.ends_with("it blocks every query on the table")),
+            "{lock:?}"
+        );
+        // m1's is identical: adopted, its triggers on m dropped.
+        let lock = last_file(
+            &[FK_BASE, &leaves("REFERENCES m (id)"), parent],
+            Rule::LockWithoutTimeout,
+        );
+        assert!(
+            lock.iter()
+                .any(|message| message.ends_with("it blocks every query on the table")),
+            "{lock:?}"
+        );
+    }
+
+    #[test]
+    fn detach_partition_scan_sees_not_enforced_foreign_keys() {
+        let base = "
+            CREATE TABLE m (id bigint NOT NULL, v text, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+            CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+            CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1000) TO (2000);";
+        let detach = "ALTER TABLE m DETACH PARTITION m1;";
+        let reads = |table: &str| {
+            vec![format!(
+                "DETACH PARTITION checks that no row of public.{table} references the partition: \
+                 it validates every row of public.{table} under a lock"
+            )]
+        };
+        let child = "CREATE TABLE child (id bigint PRIMARY KEY, m_id bigint);";
+        // B: a plain table's NOT ENFORCED foreign key to m.
+        let fk = format!(
+            "{child} ALTER TABLE child ADD CONSTRAINT child_m_fk FOREIGN KEY (m_id) \
+             REFERENCES m (id) NOT ENFORCED;"
+        );
+        assert_eq!(
+            last_file(&[base, &fk, detach], Rule::AddConstraintScan),
+            reads("child")
+        );
+        // detach_partition_blocking does not change.
+        assert_eq!(
+            last_file(&[base, &fk, detach], Rule::DetachPartitionBlocking).len(),
+            1
+        );
+        // An enforced one still warns.
+        let fk = format!(
+            "{child} ALTER TABLE child ADD CONSTRAINT child_m_fk FOREIGN KEY (m_id) \
+             REFERENCES m (id);"
+        );
+        assert_eq!(
+            last_file(&[base, &fk, detach], Rule::AddConstraintScan),
+            reads("child")
+        );
+        // A partitioned table's NOT ENFORCED foreign key to m, or to m1.
+        let q = "CREATE TABLE q (id bigint, m_id bigint) PARTITION BY RANGE (id);
+                 CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (1000);";
+        for target in ["m", "m1"] {
+            let fk = format!(
+                "{q} ALTER TABLE q ADD CONSTRAINT q_m_fk FOREIGN KEY (m_id) \
+                 REFERENCES {target} (id) NOT ENFORCED;"
+            );
+            let found = last_file(&[base, &fk, detach], Rule::AddConstraintScan);
+            assert_eq!(found.len(), 1, "{target}: {found:?}");
+            assert!(found[0].contains("public.q"), "{target}: {found:?}");
+        }
+        // The partition m2's NOT ENFORCED foreign key to m (on a column of
+        // its own: by the partition key, PostgreSQL's check of m2 is
+        // excluded by m2's bound).
+        let fk = "ALTER TABLE m ADD COLUMN m_id bigint;
+                  ALTER TABLE m2 ADD CONSTRAINT m2_m_fk FOREIGN KEY (m_id) REFERENCES m (id) \
+                  NOT ENFORCED;";
+        assert_eq!(
+            last_file(&[base, fk, detach], Rule::AddConstraintScan),
+            reads("m2")
+        );
+        // A plain table's NOT ENFORCED foreign key to the partition is not
+        // read.
+        let fk = format!(
+            "{child} ALTER TABLE child ADD CONSTRAINT child_m1_fk FOREIGN KEY (m_id) \
+             REFERENCES m1 (id) NOT ENFORCED;"
+        );
+        assert_eq!(
+            last_file(&[base, &fk, detach], Rule::AddConstraintScan),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn set_not_null_scan_names_the_inheriting_tables_scanned() {
+        let pk = "ALTER TABLE p ADD PRIMARY KEY (a);";
+        // C: the child's column is scanned.
+        let base = "CREATE TABLE p (a int, b text); CREATE TABLE c (x int) INHERITS (p);";
+        let found = last_file(&[base, pk], Rule::SetNotNullScan);
+        assert_eq!(
+            found,
+            [
+                "ADD PRIMARY KEY sets NOT NULL on the tables inheriting from public.p, which scans \
+              every row of public.c under a lock"
+            ]
+        );
+        let all = lint(
+            &[
+                ("001.sql", base, MigrationLint::All),
+                ("002.sql", pk, MigrationLint::All),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        let help = only(&all, Rule::SetNotNullScan)[0].finding.help.clone();
+        assert_eq!(
+            help.as_deref(),
+            Some(
+                "make the columns NOT NULL on the inheriting tables first: on public.c, add \
+                 CHECK (a IS NOT NULL) NOT VALID, VALIDATE it, then SET NOT NULL"
+            )
+        );
+        // C2: ALTER CONSTRAINT … INHERIT.
+        let base2 =
+            "CREATE TABLE p (a int NOT NULL NO INHERIT); CREATE TABLE c (a int) INHERITS (p);";
+        let inherit = "ALTER TABLE p ALTER CONSTRAINT p_a_not_null INHERIT;";
+        assert_eq!(
+            last_file(&[base2, inherit], Rule::SetNotNullScan),
+            [
+                "ALTER CONSTRAINT … INHERIT sets NOT NULL on the tables inheriting from public.p, \
+              which scans every row of public.c under a lock"
+            ]
+        );
+        // C3: the grandchild too.
+        let grandchild = "CREATE TABLE g () INHERITS (c);";
+        assert_eq!(
+            last_file(&[base, grandchild, pk], Rule::SetNotNullScan),
+            [
+                "ADD PRIMARY KEY sets NOT NULL on the tables inheriting from public.p, which scans \
+              every row of public.c, public.g under a lock"
+            ]
+        );
+        // A child already NOT NULL, or proven by a validated CHECK, is not
+        // scanned; nor is a grandchild inheriting its NOT NULL.
+        let none = Vec::<String>::new();
+        let not_null =
+            "CREATE TABLE p (a int, b text); CREATE TABLE c (a int NOT NULL) INHERITS (p);";
+        assert_eq!(last_file(&[not_null, pk], Rule::SetNotNullScan), none);
+        assert_eq!(
+            last_file(&[not_null, grandchild, pk], Rule::SetNotNullScan),
+            none
+        );
+        let check = "ALTER TABLE c ADD CONSTRAINT c_a CHECK (a IS NOT NULL);";
+        assert_eq!(last_file(&[base, check, pk], Rule::SetNotNullScan), none);
+        for base in [
+            "CREATE TABLE p (a int NOT NULL NO INHERIT); CREATE TABLE c (a int NOT NULL) INHERITS (p);",
+            &format!("{base2} {check}"),
+        ] {
+            assert_eq!(
+                last_file(&[base, inherit], Rule::SetNotNullScan),
+                none,
+                "{base}"
+            );
+        }
     }
 }
