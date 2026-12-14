@@ -17,7 +17,7 @@ mod attach_scan;
 mod float;
 mod numeric;
 mod read;
-pub(crate) use attach_scan::attach_scans;
+pub(crate) use attach_scan::{attach_scans, default_partition_scans};
 pub(crate) use numeric::NumericKey;
 use read::Reading;
 
