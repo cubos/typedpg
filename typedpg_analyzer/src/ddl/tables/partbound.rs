@@ -742,6 +742,11 @@ fn bound_value(
             err.raw(None).finalize_implicit().to_string(),
         ));
     }
+    // evaluate_expr folds a cast of NULL (`NULL::int`) to a NULL constant:
+    // the bound is NULL, as a bare `NULL` is.
+    if v.is_some_and(is_null_cast) {
+        return Ok(None);
+    }
     let datum = v.as_ref().map_or(Datum::Opaque, |v| {
         normalize(interp, v, key, interp.timezone_utc.get())
     });
@@ -775,6 +780,19 @@ fn bound_value(
         )));
     }
     Ok(Some(datum))
+}
+
+/// A `NULL` constant under one or more casts (`NULL::int`,
+/// `CAST(NULL AS text)::varchar`): every cast of NULL is NULL.
+fn is_null_cast(v: &ast::Node) -> bool {
+    match v {
+        ast::Node::TypeCast(tc) => match tc.arg.as_ref() {
+            Some(ast::Node::AConst(c)) => c.isnull,
+            Some(inner) => is_null_cast(inner),
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 // Built-in type OIDs beyond `pg_catalog::oid` (fixed by PG's `pg_type.dat`).
