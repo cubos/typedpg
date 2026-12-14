@@ -93,6 +93,7 @@ pub fn lint_migrations(
         findings: Vec::new(),
         created_indexes: HashMap::new(),
         created_constraints: HashMap::new(),
+        created_domain_constraints: HashMap::new(),
         column_creators: HashMap::new(),
         before_oid: 0,
         before_routines: HashSet::new(),
@@ -167,6 +168,8 @@ struct Creator {
 /// it.
 enum CreatedObject {
     Constraint(PgConstraintOid),
+    /// A domain's constraint, by its `pg_constraint.oid`.
+    DomainConstraint(u32),
     Index(PgClassOid),
     Column(PgClassOid, i16),
     /// A table: the statement that created it.
@@ -199,6 +202,7 @@ struct MigrationLinter<'a> {
     findings: Vec<MigrationFinding>,
     created_indexes: HashMap<PgClassOid, Creator>,
     created_constraints: HashMap<PgConstraintOid, Creator>,
+    created_domain_constraints: HashMap<u32, Creator>,
     /// For each column of a table, the last statement that gave it its
     /// current type: `CREATE TABLE`, `ADD COLUMN` or `ALTER COLUMN TYPE`.
     column_creators: HashMap<(PgClassOid, i16), Creator>,
@@ -2664,6 +2668,7 @@ impl MigrationLinter<'_> {
         {
             let creator = match object {
                 CreatedObject::Constraint(oid) => self.created_constraints.get(&oid),
+                CreatedObject::DomainConstraint(oid) => self.created_domain_constraints.get(&oid),
                 CreatedObject::Index(oid) => self.created_indexes.get(&oid),
                 CreatedObject::Column(relid, attnum) => self.column_creators.get(&(relid, attnum)),
                 CreatedObject::Relation(relid) => self.created_relations.get(&relid),
@@ -3093,7 +3098,10 @@ impl MigrationLinter<'_> {
     /// row counts — a partition's or child's clone is validated with its
     /// parent — and a `NOT ENFORCED` one is never validated, so it is
     /// not reported. Deferrable constraints are a deliberate design (they
-    /// hold at COMMIT), not reported.
+    /// hold at COMMIT), not reported. A domain's `NOT VALID` CHECK is, after
+    /// the tables': its validation locks every table using the domain
+    /// against writes (see [`Self::domain_validating`]), so the help offers
+    /// a CHECK on each column too.
     fn unvalidated_constraint(&self, catalog: &PgCatalog) -> Vec<SchemaFinding> {
         let mut constraints: Vec<_> = catalog
             .iter_constraints()
@@ -3141,6 +3149,38 @@ impl MigrationLinter<'_> {
                     "in a new migration: {validate} VALIDATE CONSTRAINT takes a SHARE \
                      UPDATE EXCLUSIVE lock, which doesn't block reads or writes"
                 )),
+            });
+        }
+        for (domain, oid, name) in catalog.lint_unvalidated_domain_constraints() {
+            let Some(row) = catalog.type_row(domain) else {
+                continue;
+            };
+            let Some(schema) = catalog.namespace_name(row.typnamespace) else {
+                continue;
+            };
+            if schema == "information_schema" || schema.starts_with("pg_") {
+                continue;
+            }
+            let domain = QualifiedName::new(schema, &row.typname).to_string();
+            let name = quote_identifier(name);
+            let help = format!(
+                "ALTER DOMAIN {domain} VALIDATE CONSTRAINT {name}; checks every column of the \
+                 domain under a SHARE lock, blocking writes to their tables: run it while they \
+                 are small, or put the CHECK on each column instead (NOT VALID, then VALIDATE \
+                 CONSTRAINT in a later migration)"
+            );
+            out.push(SchemaFinding {
+                object: CreatedObject::DomainConstraint(oid),
+                raw: RawFinding {
+                    span: 0..0,
+                    message: format!(
+                        "constraint {name} on domain {domain} is NOT VALID: typedpg \
+                         doesn't rely on it until it is validated"
+                    ),
+                    help: Some(help.clone()),
+                    fix: Vec::new(),
+                },
+                help_in_new_migration: Some(format!("in a new migration: {help}")),
             });
         }
         out
@@ -3578,6 +3618,18 @@ impl MigrationObserver for MigrationLinter<'_> {
                     suppressed: self.current_suppressed.clone(),
                 },
             );
+        }
+        for (_, oid, _) in catalog.lint_unvalidated_domain_constraints() {
+            if oid >= self.before_oid {
+                self.created_domain_constraints.insert(
+                    oid,
+                    Creator {
+                        file: self.current,
+                        span: self.current_span.clone(),
+                        suppressed: self.current_suppressed.clone(),
+                    },
+                );
+            }
         }
         if self.files[self.current].lint == MigrationLint::All {
             self.attach_index_builds(catalog, statement);
@@ -8764,6 +8816,79 @@ mod tests {
                 "CREATE TABLE t (id integer PRIMARY KEY, x integer);\n-- typedpg-lint: allow(unvalidated_constraint)\nALTER TABLE t ADD CONSTRAINT t_x CHECK (x IS NOT NULL) NOT VALID;",
                 MigrationLint::All,
             )],
+            true,
+            &LintOptions::default(),
+        );
+        assert!(
+            only(&findings, Rule::UnvalidatedConstraint).is_empty(),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn unvalidated_constraint_reports_a_domain_constraint_left_not_valid() {
+        let text = "CREATE DOMAIN dnn AS text;
+                    CREATE TABLE t (x dnn, PRIMARY KEY (x));
+                    ALTER DOMAIN dnn ADD CONSTRAINT dc CHECK (VALUE IS NOT NULL) NOT VALID;
+                    CREATE TABLE t2 (x int, y int);
+                    ALTER TABLE t2 ADD CONSTRAINT c CHECK (x > 0) NOT VALID;";
+        let findings = lint(
+            &[("001_all.sql", text, MigrationLint::All)],
+            true,
+            &LintOptions::default(),
+        );
+        let found = only(&findings, Rule::UnvalidatedConstraint);
+        let spans: Vec<&str> = found
+            .iter()
+            .map(|f| &text[f.finding.span.clone()])
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                "ALTER DOMAIN dnn ADD CONSTRAINT dc CHECK (VALUE IS NOT NULL) NOT VALID",
+                "ALTER TABLE t2 ADD CONSTRAINT c CHECK (x > 0) NOT VALID",
+            ],
+            "{findings:?}"
+        );
+        assert_eq!(
+            found[0].finding.message,
+            "constraint dc on domain public.dnn is NOT VALID: typedpg doesn't rely on it \
+             until it is validated"
+        );
+        assert_eq!(
+            found[0].finding.help.as_deref(),
+            Some(
+                "ALTER DOMAIN public.dnn VALIDATE CONSTRAINT dc; checks every column of the \
+                 domain under a SHARE lock, blocking writes to their tables: run it while they \
+                 are small, or put the CHECK on each column instead (NOT VALID, then VALIDATE \
+                 CONSTRAINT in a later migration)"
+            )
+        );
+    }
+
+    #[test]
+    fn unvalidated_constraint_ignores_validated_domain_constraints() {
+        let findings = lint(
+            &[
+                (
+                    "001_add.sql",
+                    "CREATE DOMAIN checked AS int CHECK (VALUE > 0);
+                     CREATE DOMAIN required AS int NOT NULL;
+                     CREATE DOMAIN added AS int;
+                     ALTER DOMAIN added ADD CONSTRAINT added_positive CHECK (VALUE > 0);
+                     CREATE DOMAIN later AS int;
+                     ALTER DOMAIN later ADD CONSTRAINT later_positive CHECK (VALUE > 0) NOT VALID;
+                     CREATE DOMAIN allowed AS int;
+                     -- typedpg-lint: allow(unvalidated_constraint)
+                     ALTER DOMAIN allowed ADD CONSTRAINT allowed_positive CHECK (VALUE > 0) NOT VALID;",
+                    MigrationLint::All,
+                ),
+                (
+                    "002_validate.sql",
+                    "ALTER DOMAIN later VALIDATE CONSTRAINT later_positive;",
+                    MigrationLint::All,
+                ),
+            ],
             true,
             &LintOptions::default(),
         );
