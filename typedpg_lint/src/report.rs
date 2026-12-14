@@ -61,6 +61,52 @@ pub struct Entry {
     /// Where it ends (exclusive).
     pub end: Position,
     pub finding: Finding,
+    /// The crate and the database it belongs to: `None` outside a
+    /// workspace run (`cargo typedpg lint --workspace` / `--package`) and in
+    /// the TypeScript CLI.
+    pub origin: Option<Origin>,
+}
+
+/// Where a finding or a failure comes from in a workspace run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// The crate it belongs to: a query's finding or a crate's failure. A
+    /// migration's finding and a database's failure have none; a
+    /// `deployed_query_breakage` finding is reported once per crate whose
+    /// deployed query breaks.
+    pub krate: Option<String>,
+    /// The database, named by its migrations directory relative to the
+    /// workspace root; `None` for a failure no database is part of.
+    pub database: Option<String>,
+    /// The severity a finding fails the run at: its crate's `fail_on`, or
+    /// its database's for a migration's finding. `None`: the run's.
+    pub fail_on: Option<Severity>,
+}
+
+impl Origin {
+    /// The origin of something of crate `name` in `database`.
+    pub fn of_crate(name: &str, database: Option<String>) -> Origin {
+        Origin {
+            krate: Some(name.to_owned()),
+            database,
+            fail_on: None,
+        }
+    }
+
+    /// The origin of something of `database` itself (a migration).
+    pub fn of_database(database: &str) -> Origin {
+        Origin {
+            krate: None,
+            database: Some(database.to_owned()),
+            fail_on: None,
+        }
+    }
+
+    /// The same origin, failing the run at `fail_on`.
+    pub fn failing_on(mut self, fail_on: Severity) -> Origin {
+        self.fail_on = Some(fail_on);
+        self
+    }
 }
 
 /// An analysis or migration error: the run failed before it could report
@@ -71,6 +117,8 @@ pub struct Failure {
     /// The position of the error, when it has one.
     pub start: Option<Position>,
     pub message: String,
+    /// The crate and the database it belongs to, in a workspace run.
+    pub origin: Option<Origin>,
 }
 
 impl Failure {
@@ -115,6 +163,38 @@ pub struct Report {
     /// The configuration could not be read: [`Self::failures`] holds the
     /// error, nothing was checked, and the run fails.
     pub config_error: bool,
+    /// What a workspace run (`--workspace` / `--package`) linted. Only then
+    /// do the findings and failures carry their crate and database, and the
+    /// summary count databases and crates.
+    pub workspace: Option<WorkspaceSummary>,
+}
+
+/// The counts of a workspace run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceSummary {
+    /// How many distinct databases were built.
+    pub databases: usize,
+    /// How many crates were linted.
+    pub crates: usize,
+    /// How many workspace members were skipped for having no typedpg
+    /// configuration.
+    pub skipped: usize,
+    /// Each database whose migrations did not build, with the crates that
+    /// use it (their queries were not checked against it).
+    pub failed_databases: Vec<(String, Vec<String>)>,
+}
+
+/// The order a workspace run groups findings and failures in: by database
+/// (those of no database last), then by crate (the database's own first).
+fn group_key(origin: Option<&Origin>) -> (bool, &str, &str) {
+    match origin {
+        None => (true, "", ""),
+        Some(origin) => (
+            origin.database.is_none(),
+            origin.database.as_deref().unwrap_or(""),
+            origin.krate.as_deref().unwrap_or(""),
+        ),
+    }
 }
 
 impl Report {
@@ -137,8 +217,18 @@ impl Report {
     /// position come in whatever order the rules produced them, which isn't
     /// stable from run to run.
     pub fn sort(&mut self) {
+        // A workspace run groups them by database, then by crate.
+        let grouped = self.workspace.is_some();
+        fn group(grouped: bool, origin: &Option<Origin>) -> (bool, &str, &str) {
+            if grouped {
+                group_key(origin.as_ref())
+            } else {
+                (false, "", "")
+            }
+        }
         self.entries.sort_by(|a, b| {
             (
+                group(grouped, &a.origin),
                 a.path.as_str(),
                 a.start,
                 a.finding.rule,
@@ -147,6 +237,7 @@ impl Report {
                 &a.finding.help,
             )
                 .cmp(&(
+                    group(grouped, &b.origin),
                     b.path.as_str(),
                     b.start,
                     b.finding.rule,
@@ -155,19 +246,23 @@ impl Report {
                     &b.finding.help,
                 ))
         });
-        self.failures
-            .sort_by(|a, b| (&a.path, a.start, &a.message).cmp(&(&b.path, b.start, &b.message)));
+        self.failures.sort_by(|a, b| {
+            (group(grouped, &a.origin), &a.path, a.start, &a.message).cmp(&(
+                group(grouped, &b.origin),
+                &b.path,
+                b.start,
+                &b.message,
+            ))
+        });
     }
 
     /// Whether the run fails: any analysis or migration failure does, and
-    /// so does any finding at or above the configured `fail_on` severity.
+    /// so does any finding at or above the configured `fail_on` severity —
+    /// in a workspace run, its crate's (or its database's).
     pub fn fails(&self, options: &LintOptions) -> bool {
         self.config_error
             || !self.failures.is_empty()
-            || self
-                .entries
-                .iter()
-                .any(|entry| entry.finding.severity >= options.fail_on())
+            || self.entries.iter().any(|entry| entry_fails(entry, options))
     }
 
     /// How many findings each category has, in [`Category::ALL`]'s order,
@@ -258,18 +353,44 @@ impl Report {
                 counts.join(", ")
             }
         );
-        out.push_str(&format!(
-            "\n  checked {} and {}",
-            plural(self.queries, "query", "queries"),
-            plural(self.migrations, "migration", "migrations"),
-        ));
-        if let Some(reference) = &self.previous_deployment {
-            out.push_str(&format!(
-                " ({} unchanged from {reference}: statement rules skipped)",
+        let unchanged = self.previous_deployment.as_ref().map(|reference| {
+            format!(
+                "{} unchanged from {reference}: statement rules skipped",
                 self.migrations_unchanged
-            ));
+            )
+        });
+        match &self.workspace {
+            None => {
+                out.push_str(&format!(
+                    "\n  checked {} and {}",
+                    plural(self.queries, "query", "queries"),
+                    plural(self.migrations, "migration", "migrations"),
+                ));
+                if let Some(unchanged) = &unchanged {
+                    out.push_str(&format!(" ({unchanged})"));
+                }
+            }
+            Some(workspace) => {
+                let mut migrations = plural(self.migrations, "migration", "migrations");
+                if let Some(unchanged) = &unchanged {
+                    migrations.push_str(&format!(", {unchanged}"));
+                }
+                out.push_str(&format!(
+                    "\n  linted {} ({migrations}) and {}",
+                    plural(workspace.databases, "database", "databases"),
+                    plural(workspace.crates, "crate", "crates"),
+                ));
+            }
         }
         out.push_str(&format!(" in {}", format_duration(self.elapsed)));
+        if let Some(workspace) = &self.workspace
+            && workspace.skipped > 0
+        {
+            out.push_str(&format!(
+                "\n  skipped {} without typedpg configuration",
+                plural(workspace.skipped, "crate", "crates")
+            ));
+        }
         let categories = self.category_counts();
         if !categories.is_empty() {
             out.push_str(&format!(
@@ -281,7 +402,7 @@ impl Report {
                     .join(", ")
             ));
         }
-        if self.schemas.len() == 1 {
+        if self.schemas.len() == 1 && self.workspace.is_none() {
             out.push_str(&format!(
                 "\n  schema: {}",
                 schema_counts(&self.schemas[0].1)
@@ -291,6 +412,23 @@ impl Report {
                 out.push_str(&format!(
                     "\n  schema ({database}): {}",
                     schema_counts(counts)
+                ));
+            }
+        }
+        if let Some(workspace) = &self.workspace {
+            for (database, crates) in &workspace.failed_databases {
+                out.push_str(&format!(
+                    "\n  {} database {database} did not build: {} not checked against it",
+                    paint("1;31", "✖", colors),
+                    if crates.is_empty() {
+                        "no crate was".to_owned()
+                    } else {
+                        format!(
+                            "the queries of {} {} were",
+                            if crates.len() == 1 { "crate" } else { "crates" },
+                            crates.join(", ")
+                        )
+                    }
                 ));
             }
         }
@@ -305,19 +443,27 @@ impl Report {
                 },
             ));
         }
-        let failing = self
+        let failing: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|entry| entry.finding.severity >= options.fail_on())
-            .count();
+            .filter(|entry| entry_fails(entry, options))
+            .collect();
         if self.fails(options) {
-            let reason = if failing > 0 {
+            let reason = if !failing.is_empty() {
+                let fail_on = entry_fail_on(failing[0], options);
+                let threshold = if failing
+                    .iter()
+                    .all(|entry| entry_fail_on(entry, options) == fail_on)
+                {
+                    format!("fail_on ({fail_on})")
+                } else {
+                    "their crate's fail_on".to_owned()
+                };
                 format!(
-                    "{} at or above fail_on ({})",
+                    "{} at or above {threshold}",
                     // Every severity at or above it counts: with `warning`,
                     // the errors too.
-                    plural(failing, "finding", "findings"),
-                    options.fail_on(),
+                    plural(failing.len(), "finding", "findings"),
                 )
             } else {
                 plural(self.failures.len(), "analysis error", "analysis errors")
@@ -333,6 +479,9 @@ impl Report {
     }
 
     fn human(&self, colors: bool) -> String {
+        if self.workspace.is_some() {
+            return self.human_grouped(colors);
+        }
         let mut blocks: Vec<String> = self
             .failures
             .iter()
@@ -344,6 +493,66 @@ impl Report {
                 .map(|entry| human_entry(entry, &self.sources, colors)),
         );
         blocks.join("\n\n")
+    }
+
+    /// The human document of a workspace run: the failures and findings of
+    /// each database under its heading, then those of each crate under its
+    /// own.
+    fn human_grouped(&self, colors: bool) -> String {
+        let mut keys: Vec<(bool, &str, &str)> = self
+            .failures
+            .iter()
+            .map(|failure| group_key(failure.origin.as_ref()))
+            .chain(
+                self.entries
+                    .iter()
+                    .map(|entry| group_key(entry.origin.as_ref())),
+            )
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let mut blocks = Vec::new();
+        let mut database: Option<(bool, &str)> = None;
+        for key in keys {
+            let (no_database, name, krate) = key;
+            if database != Some((no_database, name)) {
+                database = Some((no_database, name));
+                if !no_database {
+                    blocks.push(paint("1", format!("━━ database {name}"), colors));
+                }
+            }
+            if !krate.is_empty() {
+                blocks.push(paint("1", format!("── crate {krate}"), colors));
+            }
+            blocks.extend(
+                self.failures
+                    .iter()
+                    .filter(|failure| group_key(failure.origin.as_ref()) == key)
+                    .map(|failure| human_failure(failure, &self.sources, colors)),
+            );
+            blocks.extend(
+                self.entries
+                    .iter()
+                    .filter(|entry| group_key(entry.origin.as_ref()) == key)
+                    .map(|entry| human_entry(entry, &self.sources, colors)),
+            );
+        }
+        blocks.join("\n\n")
+    }
+
+    /// The `crate` and `database` of a JSON finding or failure, or SARIF
+    /// result: set in a workspace run only.
+    fn origin_fields(
+        &self,
+        origin: Option<&Origin>,
+    ) -> (Option<Option<String>>, Option<Option<String>>) {
+        if self.workspace.is_none() {
+            return (None, None);
+        }
+        match origin {
+            Some(origin) => (Some(origin.krate.clone()), Some(origin.database.clone())),
+            None => (Some(None), Some(None)),
+        }
     }
 
     fn json(&self) -> String {
@@ -365,6 +574,8 @@ impl Report {
                 severity: entry.finding.severity.name(),
                 message: &entry.finding.message,
                 help: entry.finding.help.as_deref(),
+                krate: self.origin_fields(entry.origin.as_ref()).0,
+                database: self.origin_fields(entry.origin.as_ref()).1,
             })
             .collect();
         let failures: Vec<JsonFailure<'_>> = self
@@ -375,6 +586,8 @@ impl Report {
                 line: failure.start.map(|position| position.line),
                 column: failure.start.map(|position| position.column),
                 message: &failure.message,
+                krate: self.origin_fields(failure.origin.as_ref()).0,
+                database: self.origin_fields(failure.origin.as_ref()).1,
             })
             .collect();
         let count = |severity| {
@@ -400,6 +613,15 @@ impl Report {
                 migrations_unchanged: self.migrations_unchanged,
                 failures: self.failures.len(),
                 schema,
+                databases: self.workspace.as_ref().map(|w| w.databases),
+                crates: self.workspace.as_ref().map(|w| w.crates),
+                skipped_crates: self.workspace.as_ref().map(|w| w.skipped),
+                failed_databases: self.workspace.as_ref().map(|w| {
+                    w.failed_databases
+                        .iter()
+                        .map(|(name, crates)| (name.as_str(), crates))
+                        .collect()
+                }),
             },
         };
         serde_json::to_string_pretty(&document).expect("the report serializes")
@@ -440,7 +662,7 @@ impl Report {
                 message.push('\n');
                 message.push_str(help);
             }
-            results.push(serde_json::json!({
+            let mut result = serde_json::json!({
                 "ruleId": entry.finding.rule.name(),
                 "level": sarif_level(entry.finding.severity),
                 "message": { "text": message },
@@ -448,7 +670,9 @@ impl Report {
                     &entry.path,
                     Some(entries_region(entry)),
                 )],
-            }));
+            });
+            self.sarif_properties(&mut result, entry.origin.as_ref());
+            results.push(result);
         }
         for failure in &self.failures {
             let region = failure.start.map(|start| {
@@ -457,12 +681,14 @@ impl Report {
                     "startColumn": start.column,
                 })
             });
-            results.push(serde_json::json!({
+            let mut result = serde_json::json!({
                 "ruleId": ANALYSIS_ERROR,
                 "level": "error",
                 "message": { "text": failure.message },
                 "locations": [location(&failure.path, region)],
-            }));
+            });
+            self.sarif_properties(&mut result, failure.origin.as_ref());
+            results.push(result);
         }
 
         let document = serde_json::json!({
@@ -484,6 +710,31 @@ impl Report {
         });
         serde_json::to_string_pretty(&document).expect("the report serializes")
     }
+}
+
+impl Report {
+    /// A workspace run's `crate` and `database`, in a SARIF result's
+    /// `properties`.
+    fn sarif_properties(&self, result: &mut serde_json::Value, origin: Option<&Origin>) {
+        if let (Some(krate), Some(database)) = self.origin_fields(origin) {
+            result["properties"] = serde_json::json!({ "crate": krate, "database": database });
+        }
+    }
+}
+
+/// The severity `entry` fails the run at: its own (a workspace run's crate
+/// or database), else the run's.
+fn entry_fail_on(entry: &Entry, options: &LintOptions) -> Severity {
+    entry
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.fail_on)
+        .unwrap_or_else(|| options.fail_on())
+}
+
+/// Whether `entry` reaches the severity it fails the run at.
+fn entry_fails(entry: &Entry, options: &LintOptions) -> bool {
+    entry.finding.severity >= entry_fail_on(entry, options)
 }
 
 const ANALYSIS_ERROR: &str = "analysis_error";
@@ -916,6 +1167,12 @@ struct JsonFinding<'a> {
     severity: &'static str,
     message: &'a str,
     help: Option<&'a str>,
+    /// A workspace run's crate: a name, or `null` for a migration's.
+    #[serde(rename = "crate", skip_serializing_if = "Option::is_none")]
+    krate: Option<Option<String>>,
+    /// A workspace run's database, by its migrations directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -924,6 +1181,10 @@ struct JsonFailure<'a> {
     line: Option<u32>,
     column: Option<u32>,
     message: &'a str,
+    #[serde(rename = "crate", skip_serializing_if = "Option::is_none")]
+    krate: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -937,6 +1198,16 @@ struct JsonSummary<'a> {
     migrations_unchanged: usize,
     failures: usize,
     schema: BTreeMap<&'a str, &'a UserObjectCounts>,
+    /// A workspace run's counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    databases: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crates: Option<usize>,
+    #[serde(rename = "skippedCrates", skip_serializing_if = "Option::is_none")]
+    skipped_crates: Option<usize>,
+    /// Each database that did not build, with the crates using it.
+    #[serde(rename = "failedDatabases", skip_serializing_if = "Option::is_none")]
+    failed_databases: Option<BTreeMap<&'a str, &'a Vec<String>>>,
 }
 
 #[cfg(test)]
@@ -964,6 +1235,7 @@ mod tests {
                 column: column + 1,
             },
             finding,
+            origin: None,
         }
     }
 
@@ -1069,6 +1341,7 @@ mod tests {
                 path: "src/b.rs".to_owned(),
                 start: None,
                 message: "boom".to_owned(),
+                origin: None,
             }],
             queries: 2,
             migrations: 3,
@@ -1162,11 +1435,13 @@ mod tests {
                     path: "src/c.rs".to_owned(),
                     start: Some(Position { line: 7, column: 8 }),
                     message: "analysis failed".to_owned(),
+                    origin: None,
                 },
                 Failure {
                     path: "migrations".to_owned(),
                     start: None,
                     message: "migration failed".to_owned(),
+                    origin: None,
                 },
             ],
             queries: 2,
@@ -1258,6 +1533,7 @@ mod tests {
                 path: "src/a.rs".to_owned(),
                 start: Some(Position { line: 1, column: 2 }),
                 message: "boom".to_owned(),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1279,6 +1555,7 @@ mod tests {
             path: "migrations".to_owned(),
             start: None,
             message: "boom".to_owned(),
+            origin: None,
         };
         assert_eq!(failure.render(), "migrations: error: boom");
     }
@@ -1293,6 +1570,7 @@ mod tests {
                     column: 25,
                 }),
                 message: "column \"nmae\" does not exist\n  ╭────\n1 │ SELECT id, nmae FROM users\n  ·            ──┬─\n  ·              ╰─ column does not exist\n  ╰────\n  help: Perhaps you meant \"users.name\".".to_owned(),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1314,6 +1592,7 @@ mod tests {
                 path: "migrations".to_owned(),
                 start: None,
                 message: "migration failed\n  help: fix it".to_owned(),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1350,6 +1629,7 @@ mod tests {
                         "use CREATE INDEX CONCURRENTLY, in a migration whose first line is -- no-transaction",
                     ),
                 ),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1372,6 +1652,7 @@ mod tests {
                 start: Position { line: 1, column: 1 },
                 end: Position { line: 1, column: 2 },
                 finding: finding(Rule::NullComparison, Severity::Error, "bad", Some("fix it")),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1392,6 +1673,7 @@ mod tests {
                     start: Position { line, column: 1 },
                     end: Position { line, column: 2 },
                     finding: finding(Rule::NullComparison, Severity::Error, "bad", None),
+                    origin: None,
                 }],
                 ..Report::default()
             };
@@ -1430,6 +1712,7 @@ mod tests {
                     "two lines",
                     None,
                 ),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1450,6 +1733,7 @@ mod tests {
                     "many lines",
                     None,
                 ),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1468,6 +1752,7 @@ mod tests {
                 start: Position { line: 1, column: 2 },
                 end: Position { line: 1, column: 3 },
                 finding: finding(Rule::NullComparison, Severity::Error, "tab", None),
+                origin: None,
             }],
             ..Report::default()
         };
@@ -1545,6 +1830,7 @@ mod tests {
                 path: "src/a.rs".to_owned(),
                 start: None,
                 message: "boom".to_owned(),
+                origin: None,
             }],
             queries: 1,
             schemas: vec![
@@ -1583,6 +1869,7 @@ mod tests {
                 path: "Cargo.toml".to_owned(),
                 start: None,
                 message: "unknown key `bogus`".to_owned(),
+                origin: None,
             }],
             config_error: true,
             ..Report::default()
@@ -1614,5 +1901,113 @@ mod tests {
             report.summary(),
             "typedpg lint: no findings\n  checked 1 query and 1 migration in 1.00s\n  schema: empty\n  ✔ passed"
         );
+    }
+
+    /// A workspace run's report: a migration finding of a database, a query
+    /// finding of a crate, a failure of each.
+    fn workspace_report() -> Report {
+        let mut migration = entry(
+            "db/migrations/0002.sql",
+            1,
+            1,
+            finding(Rule::CreateIndexBlocking, Severity::Warning, "blocks", None),
+        );
+        migration.origin = Some(Origin::of_database("db/migrations").failing_on(Severity::Error));
+        let mut query = entry(
+            "crates/a/src/lib.rs",
+            4,
+            1,
+            finding(Rule::NullComparison, Severity::Warning, "null", None),
+        );
+        query.origin = Some(
+            Origin::of_crate("a", Some("db/migrations".to_owned())).failing_on(Severity::Warning),
+        );
+        Report {
+            entries: vec![query, migration],
+            failures: vec![
+                Failure {
+                    path: "crates/b/Cargo.toml".to_owned(),
+                    start: None,
+                    message: "bad".to_owned(),
+                    origin: Some(Origin::of_crate("b", None)),
+                },
+                Failure {
+                    path: "other/migrations".to_owned(),
+                    start: None,
+                    message: "does not apply".to_owned(),
+                    origin: Some(Origin::of_database("other/migrations")),
+                },
+            ],
+            queries: 3,
+            migrations: 412,
+            schemas: vec![("db/migrations".to_owned(), UserObjectCounts::default())],
+            elapsed: Duration::from_millis(21000),
+            workspace: Some(WorkspaceSummary {
+                databases: 2,
+                crates: 26,
+                skipped: 3,
+                failed_databases: vec![(
+                    "other/migrations".to_owned(),
+                    vec!["c".to_owned(), "d".to_owned()],
+                )],
+            }),
+            ..Report::default()
+        }
+    }
+
+    #[test]
+    fn a_workspace_summary_counts_databases_crates_and_skipped_members() {
+        let mut report = workspace_report();
+        report.sort();
+        assert_eq!(
+            report.summary(),
+            "typedpg lint: 2 warnings\n  linted 2 databases (412 migrations) and 26 crates in \
+             21.00s\n  skipped 3 crates without typedpg configuration\n  by \
+             category: correctness 1, locking 1\n  schema (db/migrations): empty\n  ✖ database \
+             other/migrations did not build: the queries of crates c, d were not checked against \
+             it\n  ✖ 2 queries don't compile — the build would fail\n  ✖ failed: 1 finding at \
+             or above fail_on (warning)"
+        );
+        // Each finding is judged by its own fail_on.
+        report.failures.clear();
+        assert!(report.fails(&LintOptions::default()));
+        report
+            .entries
+            .retain(|entry| entry.finding.rule == Rule::CreateIndexBlocking);
+        assert!(!report.fails(&LintOptions::default()));
+    }
+
+    #[test]
+    fn a_workspace_json_and_sarif_carry_the_crate_and_the_database() {
+        let mut report = workspace_report();
+        report.sort();
+        let json: serde_json::Value = serde_json::from_str(&report.render(Format::Json)).unwrap();
+        // Grouped by database, the database's own first.
+        assert_eq!(json["findings"][0]["path"], "db/migrations/0002.sql");
+        assert_eq!(json["findings"][0]["crate"], serde_json::Value::Null);
+        assert_eq!(json["findings"][0]["database"], "db/migrations");
+        assert_eq!(json["findings"][1]["crate"], "a");
+        assert_eq!(json["failures"][1]["crate"], "b");
+        assert_eq!(json["failures"][1]["database"], serde_json::Value::Null);
+        assert_eq!(json["summary"]["databases"], 2);
+        assert_eq!(json["summary"]["crates"], 26);
+        assert_eq!(json["summary"]["skippedCrates"], 3);
+        assert_eq!(
+            json["summary"]["failedDatabases"],
+            serde_json::json!({ "other/migrations": ["c", "d"] })
+        );
+        let sarif: serde_json::Value = serde_json::from_str(&report.render(Format::Sarif)).unwrap();
+        assert_eq!(
+            sarif["runs"][0]["results"][1]["properties"],
+            serde_json::json!({ "crate": "a", "database": "db/migrations" })
+        );
+
+        // Outside a workspace run, neither document has them.
+        report.workspace = None;
+        let json: serde_json::Value = serde_json::from_str(&report.render(Format::Json)).unwrap();
+        assert!(json["findings"][0].get("crate").is_none());
+        assert!(json["summary"].get("databases").is_none());
+        let sarif: serde_json::Value = serde_json::from_str(&report.render(Format::Sarif)).unwrap();
+        assert!(sarif["runs"][0]["results"][0].get("properties").is_none());
     }
 }

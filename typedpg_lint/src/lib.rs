@@ -919,6 +919,47 @@ impl LintOptions {
     }
 }
 
+/// The configurable rules the migrations' lint ([`lint_migrations`]) and
+/// [`deployed_query_breakage`] read: their levels are all of a
+/// configuration that changes a migration's findings, with `fail_on`.
+pub const MIGRATION_RULES: [Rule; 24] = [
+    Rule::CreateIndexBlocking,
+    Rule::AddConstraintScan,
+    Rule::SetNotNullScan,
+    Rule::AlterTableRewrite,
+    Rule::LockWithoutTimeout,
+    Rule::DropIndexBlocking,
+    Rule::RebuildBlocking,
+    Rule::DetachPartitionBlocking,
+    Rule::ValidateConstraintBlocking,
+    Rule::AttachPartitionScan,
+    Rule::FkWithoutIndex,
+    Rule::RedundantIndex,
+    Rule::FkTypeMismatch,
+    Rule::UnvalidatedConstraint,
+    Rule::TableWithoutPrimaryKey,
+    Rule::PolicyWithoutRls,
+    Rule::RlsWithoutPolicy,
+    Rule::SecurityDefinerWithoutSearchPath,
+    Rule::PreferTimestamptz,
+    Rule::PreferIdentity,
+    Rule::PreferText,
+    Rule::PreferBigintPk,
+    Rule::PreferJsonb,
+    Rule::DeployedQueryBreakage,
+];
+
+impl LintOptions {
+    /// The levels of [`MIGRATION_RULES`]: two options with the same ones and
+    /// the same [`Self::fail_on`] lint migrations alike.
+    pub fn migration_levels(&self) -> Vec<(Rule, Option<Severity>)> {
+        MIGRATION_RULES
+            .iter()
+            .map(|rule| (*rule, self.level(*rule)))
+            .collect()
+    }
+}
+
 fn severity(severity: typedpg_core::config::LintSeverity) -> Severity {
     match severity {
         typedpg_core::config::LintSeverity::Info => Severity::Info,
@@ -2265,6 +2306,7 @@ mod tests {
                 column: 36,
             },
             finding,
+            origin: None,
         };
         let report = report::Report {
             entries: vec![entry(finding), entry(warning), entry(info)],
@@ -3886,6 +3928,30 @@ mod tests {
             relations_named(&view, "t"),
             vec![Some(relid(&catalog, "public", "t"))]
         );
+    }
+}
+
+#[cfg(test)]
+mod migration_rules {
+    use super::*;
+
+    /// Every rule the migrations' lint and `deployed_query_breakage` name
+    /// is in [`MIGRATION_RULES`]: a rule missing there would let two crates
+    /// that lint migrations differently share a database.
+    #[test]
+    fn list_every_rule_the_migration_lint_reads() {
+        let sources = [include_str!("migrations.rs"), include_str!("deployed.rs")];
+        for rule in Rule::ALL {
+            let named = format!("Rule::{rule:?}");
+            let read = sources.iter().any(|source| {
+                source.match_indices(&named).any(|(at, _)| {
+                    !source[at + named.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+                })
+            });
+            if read {
+                assert!(MIGRATION_RULES.contains(&rule), "{rule:?} is missing");
+            }
+        }
     }
 }
 
