@@ -160,6 +160,66 @@ impl NumericKey {
         Some(rounded)
     }
 
+    /// numeric_uminus.
+    pub(crate) fn negated(self) -> NumericKey {
+        match self {
+            NumericKey::NegInfinity => NumericKey::Infinity,
+            NumericKey::Infinity => NumericKey::NegInfinity,
+            NumericKey::NaN => NumericKey::NaN,
+            NumericKey::Finite {
+                negative,
+                digits,
+                exp,
+            } => Self::finite(!negative && !digits.is_empty(), digits, exp),
+        }
+    }
+
+    /// numeric_abs.
+    pub(crate) fn abs(self) -> NumericKey {
+        match self {
+            NumericKey::NegInfinity => NumericKey::Infinity,
+            NumericKey::Finite { digits, exp, .. } => Self::finite(false, digits, exp),
+            other => other,
+        }
+    }
+
+    /// numeric_int8's rounding (halves away from zero) of a finite value,
+    /// when it fits an `i128`.
+    pub(crate) fn round_integer(&self) -> Option<i128> {
+        let NumericKey::Finite {
+            negative,
+            digits,
+            exp,
+        } = self.clone().with_typmod(1000, 0)?
+        else {
+            return None;
+        };
+        let mut v: i128 = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().ok()?
+        };
+        for _ in 0..exp {
+            v = v.checked_mul(10)?;
+        }
+        Some(if negative { -v } else { v })
+    }
+
+    /// The value as text `numeric_out` / `float8in` read alike.
+    pub(crate) fn to_text(&self) -> String {
+        match self {
+            NumericKey::NegInfinity => "-Infinity".to_owned(),
+            NumericKey::Infinity => "Infinity".to_owned(),
+            NumericKey::NaN => "NaN".to_owned(),
+            NumericKey::Finite { digits, .. } if digits.is_empty() => "0".to_owned(),
+            NumericKey::Finite {
+                negative,
+                digits,
+                exp,
+            } => format!("{}{digits}e{exp}", if *negative { "-" } else { "" }),
+        }
+    }
+
     fn rank(&self) -> u8 {
         match self {
             NumericKey::NegInfinity => 0,

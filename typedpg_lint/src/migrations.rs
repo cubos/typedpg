@@ -8567,6 +8567,31 @@ mod tests {
                 true,
                 true,
             ),
+            // A bound written as an expression is evaluated first.
+            (
+                "d date NOT NULL",
+                "RANGE (d)",
+                "CHECK (d >= DATE '2024-01-01' AND d < DATE '2024-02-01')",
+                "FOR VALUES FROM (DATE '2024-01-01' + 0) TO (DATE '2024-02-01')",
+                false,
+                false,
+            ),
+            (
+                "d date NOT NULL",
+                "RANGE (d)",
+                "CHECK (d >= DATE '2024-01-01' AND d < DATE '2024-02-01')",
+                "FOR VALUES FROM (DATE '2024-01-01' + 1) TO (DATE '2024-02-01')",
+                true,
+                true,
+            ),
+            (
+                "n integer NOT NULL",
+                "LIST (n)",
+                "CHECK (n = 5)",
+                "FOR VALUES IN (abs(-5))",
+                false,
+                false,
+            ),
             // Not 'a  ': the blanks char(3) pads with go with the cast to text.
             (
                 "s text COLLATE \"C\" NOT NULL",

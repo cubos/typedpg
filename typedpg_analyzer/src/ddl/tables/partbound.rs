@@ -14,6 +14,7 @@ use super::*;
 use typedpg_pg_query::ast::{self, PartitionBoundSpec};
 
 mod attach_scan;
+mod eval;
 mod float;
 mod numeric;
 mod read;
@@ -750,17 +751,7 @@ fn normalize(
         // interval_cmp_value: a month is 30 days, a day 24 hours —
         // ±infinity being the extreme fields, it orders past every finite
         // value. A typmod truncates the value (AdjustIntervalForTypmod).
-        INTERVAL => read::interval_const(interp, v, part_key.typmod, reading).map(|value| {
-            use crate::datetime_input::IntervalValue;
-            let (months, days, time) = match value {
-                IntervalValue::Finite(m, d, t) => (m, d, t),
-                IntervalValue::Infinity => (i32::MAX, i32::MAX, i64::MAX),
-                IntervalValue::NegInfinity => (i32::MIN, i32::MIN, i64::MIN),
-            };
-            Datum::Int(
-                i128::from(time) + (i128::from(months) * 30 + i128::from(days)) * 86_400_000_000,
-            )
-        }),
+        INTERVAL => read::interval_const(interp, v, part_key.typmod, reading).map(interval_datum),
         UUID => key_literal(interp, v, key)
             .and_then(uuid_value)
             .map(Datum::Int),
@@ -781,7 +772,73 @@ fn normalize(
         }
         _ => None,
     };
-    value.unwrap_or(Datum::Opaque)
+    value
+        .or_else(|| eval_value(interp, v, part_key, key, reading))
+        .unwrap_or(Datum::Opaque)
+}
+
+/// interval_cmp_value: a month is 30 days, a day 24 hours — ±infinity
+/// being the extreme fields, it orders past every finite value.
+fn interval_datum(value: crate::datetime_input::IntervalValue) -> Datum {
+    use crate::datetime_input::IntervalValue;
+    let (months, days, time) = match value {
+        IntervalValue::Finite(m, d, t) => (m, d, t),
+        IntervalValue::Infinity => (i32::MAX, i32::MAX, i64::MAX),
+        IntervalValue::NegInfinity => (i32::MIN, i32::MIN, i64::MIN),
+    };
+    Datum::Int(i128::from(time) + (i128::from(months) * 30 + i128::from(days)) * 86_400_000_000)
+}
+
+/// A bound written as an expression ([`eval`]), its value coerced to the
+/// key's type as transformPartitionBoundValue does.
+fn eval_value(
+    interp: &PgCatalog,
+    v: &ast::Node,
+    part_key: &PartKey,
+    key: PgTypeOid,
+    reading: Reading,
+) -> Option<Datum> {
+    use crate::pg_catalog::oid;
+    use eval::Value;
+    let value = eval::eval(interp, v, reading)?;
+    match (key, value) {
+        (oid::INT2 | oid::INT4 | oid::INT8, Value::Int(i, _)) => Some(Datum::Int(i)),
+        (oid::INT2 | oid::INT4 | oid::INT8, Value::Numeric(n)) => n.round_integer().map(Datum::Int),
+        (oid::NUMERIC, Value::Int(i, _)) => {
+            numeric_typmod(interp, NumericKey::int(i), part_key.typmod).map(Datum::Numeric)
+        }
+        (oid::NUMERIC, Value::Numeric(n)) => {
+            numeric_typmod(interp, n, part_key.typmod).map(Datum::Numeric)
+        }
+        (oid::FLOAT4 | oid::FLOAT8, Value::Int(i, _)) => {
+            let i = i64::try_from(i).ok()?;
+            Some(Datum::Float(float_key(if key == oid::FLOAT4 {
+                f64::from(i as f32)
+            } else {
+                i as f64
+            })))
+        }
+        (oid::FLOAT4 | oid::FLOAT8, Value::Numeric(n)) => {
+            float::float_in(&n.to_text(), key == oid::FLOAT4).map(|x| Datum::Float(float_key(x)))
+        }
+        (oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ, Value::Date(from, t)) => {
+            let kind = read::DateKind::of(key)?;
+            let t = read::convert_date(from, kind, t, reading)?;
+            Some(Datum::Int(read::round_to(kind, t, part_key.typmod)))
+        }
+        (INTERVAL, Value::Interval(i)) => {
+            crate::datetime_input::adjust_interval(i, part_key.typmod).map(interval_datum)
+        }
+        (_, Value::Text(s))
+            if matches!(
+                interp.pg_type.get(&key).map(|t| t.typcategory),
+                Some(crate::pg_catalog::TypCategory::String)
+            ) =>
+        {
+            string_datum(interp, Some(oid::TEXT), s, part_key, key)
+        }
+        _ => None,
+    }
 }
 
 /// The text of an untyped string literal, or of one cast to the key's
@@ -996,8 +1053,19 @@ fn string_value(
     part_key: &PartKey,
     key: PgTypeOid,
 ) -> Option<Datum> {
-    use crate::pg_catalog::oid;
     let (from, s) = read::string_const(interp, v, key)?;
+    string_datum(interp, from, s, part_key, key)
+}
+
+/// A string of type `from` (`None`: untyped) as a string key's value.
+fn string_datum(
+    interp: &PgCatalog,
+    from: Option<PgTypeOid>,
+    s: String,
+    part_key: &PartKey,
+    key: PgTypeOid,
+) -> Option<Datum> {
+    use crate::pg_catalog::oid;
     let texts = [oid::TEXT, oid::VARCHAR];
     let s = match from {
         None => s,
