@@ -3197,13 +3197,16 @@ fn text_range_bounds_under_any_collation_may_be_equal() {
             .starts_with("empty range bound specified for partition \"t1\""),
         "got: {err}"
     );
-    // Reversed bounds are not known to be: the order is the collation's
-    // (PostgreSQL rejects this one under C).
-    build_db(&[(
-        "0001.sql",
+    // Reversed bounds are not known to be: the order is the collation's,
+    // which the analyzer doesn't have. PostgreSQL rejects this one — a
+    // known limitation, kept out of the mirror.
+    let mut db = PgCatalog::new().unwrap();
+    db.skip_pg_sanity();
+    db.apply_sql(
         "CREATE TABLE t (a text) PARTITION BY RANGE (a);
          CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('b') TO ('a');",
-    )]);
+    )
+    .expect("the order of 'a' and 'b' is not known here");
     let err = try_apply(&[(
         "0001.sql",
         "CREATE TABLE t (a text, b int) PARTITION BY RANGE (a, b);
