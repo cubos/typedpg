@@ -816,10 +816,15 @@ fn not_null_violation_names_the_target_when_the_partition_is_unknown() {
     for (sql, relation) in [
         // A parameter key: the partition depends on its value.
         ("INSERT INTO errtst (a, b) VALUES ($1, NULL)", "errtst"),
-        // A key that is not a literal (PG routes it to errtst_part_1).
+        // A key that is not a constant.
+        (
+            "INSERT INTO errtst (a, b) VALUES (random()::text, NULL)",
+            "errtst",
+        ),
+        // A constant expression is evaluated: PG routes it to errtst_part_1.
         (
             "INSERT INTO errtst (a, b) VALUES ('a' || 'aa', NULL)",
-            "errtst",
+            "errtst_part_1",
         ),
         // HASH partitioning (PG routes 1 to hashed_0).
         ("INSERT INTO hashed VALUES (1, NULL)", "hashed"),

@@ -474,7 +474,7 @@ fn fold_operator(e: &ast::AExpr, snapshot: &PgCatalog, columns: &Columns<'_>) ->
 /// `a op b` (`+`, `-`, `*`, `/`, `%`) by the built-in integer arithmetic
 /// returning `t` (`int4pl`, `int48div`, `int8mod`, …). `None` for another
 /// operator.
-fn int_arith(op: &str, a: i128, b: i128, t: IntType) -> Folded {
+pub(crate) fn int_arith(op: &str, a: i128, b: i128, t: IntType) -> Folded {
     let v = match op {
         "+" => a + b,
         "-" => a - b,

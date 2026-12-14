@@ -213,24 +213,9 @@ pub(crate) fn interval_const(
     typmod: Option<i32>,
     reading: Reading,
 ) -> Option<IntervalValue> {
-    let read = |s: &str, typmod: Option<i32>| {
-        let styles: &[bool] = match &reading.sql_standard {
-            Some(style) => std::slice::from_ref(style),
-            None => &[false, true],
-        };
-        let mut value = None;
-        for &style in styles {
-            let v = datetime_input::interval_typmod_value(s, typmod, style)?;
-            if value.is_some_and(|w| w != v) {
-                return None;
-            }
-            value = Some(v);
-        }
-        value
-    };
     match v {
         ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
-            ast::AConstValue::String(s) => read(&s.sval, typmod),
+            ast::AConstValue::String(s) => interval_text(&s.sval, typmod, reading),
             _ => None,
         },
         ast::Node::TypeCast(tc) => {
@@ -243,6 +228,28 @@ pub(crate) fn interval_const(
         }
         _ => None,
     }
+}
+
+/// What `interval_in` reads `s` as under `typmod`, in `reading`'s
+/// IntervalStyle (when unknown, only what both styles read alike).
+pub(crate) fn interval_text(
+    s: &str,
+    typmod: Option<i32>,
+    reading: Reading,
+) -> Option<IntervalValue> {
+    let styles: &[bool] = match &reading.sql_standard {
+        Some(style) => std::slice::from_ref(style),
+        None => &[false, true],
+    };
+    let mut value = None;
+    for &style in styles {
+        let v = datetime_input::interval_typmod_value(s, typmod, style)?;
+        if value.is_some_and(|w| w != v) {
+            return None;
+        }
+        value = Some(v);
+    }
+    value
 }
 
 /// A string constant through casts between the string types, as
