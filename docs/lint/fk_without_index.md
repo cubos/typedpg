@@ -69,6 +69,16 @@ can't change any more (unchanged from `--previous-deployment`, or matched by
   help: CREATE INDEX CONCURRENTLY ON public.posts (author_id), in a new migration whose first line is -- no-transaction
 ```
 
+A foreign key is reported once, on the table it was written on, with its own
+name: not the copies PostgreSQL makes of it on each partition of a
+partitioned referencing table, nor per partition of a partitioned referenced
+table. A partitioned table counts as indexed when each of its leaf
+partitions has an index that serves the key; an index made `ON ONLY` the
+partitioned table serves none. As `CREATE INDEX CONCURRENTLY` is refused on
+a partitioned table, the help for one in a new migration builds the index on
+each partition concurrently, then `CREATE INDEX` on the partitioned table,
+which adopts them.
+
 ## Not reported
 
 - An index that serves the key, created anywhere: `(author_id, title)`,

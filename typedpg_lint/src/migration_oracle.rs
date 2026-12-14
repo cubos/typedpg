@@ -1453,7 +1453,7 @@ fn foreign_key_expectations(
              FROM pg_catalog.pg_constraint k \
              JOIN pg_catalog.pg_class c ON c.oid = k.conrelid \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE k.contype = 'f'"
+             WHERE k.contype = 'f' AND k.conparentid = 0"
         ),
         &[],
     )? {
@@ -1473,37 +1473,59 @@ fn foreign_key_expectations(
     // the referenced table makes unique by themselves. `<@` is qualified:
     // with `intarray` installed in the search path, a bare `smallint[] <@
     // smallint[]` is "operator is not unique" (its `int4[]` operator against
-    // the built-in `anyarray` one).
+    // the built-in `anyarray` one). A foreign key is judged once, as
+    // written (`conparentid = 0`, not its clones), and a partitioned
+    // table's on each leaf partition (`tk`: the key's columns there, by
+    // name), all of which need an index; with none, on its own.
     let mut unindexed = HashMap::new();
     for row in scratch.client().query(
         "SELECT k.conname::text, n.nspname::text, c.relname::text, \
                 ARRAY(SELECT a.attname::text FROM unnest(k.conkey) WITH ORDINALITY u(attnum, ord) \
                       JOIN pg_catalog.pg_attribute a \
                         ON a.attrelid = k.conrelid AND a.attnum = u.attnum ORDER BY u.ord), \
-                (SELECT bool_or(i.indpred IS NULL) FROM pg_catalog.pg_index i \
-                 JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
-                 JOIN pg_catalog.pg_am am ON am.oid = ic.relam \
+                (SELECT CASE WHEN bool_or(s.served IS NULL) THEN NULL \
+                             ELSE bool_and(s.served) END \
+                 FROM (SELECT t.relid FROM pg_catalog.pg_partition_tree(k.conrelid) t \
+                       JOIN pg_catalog.pg_class tc ON tc.oid = t.relid \
+                       WHERE c.relkind = 'p' AND tc.relkind = 'r' \
+                       UNION ALL SELECT k.conrelid \
+                       WHERE c.relkind <> 'p' OR NOT EXISTS ( \
+                           SELECT FROM pg_catalog.pg_partition_tree(k.conrelid) t \
+                           JOIN pg_catalog.pg_class tc ON tc.oid = t.relid \
+                           WHERE tc.relkind = 'r')) tg(relid) \
                  CROSS JOIN LATERAL (SELECT ARRAY( \
-                     SELECT u.x FROM unnest((i.indkey::int2[])[0:i.indnkeyatts - 1]) \
-                         WITH ORDINALITY u(x, ord) \
-                     WHERE u.ord < coalesce((SELECT min(v.ord) \
-                         FROM unnest((i.indkey::int2[])[0:i.indnkeyatts - 1]) \
-                             WITH ORDINALITY v(y, ord) \
-                         WHERE NOT (v.y = ANY (k.conkey))), 2147483647)) AS lead) l \
-                 WHERE i.indrelid = k.conrelid \
-                   AND am.amname IN ('btree', 'hash') \
-                   AND cardinality(l.lead) > 0 \
-                   AND (k.conkey OPERATOR(pg_catalog.<@) l.lead \
-                        OR EXISTS (SELECT FROM pg_catalog.pg_index ui \
-                            WHERE ui.indrelid = k.confrelid AND ui.indisunique \
-                              AND ui.indpred IS NULL AND ui.indnkeyatts > 0 \
-                              AND (ui.indkey::int2[])[0:ui.indnkeyatts - 1] OPERATOR(pg_catalog.<@) ARRAY( \
-                                  SELECT p.pk FROM unnest(k.conkey, k.confkey) p(fk, pk) \
-                                  WHERE p.fk = ANY (l.lead))))) \
+                     SELECT ta.attnum FROM unnest(k.conkey) WITH ORDINALITY u(attnum, ord) \
+                     JOIN pg_catalog.pg_attribute a \
+                       ON a.attrelid = k.conrelid AND a.attnum = u.attnum \
+                     JOIN pg_catalog.pg_attribute ta \
+                       ON ta.attrelid = tg.relid AND ta.attname = a.attname \
+                     ORDER BY u.ord) AS tk) kk \
+                 CROSS JOIN LATERAL ( \
+                     SELECT bool_or(i.indpred IS NULL) AS served FROM pg_catalog.pg_index i \
+                     JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+                     JOIN pg_catalog.pg_am am ON am.oid = ic.relam \
+                     CROSS JOIN LATERAL (SELECT ARRAY( \
+                         SELECT u.x FROM unnest((i.indkey::int2[])[0:i.indnkeyatts - 1]) \
+                             WITH ORDINALITY u(x, ord) \
+                         WHERE u.ord < coalesce((SELECT min(v.ord) \
+                             FROM unnest((i.indkey::int2[])[0:i.indnkeyatts - 1]) \
+                                 WITH ORDINALITY v(y, ord) \
+                             WHERE NOT (v.y = ANY (kk.tk))), 2147483647)) AS lead) l \
+                     WHERE i.indrelid = tg.relid \
+                       AND am.amname IN ('btree', 'hash') \
+                       AND cardinality(l.lead) > 0 \
+                       AND (kk.tk OPERATOR(pg_catalog.<@) l.lead \
+                            OR EXISTS (SELECT FROM pg_catalog.pg_index ui \
+                                WHERE ui.indrelid = k.confrelid AND ui.indisunique \
+                                  AND ui.indpred IS NULL AND ui.indnkeyatts > 0 \
+                                  AND (ui.indkey::int2[])[0:ui.indnkeyatts - 1] \
+                                      OPERATOR(pg_catalog.<@) ARRAY( \
+                                      SELECT p.pk FROM unnest(kk.tk, k.confkey) p(fk, pk) \
+                                      WHERE p.fk = ANY (l.lead))))) s) \
          FROM pg_catalog.pg_constraint k \
          JOIN pg_catalog.pg_class c ON c.oid = k.conrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE k.contype = 'f'",
+         WHERE k.contype = 'f' AND k.conparentid = 0",
         &[],
     )? {
         let served: Option<bool> = row.get(4);
