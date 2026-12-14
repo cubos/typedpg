@@ -117,13 +117,15 @@ fn check_referenced_attrs(
         return Ok((index.indisexclusion, Some(index.indexrelid)));
     }
     // Constraint-backed keys, for catalogs whose constraints carry no
-    // pg_index row.
+    // pg_index row — never one whose index is invalid (an ON ONLY
+    // partitioned key whose partitions lack theirs), skipped above.
     if !with_period
         && !found_deferrable
         && interp.pg_constraint.values().any(|c| {
             c.conrelid == target
                 && matches!(c.contype, ConType::PrimaryKey | ConType::Unique)
                 && !c.conperiod
+                && !interp.constraint_index_invalid(c)
                 && c.conkey
                     .iter()
                     .copied()
@@ -293,7 +295,11 @@ pub(super) fn add_foreign_key(
         let mut primaries: Vec<&PgIndex> = interp
             .pg_index
             .values()
-            .filter(|i| i.indrelid == target && i.indisprimary)
+            .filter(|i| {
+                i.indrelid == target
+                    && i.indisprimary
+                    && !interp.invalid_indexes.contains(&i.indexrelid)
+            })
             .collect();
         primaries.sort_by_key(|i| i.indexrelid);
         conindid = primaries.first().map(|i| i.indexrelid);
@@ -307,11 +313,11 @@ pub(super) fn add_foreign_key(
                 }
                 (key_columns(index).to_vec(), index.indisexclusion)
             }
-            None => match interp
-                .pg_constraint
-                .values()
-                .find(|x| x.conrelid == target && x.contype == ConType::PrimaryKey)
-            {
+            None => match interp.pg_constraint.values().find(|x| {
+                x.conrelid == target
+                    && x.contype == ConType::PrimaryKey
+                    && !interp.constraint_index_invalid(x)
+            }) {
                 Some(pkc) => (pkc.conkey.clone(), pkc.conperiod),
                 None => {
                     return Err(DdlError::DependencyError(format!(

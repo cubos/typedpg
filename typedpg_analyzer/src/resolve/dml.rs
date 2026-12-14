@@ -450,6 +450,12 @@ fn analyze_insert_here(
 /// conflict and end the check first. Reported only when every execution
 /// raises it: the INSERT surely stores a row (VALUES, DEFAULT VALUES, a
 /// SELECT that always yields one) that no BEFORE ROW trigger may drop.
+///
+/// Into a partitioned table, the check is the leaf partition's, on its
+/// own indexes (ExecInitPartitionInfo): the ones attached under an
+/// inferred arbiter, else all of them — each keeping its own
+/// `indimmediate`. Reported then only when every row of a VALUES (or the
+/// DEFAULT VALUES row) is routed to a leaf whose check raises it.
 fn check_deferrable_arbiters(
     ins: &ast::InsertStmt,
     on_conflict: &ast::OnConflictClause,
@@ -473,37 +479,70 @@ fn check_deferrable_arbiters(
             }
             super::Arbiters {
                 table,
-                indexes: snapshot
-                    .pg_index
-                    .values()
-                    .filter(|i| i.indrelid == table && (i.indisunique || i.indisexclusion))
-                    .map(|i| i.indexrelid)
-                    .collect(),
+                indexes: every_unique_index(snapshot, table),
             }
         }
         None => return Ok(()),
     };
-    let deferrable = |i: &crate::oid::PgClassOid| snapshot.nonimmediate_indexes.contains(i);
-    let Some(first) = arbiters.indexes.iter().copied().filter(deferrable).min() else {
-        return Ok(());
-    };
-    if arbiters
-        .indexes
-        .iter()
-        .any(|i| *i < first && !deferrable(i))
-    {
-        return Ok(());
-    }
-    let surely_stores = match ins.select_stmt.as_ref() {
-        // DEFAULT VALUES.
-        None => true,
-        Some(ast::Node::SelectStmt(sel)) => {
-            !sel.values_lists.is_empty()
-                || select_row::surely_yields_row(sel, ins.with_clause.as_deref(), snapshot)
+    let surely_raises = if snapshot.partition_specs.contains_key(&arbiters.table) {
+        // The rows are routed from the statement's own target only.
+        if arbiters.table != tgt.oid {
+            return Ok(());
         }
-        Some(_) => false,
+        let rows: Vec<Vec<Option<&ast::Node>>> = match ins.select_stmt.as_ref() {
+            None => vec![Vec::new()],
+            Some(ast::Node::SelectStmt(sel))
+                if !sel.values_lists.is_empty() && !is_general_select(sel) =>
+            {
+                let mut rows = Vec::new();
+                for l in &sel.values_lists {
+                    let Some(ast::Node::List(list)) = l.as_ref() else {
+                        return Ok(());
+                    };
+                    rows.push(list.items.iter().map(Option::as_ref).collect());
+                }
+                rows
+            }
+            Some(_) => return Ok(()),
+        };
+        let inferred = on_conflict.infer.is_some();
+        !rows.is_empty()
+            && rows.iter().all(|items| {
+                let known = |i: usize| match target_col_at(tgt, i) {
+                    Some(tc) if is_null_value(items[i], tc, None, snapshot) => Known::Null,
+                    _ => Known::Value(items[i]),
+                };
+                let value_of = |name: &str| row_value(tgt, items, &known, snapshot, name);
+                let Some(leaf) =
+                    crate::ddl::tables::partbound::route_row(snapshot, tgt.oid, &value_of).leaf()
+                else {
+                    return false;
+                };
+                let indexes = if inferred {
+                    leaf_arbiters(snapshot, leaf, &arbiters.indexes)
+                } else {
+                    every_unique_index(snapshot, leaf)
+                };
+                deferrable_reached(snapshot, &indexes)
+                    && !crate::resolve::written_row::before_row_trigger_rewrites(
+                        snapshot,
+                        leaf,
+                        DmlEvent::Insert,
+                    )
+            })
+    } else {
+        deferrable_reached(snapshot, &arbiters.indexes)
+            && match ins.select_stmt.as_ref() {
+                // DEFAULT VALUES.
+                None => true,
+                Some(ast::Node::SelectStmt(sel)) => {
+                    !sel.values_lists.is_empty()
+                        || select_row::surely_yields_row(sel, ins.with_clause.as_deref(), snapshot)
+                }
+                Some(_) => false,
+            }
     };
-    if !surely_stores
+    if !surely_raises
         || crate::resolve::written_row::before_row_trigger_rewrites(
             snapshot,
             arbiters.table,
@@ -522,6 +561,55 @@ fn check_deferrable_arbiters(
         None,
     )
     .finalize_implicit())
+}
+
+/// Every unique and exclusion index of `table`: the arbiters of an ON
+/// CONFLICT without a target.
+fn every_unique_index(
+    snapshot: &PgCatalog,
+    table: crate::oid::PgClassOid,
+) -> Vec<crate::oid::PgClassOid> {
+    snapshot
+        .pg_index
+        .values()
+        .filter(|i| i.indrelid == table && (i.indisunique || i.indisexclusion))
+        .map(|i| i.indexrelid)
+        .collect()
+}
+
+/// The indexes of leaf partition `leaf` attached, at any depth, under one
+/// of the partitioned table's `arbiters` (ExecInitPartitionInfo).
+fn leaf_arbiters(
+    snapshot: &PgCatalog,
+    leaf: crate::oid::PgClassOid,
+    arbiters: &[crate::oid::PgClassOid],
+) -> Vec<crate::oid::PgClassOid> {
+    snapshot
+        .pg_index
+        .values()
+        .filter(|i| i.indrelid == leaf)
+        .map(|i| i.indexrelid)
+        .filter(|&i| {
+            let mut at = i;
+            while let Some(&parent) = snapshot.index_parents.get(&at) {
+                if arbiters.contains(&parent) {
+                    return true;
+                }
+                at = parent;
+            }
+            false
+        })
+        .collect()
+}
+
+/// Whether checking `indexes` in OID order surely reaches a deferrable
+/// one: there is one, and no immediate one comes before it.
+fn deferrable_reached(snapshot: &PgCatalog, indexes: &[crate::oid::PgClassOid]) -> bool {
+    let deferrable = |i: &crate::oid::PgClassOid| snapshot.nonimmediate_indexes.contains(i);
+    let Some(first) = indexes.iter().copied().filter(deferrable).min() else {
+        return false;
+    };
+    !indexes.iter().any(|i| *i < first && !deferrable(i))
 }
 
 /// What every row an INSERT stores holds, by base column: the values

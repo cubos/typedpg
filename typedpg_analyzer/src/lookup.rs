@@ -1038,6 +1038,20 @@ impl PgCatalog {
         self.pg_constraint.values()
     }
 
+    /// Whether `c`'s index — the one on its relation named after it — is
+    /// invalid (an `ALTER TABLE ONLY` key of a partitioned table whose
+    /// partitions lack theirs). False when the catalog has no such index.
+    pub(crate) fn constraint_index_invalid(&self, c: &crate::pg_catalog::PgConstraint) -> bool {
+        self.pg_index.values().any(|i| {
+            i.indrelid == c.conrelid
+                && self.invalid_indexes.contains(&i.indexrelid)
+                && self
+                    .pg_class
+                    .get(&i.indexrelid)
+                    .is_some_and(|class| class.relname == c.conname)
+        })
+    }
+
     /// Names of every `pg_constraint` row attached to a relation. Returns
     /// the empty `Vec` if the schema or table is unknown.
     #[cfg(any(test, feature = "internal"))]

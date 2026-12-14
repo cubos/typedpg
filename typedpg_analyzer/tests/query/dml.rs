@@ -3538,3 +3538,95 @@ fn constant_row_outside_its_partition_is_rejected() {
         db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 }
+
+/// `ALTER TABLE ONLY` gives a partitioned table a key whose index stays
+/// invalid until every partition's index is attached: infer_arbiter_indexes
+/// skips it, by its columns or by its name (42P10). A DO NOTHING without a
+/// target needs no key; attaching the partition's index makes it valid.
+#[test]
+fn on_conflict_refuses_an_invalid_partitioned_key() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE p (a int NOT NULL, b int) PARTITION BY RANGE (a);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+         ALTER TABLE ONLY p ADD CONSTRAINT p_pk PRIMARY KEY (a);",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT ON CONSTRAINT p_pk DO NOTHING RETURNING a",
+    ] {
+        assert_analyze_err!(
+            db.analyze(sql),
+            AnalyzeError::InvalidColumnReference(_),
+            "there is no unique or exclusion constraint matching the ON CONFLICT specification \
+             on table \"p\"",
+        );
+    }
+    db.analyze("INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT DO NOTHING")
+        .unwrap();
+
+    db.apply_sql(
+        "ALTER TABLE p1 ADD CONSTRAINT p1_pk PRIMARY KEY (a);
+         ALTER INDEX p_pk ATTACH PARTITION p1_pk;",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT ON CONSTRAINT p_pk DO NOTHING RETURNING a",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// Into a partitioned table, ExecCheckIndexConstraints checks the leaf
+/// partition's own indexes, each with its own `indimmediate`: a deferrable
+/// parent key over an immediate partition index arbitrates, an immediate
+/// one over a deferrable partition index raises 55000 — when every row is
+/// routed to such a partition. A partition created after the key clones
+/// its index deferrable.
+#[test]
+fn on_conflict_deferrable_check_is_the_partitions() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE p (a int NOT NULL, b int) PARTITION BY RANGE (a);
+         CREATE TABLE p1 (a int NOT NULL, b int, CONSTRAINT p1_uq UNIQUE (a));
+         ALTER TABLE p ADD CONSTRAINT p_uq UNIQUE (a) DEFERRABLE;
+         ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20);
+         CREATE TABLE q (a int NOT NULL, b int) PARTITION BY RANGE (a);
+         CREATE TABLE q1 (a int NOT NULL, b int, CONSTRAINT q1_uq UNIQUE (a) DEFERRABLE);
+         ALTER TABLE q ADD CONSTRAINT q_uq UNIQUE (a);
+         ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20);",
+    )
+    .unwrap();
+    for sql in [
+        // p1's immediate index is the arbiter.
+        "INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b",
+        "INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO p (a, b) VALUES (1, 1) ON CONFLICT DO NOTHING",
+        // q2's clone of q's immediate key.
+        "INSERT INTO q (a, b) VALUES (11, 1) ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b",
+        // A row may go to q2.
+        "INSERT INTO q (a, b) VALUES (1, 1), (11, 1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO q (a, b) VALUES ($p1, 1) ON CONFLICT (a) DO NOTHING",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "INSERT INTO q (a, b) VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b",
+        "INSERT INTO q (a, b) VALUES (1, 1), (2, 2) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO q (a, b) VALUES (1, 1) ON CONFLICT DO NOTHING",
+        // p2's index is a clone of p's deferrable key.
+        "INSERT INTO p (a, b) VALUES (11, 1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO p (a, b) VALUES (12, 1) ON CONFLICT DO NOTHING",
+    ] {
+        assert_analyze_err!(
+            db.analyze(sql),
+            AnalyzeError::ObjectNotInPrerequisiteState(_),
+            "ON CONFLICT does not support deferrable unique constraints/exclusion constraints \
+             as arbiters",
+        );
+    }
+}
