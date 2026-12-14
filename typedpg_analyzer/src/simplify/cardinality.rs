@@ -657,10 +657,10 @@ pub fn statement_node_at_most_one_row(
 }
 
 /// Whether relation `relid` provably holds at most one row, so a statement
-/// writing it writes at most one: a plain table without rewrite rules (a
-/// rule may write elsewhere) whose complete unique key a validated CHECK
-/// fixes to one value, `id boolean PRIMARY KEY CHECK (id)` (see
-/// [`dedup::singleton_table`]).
+/// writing it writes at most one: a plain or partitioned table without
+/// rewrite rules (a rule may write elsewhere) whose complete unique key a
+/// validated CHECK fixes to one value, `id boolean PRIMARY KEY CHECK (id)`
+/// (see [`dedup::singleton_table`]).
 pub fn relation_holds_at_most_one_row(
     catalog: &PgCatalog,
     view: &QueryView,
@@ -675,7 +675,7 @@ pub fn relation_holds_at_most_one_row(
     catalog
         .pg_class
         .get(&relid)
-        .is_some_and(|class| class.relkind == RelKind::Table)
+        .is_some_and(|class| matches!(class.relkind, RelKind::Table | RelKind::Partitioned))
         && !catalog.lint_relation_has_rules(relid)
         && dedup::singleton_table(&ctx, relid)
 }

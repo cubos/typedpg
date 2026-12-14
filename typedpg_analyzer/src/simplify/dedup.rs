@@ -3887,13 +3887,21 @@ fn index_expression_call(
 /// could admit several byte strings while the index tells them apart. The
 /// relation must have no inheritance children — a child may hold rows the
 /// parent's index and check don't cover, and `NO INHERIT` checks need not
-/// reach it.
+/// reach it — unless it is a partitioned table: its unique keys are global
+/// across its partitions, and its CHECK constraints (never `NO INHERIT`)
+/// hold in every one of them.
 pub(super) fn singleton_table(ctx: &Ctx<'_>, relid: PgClassOid) -> bool {
-    if ctx
+    let partitioned = ctx
         .catalog
-        .pg_inherits
-        .iter()
-        .any(|inherit| inherit.inhparent == relid)
+        .pg_class
+        .get(&relid)
+        .is_some_and(|class| class.relkind == RelKind::Partitioned);
+    if !partitioned
+        && ctx
+            .catalog
+            .pg_inherits
+            .iter()
+            .any(|inherit| inherit.inhparent == relid)
     {
         return false;
     }

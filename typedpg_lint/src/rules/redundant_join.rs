@@ -289,4 +289,90 @@ mod tests {
                    SELECT p.title FROM posts p LEFT JOIN users u ON u.id = p.editor_id";
         assert!(lint_rule(&db, sql, RULE).is_empty());
     }
+
+    /// A partition of the referencing table carries a clone of its foreign
+    /// key, at every level: a join written against it is as redundant as
+    /// one against the parent. A partition of the referenced table is not:
+    /// the rows pointing at the other partitions find nothing there.
+    #[test]
+    fn a_join_through_a_partitions_clone_of_the_key_is_reported() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE TABLE users (id bigint PRIMARY KEY, name text);
+             CREATE TABLE others (id bigint PRIMARY KEY);
+             CREATE TABLE posts (
+                id bigint NOT NULL,
+                author_id bigint NOT NULL REFERENCES users,
+                other_id bigint NOT NULL,
+                title text,
+                PRIMARY KEY (id)
+             ) PARTITION BY LIST (id);
+             CREATE TABLE posts1 PARTITION OF posts FOR VALUES IN (1, 2) PARTITION BY LIST (id);
+             CREATE TABLE posts1a PARTITION OF posts1 FOR VALUES IN (1);
+             CREATE TABLE posts2 PARTITION OF posts FOR VALUES IN (3);
+             CREATE TABLE lazy (id bigint NOT NULL, author_id bigint NOT NULL, title text, PRIMARY KEY (id))
+                PARTITION BY LIST (id);
+             CREATE TABLE lazy1 PARTITION OF lazy FOR VALUES IN (1);
+             ALTER TABLE lazy ADD CONSTRAINT lazy_author FOREIGN KEY (author_id) REFERENCES users NOT VALID;
+             CREATE TABLE deferred (
+                id bigint NOT NULL,
+                author_id bigint NOT NULL REFERENCES users DEFERRABLE,
+                title text,
+                PRIMARY KEY (id)
+             ) PARTITION BY LIST (id);
+             CREATE TABLE deferred1 PARTITION OF deferred FOR VALUES IN (1);
+             CREATE TABLE loose (id bigint NOT NULL, author_id bigint REFERENCES users, title text, PRIMARY KEY (id))
+                PARTITION BY LIST (id);
+             CREATE TABLE loose1 PARTITION OF loose FOR VALUES IN (1);
+             CREATE TABLE accounts (id bigint NOT NULL, name text, PRIMARY KEY (id)) PARTITION BY LIST (id);
+             CREATE TABLE accounts1 PARTITION OF accounts FOR VALUES IN (1);
+             CREATE TABLE accounts2 PARTITION OF accounts FOR VALUES IN (2);
+             CREATE TABLE entries (id bigint PRIMARY KEY, account_id bigint NOT NULL REFERENCES accounts, title text);",
+        )
+        .unwrap();
+        for (sql, fixed_sql) in [
+            (
+                "SELECT p.title FROM posts p JOIN users u ON u.id = p.author_id",
+                "SELECT p.title FROM posts p",
+            ),
+            (
+                "SELECT p.title FROM posts2 p JOIN users u ON u.id = p.author_id",
+                "SELECT p.title FROM posts2 p",
+            ),
+            (
+                "SELECT p.title FROM posts1 p JOIN users u ON u.id = p.author_id",
+                "SELECT p.title FROM posts1 p",
+            ),
+            (
+                // A clone of a clone.
+                "SELECT p.title FROM posts1a p JOIN users u ON u.id = p.author_id",
+                "SELECT p.title FROM posts1a p",
+            ),
+            (
+                // The referenced table partitioned, joined whole.
+                "SELECT e.title FROM entries e JOIN accounts a ON a.id = e.account_id",
+                "SELECT e.title FROM entries e",
+            ),
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+            assert_eq!(fixed(sql, &findings), fixed_sql, "{sql}");
+        }
+        for sql in [
+            "SELECT p.title FROM lazy1 p JOIN users u ON u.id = p.author_id",
+            "SELECT p.title FROM deferred1 p JOIN users u ON u.id = p.author_id",
+            "SELECT p.title FROM loose1 p JOIN users u ON u.id = p.author_id",
+            // Columns outside the key.
+            "SELECT p.title FROM posts1 p JOIN users u ON u.id = p.id",
+            // Not the referenced table.
+            "SELECT p.title FROM posts1 p JOIN others o ON o.id = p.author_id",
+            // A partition of the referenced table loses the rows pointing
+            // at the other partitions, although PG keeps a clone of the key
+            // for it too.
+            "SELECT e.title FROM entries e JOIN accounts1 a ON a.id = e.account_id",
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
+        }
+    }
 }
