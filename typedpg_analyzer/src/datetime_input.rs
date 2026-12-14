@@ -1855,6 +1855,84 @@ pub(crate) fn interval_value(content: &str, sql_standard: bool) -> Option<Interv
     })
 }
 
+/// The interval `interval_in` reads `content` as under `typmod` (`None`:
+/// `-1`; its field restriction steers the decoding) — `±infinity`
+/// included —, adjusted to the typmod ([`adjust_interval`]), under
+/// IntervalStyle `sql_standard` when `sql_standard`. `None` where it
+/// doesn't decode here.
+pub(crate) fn interval_typmod_value(
+    content: &str,
+    typmod: Option<i32>,
+    sql_standard: bool,
+) -> Option<IntervalValue> {
+    let range = match typmod {
+        Some(t) if t >= 0 => (t >> 16) & INTERVAL_FULL_RANGE,
+        _ => INTERVAL_FULL_RANGE,
+    };
+    let value = with_input_settings(DateOrder::Mdy, sql_standard, || {
+        match interval_in_range(content, range).ok()? {
+            Some((i32::MAX, i32::MAX, i64::MAX)) => Some(IntervalValue::Infinity),
+            Some((i32::MIN, i32::MIN, i64::MIN)) => Some(IntervalValue::NegInfinity),
+            Some((m, d, t)) => Some(IntervalValue::Finite(m, d, t)),
+            None => {
+                let fields = parse_date_time(content.as_bytes(), 256).ok()?;
+                let mut itm = ItmIn::default();
+                let mut dtype = DTK_DELTA;
+                decode_interval(&fields, range, &mut dtype, &mut itm).ok()?;
+                match dtype {
+                    DTK_LATE => Some(IntervalValue::Infinity),
+                    DTK_EARLY => Some(IntervalValue::NegInfinity),
+                    _ => None,
+                }
+            }
+        }
+    })?;
+    adjust_interval(value, typmod)
+}
+
+/// AdjustIntervalForTypmod: a finite interval truncated to the last field
+/// of the typmod's range, its time rounded (halves away from zero) to the
+/// typmod's precision. `±infinity` is left alone; `None` where the
+/// rounding overflows (an error PostgreSQL raises).
+pub(crate) fn adjust_interval(value: IntervalValue, typmod: Option<i32>) -> Option<IntervalValue> {
+    let IntervalValue::Finite(mut months, mut days, mut time) = value else {
+        return Some(value);
+    };
+    let Some(typmod) = typmod.filter(|t| *t >= 0) else {
+        return Some(value);
+    };
+    let range = (typmod >> 16) & INTERVAL_FULL_RANGE;
+    let precision = typmod & 0xFFFF;
+    let m = interval_mask;
+    if range == m(YEAR) {
+        months = months / MONTHS_PER_YEAR * MONTHS_PER_YEAR;
+        days = 0;
+        time = 0;
+    } else if range == m(MONTH) || range == m(YEAR) | m(MONTH) {
+        days = 0;
+        time = 0;
+    } else if range == m(DAY) {
+        time = 0;
+    } else if range == m(HOUR) || range == m(DAY) | m(HOUR) {
+        time = time / USECS_PER_HOUR * USECS_PER_HOUR;
+    } else if range == m(MINUTE)
+        || range == m(DAY) | m(HOUR) | m(MINUTE)
+        || range == m(HOUR) | m(MINUTE)
+    {
+        time = time / USECS_PER_MINUTE * USECS_PER_MINUTE;
+    }
+    if (0..=6).contains(&precision) {
+        let scale = 10i64.pow(6 - precision as u32);
+        let offset = scale / 2;
+        time = if time >= 0 {
+            time.checked_add(offset)? / scale * scale
+        } else {
+            -((time.checked_neg()?.checked_add(offset)?) / scale * scale)
+        };
+    }
+    Some(IntervalValue::Finite(months, days, time))
+}
+
 /// AdjustTimestampForTypmod: a finite timestamp (in microseconds) rounded
 /// to `precision` fractional digits, halves away from zero.
 pub(crate) fn round_timestamp(t: i128, precision: i32) -> i128 {

@@ -2516,6 +2516,26 @@ pub(crate) fn cast_target(
     .then_some(target)
 }
 
+/// The type an explicit cast converts to — a domain read as its base type
+/// — and the type modifier it applies: written (`varchar(2)`) or the
+/// domain's. `None` for a cast to an array or a type not found.
+pub(crate) fn cast_target_typmod(
+    tc: &ast::TypeCast,
+    snapshot: &PgCatalog,
+) -> Option<(crate::oid::PgTypeOid, Option<i32>)> {
+    let type_name = tc.type_name.as_ref()?;
+    if !type_name.array_bounds.is_empty() {
+        return None;
+    }
+    let target = crate::ddl::util::resolve_type_name(type_name, snapshot)?;
+    let typmod = if type_name.typmods.is_empty() {
+        snapshot.effective_typmod(target, None)
+    } else {
+        crate::typmod::encode(snapshot, target, type_name).ok()?
+    };
+    Some((snapshot.unwrap_domain(target), typmod))
+}
+
 /// `col op constant` (either way round), `col IN (…)`, `col op ANY (…)`
 /// and `col op ALL (…)` over constants, TRUE: what it says of the column
 /// (equal to a constant, one or none of several, ordered against one) —
