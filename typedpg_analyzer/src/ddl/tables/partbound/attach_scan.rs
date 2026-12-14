@@ -30,8 +30,13 @@
 //! an expression key, a key whose operator class or collation differs from
 //! the column's, a constant it can't order (strings under a collation that
 //! doesn't order by code point: the analyzer has no libc / ICU
-//! comparison), a hash bound, a default partition's negated constraint —
-//! is not proven, so the attach is taken to scan.
+//! comparison), a hash bound, a default partition next to a list of more
+//! than 100 values — is not proven, so the attach is taken to scan.
+//!
+//! A default partition's constraint is the negation of its siblings', with
+//! its `NOT` pushed down; adding a partition next to an existing default
+//! scans the default unless its constraints imply the negation of the new
+//! partition's constraint ([`default_partition_scans`]).
 
 use std::cmp::Ordering;
 
@@ -56,33 +61,8 @@ pub(crate) fn attach_scans(
     part: PgClassOid,
     spec: &PartitionBoundSpec,
 ) -> bool {
-    let Some(pspec) = interp.partition_specs.get(&parent) else {
+    let Some((pspec, bound, raws)) = new_bound(interp, parent, spec) else {
         return true;
-    };
-    let Ok(bound) = super::transform_bound(interp, pspec, spec) else {
-        return true;
-    };
-    // A list's duplicates are dropped from the bound: its texts only line
-    // up with the values without them.
-    let raws: Vec<Option<String>> = match (&bound, pspec.keys.first()) {
-        (Bound::List(values), Some(key)) if values.len() == spec.listdatums.len() => spec
-            .listdatums
-            .iter()
-            .map(|v| bound_text(interp, v.as_ref(), key))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let raw_range = |values: &[Option<ast::Node>]| -> Vec<Option<String>> {
-        values
-            .iter()
-            .zip(&pspec.keys)
-            .map(|(v, key)| bound_text(interp, v.as_ref(), key))
-            .collect()
-    };
-    let raws = Raws {
-        list: raws,
-        lower: raw_range(&spec.lowerdatums),
-        upper: raw_range(&spec.upperdatums),
     };
     let mut constraint = Vec::new();
     let Some(own) = bound_qual(interp, parent, Some(part), pspec, &bound, &raws) else {
@@ -146,6 +126,76 @@ pub(crate) fn attach_scans(
     }
     let predicate = Expr::And(constraint);
     !implied_for(interp, part, &predicate, &keys, 0)
+}
+
+/// Whether adding a partition of `parent` with the (non-default) bound
+/// `spec` — `CREATE TABLE … PARTITION OF` or `ATTACH PARTITION` — makes
+/// PostgreSQL scan its default partition `default` for rows the new
+/// partition would take (check_default_partition_contents,
+/// src/backend/partitioning/partbounds.c): the default's new constraint
+/// is the negation of the new partition's alone
+/// (get_proposed_default_constraint), and the scan is skipped when the
+/// default's validated constraints imply it — or, for a partitioned
+/// default, each partition's do. `true` whenever that can't be shown.
+pub(crate) fn default_partition_scans(
+    interp: &PgCatalog,
+    parent: PgClassOid,
+    default: PgClassOid,
+    spec: &PartitionBoundSpec,
+) -> bool {
+    if spec.is_default {
+        return true;
+    }
+    let Some((pspec, bound, raws)) = new_bound(interp, parent, spec) else {
+        return true;
+    };
+    let Some(own) = bound_qual(interp, parent, None, pspec, &bound, &raws) else {
+        return true;
+    };
+    if own.is_empty() {
+        return true;
+    }
+    let keys: Vec<(&str, &PartKey)> = pspec
+        .keys
+        .iter()
+        .filter_map(|key| Some((key.name.as_deref()?, key)))
+        .collect();
+    let predicate = negate(Expr::And(own));
+    !implied_for(interp, default, &predicate, &keys, 0)
+}
+
+/// The parent's partition spec, `spec` transformed into a bound, and the
+/// literal texts of its values.
+fn new_bound<'a>(
+    interp: &'a PgCatalog,
+    parent: PgClassOid,
+    spec: &PartitionBoundSpec,
+) -> Option<(&'a PartSpec, Bound, Raws)> {
+    let pspec = interp.partition_specs.get(&parent)?;
+    let bound = super::transform_bound(interp, pspec, spec).ok()?;
+    // A list's duplicates are dropped from the bound: its texts only line
+    // up with the values without them.
+    let raws: Vec<Option<String>> = match (&bound, pspec.keys.first()) {
+        (Bound::List(values), Some(key)) if values.len() == spec.listdatums.len() => spec
+            .listdatums
+            .iter()
+            .map(|v| bound_text(interp, v.as_ref(), key))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let raw_range = |values: &[Option<ast::Node>]| -> Vec<Option<String>> {
+        values
+            .iter()
+            .zip(&pspec.keys)
+            .map(|(v, key)| bound_text(interp, v.as_ref(), key))
+            .collect()
+    };
+    let raws = Raws {
+        list: raws,
+        lower: raw_range(&spec.lowerdatums),
+        upper: raw_range(&spec.upperdatums),
+    };
+    Some((pspec, bound, raws))
 }
 
 /// Whether `relid`'s constraints imply `predicate`, or — for a partitioned
@@ -330,19 +380,73 @@ fn bound_qual(
     match bound {
         Bound::Hash { .. } => None,
         Bound::Default => {
-            // The negation of every other partition's constraint: nothing
-            // to check while there is no other partition, and not modeled
-            // otherwise.
-            let others = super::inherit::children_of(interp, parent)
+            // The negation of every other partition's constraint
+            // (get_qual_for_list / get_qual_for_range for a default): nothing
+            // to check while there is no other partition. Its NOT is pushed
+            // down by eval_const_expressions before the proof.
+            let siblings: Vec<&Bound> = super::inherit::children_of(interp, parent)
                 .into_iter()
                 .filter(|&c| Some(c) != part)
-                .any(|c| {
-                    interp
-                        .partition_bounds
-                        .get(&c)
-                        .is_some_and(|b| !matches!(b, Bound::Default))
-                });
-            (!others).then(Vec::new)
+                .filter_map(|c| interp.partition_bounds.get(&c))
+                .filter(|b| !matches!(b, Bound::Default))
+                .collect();
+            if siblings.is_empty() {
+                return Some(Vec::new());
+            }
+            let others = match spec.strategy {
+                // The key equals one of the siblings' values (the NULL
+                // tested apart, when one of them takes it).
+                Strategy::List => {
+                    let mut values = Vec::new();
+                    for sibling in siblings {
+                        let Bound::List(own) = sibling else {
+                            return None;
+                        };
+                        values.extend(own.iter().cloned());
+                    }
+                    let has_null = values.iter().any(Option::is_none);
+                    values.retain(Option::is_some);
+                    if has_null {
+                        values.push(None);
+                    }
+                    let list = Bound::List(values);
+                    and_or_single(bound_qual(
+                        interp,
+                        parent,
+                        None,
+                        spec,
+                        &list,
+                        &Raws::default(),
+                    )?)
+                }
+                // Every key column IS NOT NULL, and the key within one of
+                // the siblings' ranges (each without its own NULL tests).
+                Strategy::Range => {
+                    let n = spec.keys.len();
+                    let mut arms = Vec::new();
+                    for sibling in siblings {
+                        if !matches!(sibling, Bound::Range { .. }) {
+                            return None;
+                        }
+                        let qual =
+                            bound_qual(interp, parent, None, spec, sibling, &Raws::default())?;
+                        let rest: Vec<Expr> = qual.into_iter().skip(n).collect();
+                        if rest.is_empty() {
+                            return None;
+                        }
+                        arms.push(and_or_single(rest));
+                    }
+                    let mut items: Vec<Expr> = spec
+                        .keys
+                        .iter()
+                        .map(|key| key.name.clone().map(Expr::NotNull))
+                        .collect::<Option<_>>()?;
+                    items.push(or_or_single(arms));
+                    Expr::And(items)
+                }
+                Strategy::Hash => return None,
+            };
+            Some(vec![negate(others)])
         }
         Bound::List(values) => {
             let key = spec.keys.first()?;
@@ -644,6 +748,11 @@ fn check_expr(rel: &Rel<'_>, node: Option<&ast::Node>) -> Expr {
 }
 
 fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
+    aexpr_named(rel, a, operator_name(&a.name)?)
+}
+
+/// [`aexpr`], its operator named `name`.
+fn aexpr_named(rel: &Rel<'_>, a: &ast::AExpr, name: &str) -> Option<Expr> {
     let interp = rel.interp;
     let keys = rel.keys;
     let compared = |column: Option<&ast::Node>, value: Option<&ast::Node>, op: Op| {
@@ -688,11 +797,15 @@ fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
         compared(a.lexpr.as_ref(), a.rexpr.as_ref(), op)
             .or_else(|| compared(a.rexpr.as_ref(), a.lexpr.as_ref(), op.commuted()))
     };
-    if a.kind == AExprKind::AexprOp && operator_name(&a.name) == Some("<>") {
+    if a.kind == AExprKind::AexprOp && name == "<>" {
         // The negator of the btree equality; a boolean key's is folded.
         return Some(negate(boolean(binary(Op::Eq)?)));
     }
-    let op = Op::from_name(operator_name(&a.name)?)?;
+    // `NOT IN (…)` is `<> ALL (…)`: the negation of the `IN`.
+    if a.kind == AExprKind::AexprIn && name == "<>" {
+        return aexpr_named(rel, a, "=").map(negate);
+    }
+    let op = Op::from_name(name)?;
     match a.kind {
         AExprKind::AexprOp => binary(op).map(boolean),
         AExprKind::AexprIn if op == Op::Eq => {
