@@ -7,7 +7,7 @@
 //! and arrays, and whether a relation has row security or rewrite rules.
 //! Everything else they read is already public.
 
-use crate::oid::{PgClassOid, PgOperatorOid, PgProcOid, PgTypeOid};
+use crate::oid::{PgClassOid, PgConstraintOid, PgOperatorOid, PgProcOid, PgTypeOid};
 
 use super::PgCatalog;
 
@@ -94,6 +94,25 @@ impl PgCatalog {
     /// end of the transaction, not at each statement.
     pub fn lint_index_is_deferrable(&self, index: PgClassOid) -> bool {
         self.nonimmediate_indexes.contains(&index)
+    }
+
+    /// The actions, match type and deferrability of the foreign key
+    /// `constraint` (`confupdtype`, `confdeltype`, `confmatchtype`,
+    /// `condeferrable`, `condeferred`): what an added foreign key must share
+    /// with a partition's to adopt it (tryAttachPartitionForeignKey).
+    pub fn lint_foreign_key_options(&self, constraint: PgConstraintOid) -> LintForeignKeyOptions {
+        self.fk_details
+            .get(&constraint)
+            .map_or_else(LintForeignKeyOptions::default, |d| {
+                let (on_update, on_delete, match_type) = d.catalog_codes();
+                LintForeignKeyOptions {
+                    on_update,
+                    on_delete,
+                    match_type,
+                    deferrable: d.deferrable(),
+                    initdeferred: d.initdeferred(),
+                }
+            })
     }
 
     /// Resolve a `TypeName` AST node to a type OID, the way the analyzer
@@ -484,6 +503,46 @@ pub struct LintForeignKey {
     /// from the foreign key referencing the whole table (`conparentid` on
     /// the same referencing relation).
     pub derived: bool,
+}
+
+/// What a foreign key holds beyond its columns (see
+/// [`PgCatalog::lint_foreign_key_options`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LintForeignKeyOptions {
+    /// `a` NO ACTION, `r` RESTRICT, `c` CASCADE, `n` SET NULL, `d` SET
+    /// DEFAULT.
+    pub on_update: char,
+    pub on_delete: char,
+    /// `s` SIMPLE, `f` FULL, `p` PARTIAL.
+    pub match_type: char,
+    pub deferrable: bool,
+    pub initdeferred: bool,
+}
+
+impl Default for LintForeignKeyOptions {
+    fn default() -> Self {
+        LintForeignKeyOptions {
+            on_update: 'a',
+            on_delete: 'a',
+            match_type: 's',
+            deferrable: false,
+            initdeferred: false,
+        }
+    }
+}
+
+impl LintForeignKeyOptions {
+    /// The options a `FOREIGN KEY` constraint clause declares.
+    pub fn of(constraint: &typedpg_pg_query::ast::Constraint) -> Self {
+        let code = |s: &str, default: char| s.chars().next().unwrap_or(default);
+        LintForeignKeyOptions {
+            on_update: code(&constraint.fk_upd_action, 'a'),
+            on_delete: code(&constraint.fk_del_action, 'a'),
+            match_type: code(&constraint.fk_matchtype, 's'),
+            deferrable: constraint.deferrable,
+            initdeferred: constraint.initdeferred,
+        }
+    }
 }
 
 /// What a type modifier limits the values of a column to (see
