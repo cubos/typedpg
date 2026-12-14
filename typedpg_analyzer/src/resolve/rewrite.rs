@@ -485,6 +485,7 @@ fn rewrite_level(
                         } else {
                             "assign"
                         },
+                        super::written_row::Firing::default(),
                     )
                 {
                     errors.execution = Some(err);

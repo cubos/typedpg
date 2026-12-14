@@ -1590,6 +1590,15 @@ fn row_violation<'a>(
         return row_violation(&base, &base_items, &known, snapshot, statement_target);
     }
     let (lands_in, unrouted) = row_relation(tgt, items, known, snapshot, statement_target);
+    // What a trigger's WHEN reads of NEW: the stored constants.
+    let new_value = |name: &str| -> Option<Option<crate::nonnull::Literal>> {
+        let c = tgt.attrs.iter().find(|c| c.attname == name)?;
+        match row_value(tgt, items, known, snapshot, name)? {
+            None => Some(None),
+            Some(v) => known_literal(v, c, snapshot).map(Some),
+        }
+    };
+    let new_value: NewValue<'_> = Some(&new_value);
     let mut violations: Vec<RowViolation> = unrouted.into_iter().collect();
     for (i, val) in items.iter().enumerate() {
         let Some(tc) = target_col_at(tgt, i) else {
@@ -1603,7 +1612,7 @@ fn row_violation<'a>(
         if is_set_to_default(*val) {
             // An explicit DEFAULT that is NULL competes like an omitted
             // column.
-            violations.extend(null_default_violation(tc, snapshot, &lands_in));
+            violations.extend(null_default_violation(tc, snapshot, &lands_in, new_value));
             continue;
         }
         if tgt.discards(tc) {
@@ -1611,7 +1620,7 @@ fn row_violation<'a>(
         }
         match known(i) {
             Known::Null => {
-                if let Some(err) = insert_null_error(tc, snapshot, &lands_in) {
+                if let Some(err) = insert_null_error(tc, snapshot, &lands_in, new_value) {
                     violations.push(RowViolation::of(tc, snapshot, err, lands_in.0));
                 }
             }
@@ -1645,6 +1654,7 @@ fn row_violation<'a>(
         items.len(),
         snapshot,
         &lands_in,
+        new_value,
     ));
     violations.extend(check_violation(
         tgt,
@@ -2408,28 +2418,52 @@ fn null_default_violation(
     c: &crate::pg_catalog::PgAttribute,
     snapshot: &PgCatalog,
     lands_in: &(crate::oid::PgClassOid, String),
+    new_value: NewValue<'_>,
 ) -> Option<RowViolation> {
     if !(c.attnum > 0 && null_default(c, snapshot)) {
         return None;
     }
-    insert_null_error(c, snapshot, lands_in).map(|e| RowViolation::of(c, snapshot, e, lands_in.0))
+    insert_null_error(c, snapshot, lands_in, new_value)
+        .map(|e| RowViolation::of(c, snapshot, e, lands_in.0))
 }
+
+/// What an INSERT row stores in a column, as a trigger's WHEN reads NEW
+/// (see [`crate::resolve::written_row::Firing::new_value`]); `None` when
+/// nothing is known.
+pub(super) type NewValue<'a> = Option<&'a dyn Fn(&str) -> Option<Option<crate::nonnull::Literal>>>;
 
 /// The error storing NULL into target column `c` raises once the row
 /// lands in `lands_in` (see [`null_assignment_error`]): the NOT NULL may
 /// be the partition's own (`PARTITION OF … (b NOT NULL)`), checked there.
+/// Only the triggers of a table (not partitioned) `lands_in` names fire
+/// for the row, and their WHEN reads NEW as `new_value` says.
 pub(super) fn insert_null_error(
     c: &crate::pg_catalog::PgAttribute,
     snapshot: &PgCatalog,
     lands_in: &(crate::oid::PgClassOid, String),
+    new_value: NewValue<'_>,
 ) -> Option<AnalyzeError> {
-    null_assignment_error(c, snapshot, &lands_in.1, "insert").or_else(|| {
+    let firing = crate::resolve::written_row::Firing {
+        lands_in: snapshot
+            .pg_class
+            .get(&lands_in.0)
+            .is_some_and(|r| r.relkind == crate::pg_catalog::RelKind::Table)
+            .then_some(lands_in.0),
+        new_value,
+        ..Default::default()
+    };
+    null_assignment_error(c, snapshot, &lands_in.1, "insert", firing).or_else(|| {
         let leaf = snapshot.attribute_by_name(lands_in.0, &c.attname)?;
         // A BEFORE ROW trigger on the target may replace the NULL too.
         (lands_in.0 != c.attrelid
             && leaf.attnotnull
-            && !before_row_trigger_rewrites(snapshot, c.attrelid, DmlEvent::Insert))
-        .then(|| null_assignment_error(leaf, snapshot, &lands_in.1, "insert"))
+            && !crate::resolve::written_row::before_row_trigger_fires(
+                snapshot,
+                c.attrelid,
+                DmlEvent::Insert,
+                firing,
+            ))
+        .then(|| null_assignment_error(leaf, snapshot, &lands_in.1, "insert", firing))
         .flatten()
     })
 }
@@ -2441,6 +2475,7 @@ fn omitted_not_null_columns(
     given: usize,
     snapshot: &PgCatalog,
     lands_in: &(crate::oid::PgClassOid, String),
+    new_value: NewValue<'_>,
 ) -> Vec<RowViolation> {
     let provided: Vec<&str> = (0..given)
         .filter_map(|i| target_col_at(tgt, i).map(|c| c.attname.as_str()))
@@ -2448,7 +2483,7 @@ fn omitted_not_null_columns(
     tgt.attrs
         .iter()
         .filter(|c| !provided.contains(&c.attname.as_str()))
-        .filter_map(|c| null_default_violation(c, snapshot, lands_in))
+        .filter_map(|c| null_default_violation(c, snapshot, lands_in, new_value))
         .collect()
 }
 
@@ -2980,7 +3015,7 @@ fn analyze_insert_on_conflict(
         &tgt.relname,
         expr::Ctx::new(&conflict_scope, &conflict_null_ctx, snapshot),
         params,
-        false,
+        super::assign::NullCheck::Off,
     )?
     .into_owned();
     if let where_clause @ Some(_) = &on_conflict.where_clause {
@@ -3474,7 +3509,7 @@ fn analyze_update_here(
         &table_relname,
         expr::Ctx::new(&scope, &set_null_ctx, snapshot),
         params,
-        true,
+        super::assign::NullCheck::Update,
     ) {
         Ok(set_list) => set_list,
         Err(e) => {
@@ -3487,7 +3522,7 @@ fn analyze_update_here(
                 &table_relname,
                 expr::Ctx::new(&scope, &set_null_ctx, snapshot),
                 &mut scratch,
-                false,
+                super::assign::NullCheck::Off,
             )
             .is_ok()
             {
@@ -4014,6 +4049,7 @@ pub(crate) fn old_row_knowledge(
 pub(crate) fn update_keeps_values(snapshot: &PgCatalog, relid: crate::oid::PgClassOid) -> bool {
     let before_row_update = |t: &crate::ddl::triggers::Trigger| {
         t.row
+            && t.state.fires()
             && t.timing & crate::ddl::triggers::TRIGGER_TYPE_BEFORE != 0
             && t.events & crate::ddl::triggers::TRIGGER_TYPE_UPDATE != 0
     };
