@@ -278,6 +278,22 @@ impl PgCatalog {
         crate::ddl::tables::partbound::attach_scans(self, parent, part, bound)
     }
 
+    /// Whether adding a partition of `parent` with the non-default `bound`
+    /// (`CREATE TABLE … PARTITION OF` or `ATTACH PARTITION`) makes
+    /// PostgreSQL scan its default partition `default` for rows the new
+    /// partition would take: `false` only when the default's validated
+    /// CHECK and NOT NULL constraints (or, for a partitioned default, each
+    /// of its partitions') provably exclude the new bound, as PostgreSQL's
+    /// own proof (`check_default_partition_contents`) would find.
+    pub fn lint_default_partition_scans(
+        &self,
+        parent: PgClassOid,
+        default: PgClassOid,
+        bound: &typedpg_pg_query::ast::PartitionBoundSpec,
+    ) -> bool {
+        crate::ddl::tables::partbound::default_partition_scans(self, parent, default, bound)
+    }
+
     /// The default partition of the partitioned table `relid`, if it has
     /// one.
     pub fn lint_default_partition(&self, relid: PgClassOid) -> Option<PgClassOid> {
