@@ -120,13 +120,15 @@ pub(crate) fn timing_word(timing: i32) -> &'static str {
 }
 
 /// `EnableDisableTrigger` for `ALTER TABLE ... ENABLE / DISABLE TRIGGER
-/// name`: the trigger `name` of `relid` fires as `state` from now on — its
-/// clones on a partitioned table's partitions too, unless the command said
-/// `ONLY`.
+/// name`: the trigger `name` of `relid` fires as `state` from now on — and,
+/// when `recurse` (no `ONLY`), so do its clones on a partitioned table's
+/// partitions, down every level: PG visits each partition's trigger whose
+/// `tgparentid` is the one it just changed, a row trigger's clone.
 pub(crate) fn set_trigger_state(
     interp: &mut PgCatalog,
     relid: PgClassOid,
     cmd: &typedpg_pg_query::ast::AlterTableCmd,
+    recurse: bool,
     state: TriggerState,
 ) -> Result<(), DdlError> {
     if !interp
@@ -143,23 +145,40 @@ pub(crate) fn set_trigger_state(
                 .map_or("", |c| c.relname.as_str())
         )));
     }
-    let partitioned = interp
-        .pg_class
-        .get(&relid)
-        .is_some_and(|c| c.relkind == RelKind::Partitioned);
-    let targets = if cmd.recurse && partitioned {
-        super::tables::inherit::all_inheritors(interp, relid)
-    } else {
-        vec![relid]
-    };
-    for rel in targets {
-        if let Some(triggers) = interp.triggers.get_mut(&rel) {
-            for trigger in triggers.iter_mut().filter(|t| t.name == cmd.name) {
-                trigger.state = state;
-            }
+    set_state_with_clones(interp, relid, &cmd.name, None, recurse, state);
+    Ok(())
+}
+
+/// Sets the state of `rel`'s trigger `name` (the clone of `parent`'s, when
+/// given), then of its clones on `rel`'s partitions when `recurse` and it is
+/// a row trigger of a partitioned table.
+fn set_state_with_clones(
+    interp: &mut PgCatalog,
+    rel: PgClassOid,
+    name: &str,
+    parent: Option<PgClassOid>,
+    recurse: bool,
+    state: TriggerState,
+) {
+    let mut row = false;
+    if let Some(triggers) = interp.triggers.get_mut(&rel) {
+        for trigger in triggers
+            .iter_mut()
+            .filter(|t| t.name == name && (parent.is_none() || t.parent == parent))
+        {
+            trigger.state = state;
+            row |= trigger.row;
         }
     }
-    Ok(())
+    let partitioned = interp
+        .pg_class
+        .get(&rel)
+        .is_some_and(|c| c.relkind == RelKind::Partitioned);
+    if recurse && row && partitioned {
+        for part in partitions_of(interp, rel) {
+            set_state_with_clones(interp, part, name, Some(rel), recurse, state);
+        }
+    }
 }
 
 /// `EnableDisableTrigger` for `ENABLE / DISABLE TRIGGER ALL | USER`: every
@@ -1052,4 +1071,90 @@ fn rename_with_clones(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tgenabled` of every trigger named `name`, by relation name, sorted.
+    fn states(db: &PgCatalog, name: &str) -> Vec<(String, TriggerState)> {
+        let mut out: Vec<_> = db
+            .triggers
+            .iter()
+            .flat_map(|(rel, ts)| {
+                let relname = db.pg_class.get(rel).map(|c| c.relname.clone());
+                ts.iter()
+                    .filter(|t| t.name == name)
+                    .map(move |t| (relname.clone().unwrap_or_default(), t.state))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    const SCHEMA: &str = "
+        CREATE TABLE p (id int NOT NULL, v int NOT NULL) PARTITION BY LIST (id);
+        CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2) PARTITION BY LIST (id);
+        CREATE TABLE p1a PARTITION OF p1 FOR VALUES IN (1, 2);
+        CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3);
+        CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+        CREATE TRIGGER trg BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION f();
+        CREATE TRIGGER other BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION f();";
+
+    fn all(state: TriggerState) -> Vec<(String, TriggerState)> {
+        ["p", "p1", "p1a", "p2"]
+            .map(|r| (r.to_owned(), state))
+            .to_vec()
+    }
+
+    /// What PostgreSQL 19's `pg_trigger.tgenabled` says after each command:
+    /// the named form reaches every partition's clone, down every level,
+    /// unless ONLY is written; the other triggers keep their state.
+    #[test]
+    fn named_enable_disable_reaches_the_partitions_clones() {
+        use TriggerState::*;
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(SCHEMA).unwrap();
+        for (sql, state) in [
+            ("ALTER TABLE p DISABLE TRIGGER trg;", Disabled),
+            ("ALTER TABLE p ENABLE TRIGGER trg;", Origin),
+            ("ALTER TABLE p ENABLE REPLICA TRIGGER trg;", Replica),
+            ("ALTER TABLE p ENABLE ALWAYS TRIGGER trg;", Always),
+            ("ALTER TABLE p ENABLE TRIGGER trg;", Origin),
+        ] {
+            db.apply_sql(sql).unwrap();
+            assert_eq!(states(&db, "trg"), all(state), "{sql}");
+            assert_eq!(states(&db, "other"), all(Origin), "{sql}");
+        }
+
+        // ONLY: the partitioned table alone.
+        db.apply_sql("ALTER TABLE ONLY p DISABLE TRIGGER trg;")
+            .unwrap();
+        let mut only = all(Origin);
+        only[0].1 = Disabled;
+        assert_eq!(states(&db, "trg"), only);
+
+        // ALL and USER still recurse.
+        db.apply_sql("ALTER TABLE p DISABLE TRIGGER ALL;").unwrap();
+        assert_eq!(states(&db, "trg"), all(Disabled));
+        db.apply_sql("ALTER TABLE p ENABLE TRIGGER USER;").unwrap();
+        assert_eq!(states(&db, "other"), all(Origin));
+
+        // A partition created or attached later clones the disabled state.
+        db.apply_sql(
+            "ALTER TABLE p DISABLE TRIGGER trg;
+             CREATE TABLE p3 PARTITION OF p FOR VALUES IN (4);
+             CREATE TABLE p4 (id int NOT NULL, v int NOT NULL);
+             ALTER TABLE p ATTACH PARTITION p4 FOR VALUES IN (5);",
+        )
+        .unwrap();
+        let later = states(&db, "trg");
+        assert!(
+            later.iter().all(|(_, s)| *s == Disabled) && later.len() == 6,
+            "{later:?}"
+        );
+        assert_eq!(states(&db, "other").len(), 6);
+        assert!(states(&db, "other").iter().all(|(_, s)| *s == Origin));
+    }
 }
