@@ -15,9 +15,13 @@
 //! This module rebuilds the partition constraint and runs a faithful subset
 //! of predtest: the `AND` / `OR` recursion, `equal()` atoms, `x IS NOT NULL`
 //! and `x IS NULL` tests, and the btree implication of `key op constant`
-//! comparisons (`<`, `<=`, `=`, `>=`, `>`), an `IN` list or `= ANY (ARRAY
-//! […])` (up to predtest's 100 elements) being an `OR` of equalities and
-//! `BETWEEN` an `AND`. Constants compare across types where predtest's
+//! comparisons (`<`, `<=`, `=`, `<>`, `>=`, `>`), an `IN` list or `= ANY
+//! (ARRAY […])` (up to predtest's 100 elements) being an `OR` of
+//! equalities, a longer one an opaque atom proven only by an identical one,
+//! and `BETWEEN` an `AND`. The `CHECK` is read as eval_const_expressions
+//! leaves it: `NOT` pushed down (negate_clause), a cast of the column to
+//! its own type dropped, operators over integer and `numeric` constants
+//! folded; a column may be qualified with its relation's name. Constants compare across types where predtest's
 //! test operator is immutable and the analyzer compares them exactly: the
 //! integer types among themselves, `date` against `timestamp`, and an
 //! integer constant folded into a `numeric` or `float8` key's type. A
@@ -183,6 +187,10 @@ enum Expr {
     NotNull(String),
     IsNull(String),
     Cmp(String, Op, Val),
+    /// `col = ANY (ARRAY[…])` past [`MAX_SAOP_ARRAY_SIZE`] elements: an
+    /// opaque atom predtest proves only by an `equal()` one — the same
+    /// values, of the same type, in the same order.
+    Saop(String, Vec<Val>),
     /// A boolean column (`b`) or its negation (`NOT b`): what
     /// eval_const_expressions makes of `b = true`, `b <> true`, `NOT b`, ….
     Bool(String, bool),
@@ -197,6 +205,8 @@ enum Op {
     Eq,
     Ge,
     Gt,
+    /// `<>`: the negator of the btree equality (predtest's `COMPARE_NE`).
+    Ne,
 }
 
 impl Op {
@@ -219,7 +229,36 @@ impl Op {
             Op::Eq => Op::Eq,
             Op::Ge => Op::Le,
             Op::Gt => Op::Lt,
+            Op::Ne => Op::Ne,
         }
+    }
+
+    /// The negator (`get_negator`): `NOT (x < 5)` is `x >= 5`.
+    fn negated(self) -> Op {
+        match self {
+            Op::Lt => Op::Ge,
+            Op::Le => Op::Gt,
+            Op::Eq => Op::Ne,
+            Op::Ge => Op::Lt,
+            Op::Gt => Op::Le,
+            Op::Ne => Op::Eq,
+        }
+    }
+}
+
+/// `NOT expr` as eval_const_expressions leaves it (negate_clause,
+/// src/backend/optimizer/prep/prepqual.c): De Morgan over `AND` / `OR`, a
+/// comparison's negator, `IS NULL` and `IS NOT NULL` swapped. What it
+/// keeps under an explicit `NOT` is an atom nothing here proves.
+fn negate(expr: Expr) -> Expr {
+    match expr {
+        Expr::And(items) => Expr::Or(items.into_iter().map(negate).collect()),
+        Expr::Or(items) => Expr::And(items.into_iter().map(negate).collect()),
+        Expr::NotNull(col) => Expr::IsNull(col),
+        Expr::IsNull(col) => Expr::NotNull(col),
+        Expr::Cmp(col, op, val) => Expr::Cmp(col, op.negated(), val),
+        Expr::Bool(col, value) => Expr::Bool(col, !value),
+        Expr::Saop(..) | Expr::Other => Expr::Other,
     }
 }
 
@@ -310,6 +349,8 @@ fn bound_qual(
             let key = spec.keys.first()?;
             let col = column(key)?;
             let has_null = values.iter().any(Option::is_none);
+            let integer_key =
+                [oid::INT2, oid::INT4, oid::INT8].contains(&interp.unwrap_domain(key.type_oid));
             let elems: Vec<Expr> = values
                 .iter()
                 .enumerate()
@@ -322,9 +363,23 @@ fn bound_qual(
                     ))
                 })
                 .collect();
-            if elems.len() > MAX_SAOP_ARRAY_SIZE {
-                return None;
-            }
+            let elems = if elems.len() > MAX_SAOP_ARRAY_SIZE {
+                // An opaque `= ANY (ARRAY[…])` (the duplicates already
+                // dropped, the NULL tested apart): an integer's value is
+                // its stored datum; another type's needs the text it was
+                // read from, the same text reading to the same datum.
+                let vals = elems
+                    .into_iter()
+                    .map(|e| match e {
+                        Expr::Cmp(_, _, val) if integer_key => Some(Val { raw: None, ..val }),
+                        Expr::Cmp(_, _, val) if val.raw.is_some() => Some(val),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>();
+                vec![vals.map_or(Expr::Other, |vals| Expr::Saop(col.clone(), vals))]
+            } else {
+                elems
+            };
             // One value is an `=` operator (make_partition_op_expr), which
             // eval_const_expressions folds to `b` / `NOT b` for a boolean
             // key; several are a `= ANY (ARRAY[…])`, left as is.
@@ -527,43 +582,49 @@ fn constraints(interp: &PgCatalog, relid: PgClassOid, keys: &[(&str, &PartKey)])
         let crate::ddl::tables::check_inherit::StoredExpr::Written(expr) = &def.expr else {
             continue;
         };
-        out.push(check_expr(interp, (**expr).as_ref(), &comparable));
+        let rel = Rel {
+            interp,
+            relid,
+            keys: &comparable,
+        };
+        out.push(check_expr(&rel, (**expr).as_ref()));
     }
     out
 }
 
-/// A `CHECK` expression as predtest reads it.
-fn check_expr(interp: &PgCatalog, node: Option<&ast::Node>, keys: &[(&str, &PartKey)]) -> Expr {
+/// The relation a `CHECK` is read on: its key columns, and its name for
+/// a qualified column reference.
+struct Rel<'a> {
+    interp: &'a PgCatalog,
+    relid: PgClassOid,
+    keys: &'a [(&'a str, &'a PartKey)],
+}
+
+/// A `CHECK` expression as predtest reads it, once eval_const_expressions
+/// ran.
+fn check_expr(rel: &Rel<'_>, node: Option<&ast::Node>) -> Expr {
+    let interp = rel.interp;
     let Some(node) = node else {
         return Expr::Other;
     };
     match node {
         ast::Node::BoolExpr(b) => {
-            let args = || {
-                b.args
-                    .iter()
-                    .map(|a| check_expr(interp, a.as_ref(), keys))
-                    .collect()
-            };
+            let args = || b.args.iter().map(|a| check_expr(rel, a.as_ref())).collect();
             match b.boolop {
                 BoolExprType::AndExpr => Expr::And(args()),
                 BoolExprType::OrExpr => Expr::Or(args()),
                 // eval_const_expressions negates the argument
-                // (negate_clause): `NOT b` stays, `NOT NOT b` is `b`.
-                // Other negations are not modeled.
+                // (negate_clause).
                 BoolExprType::NotExpr => match b.args.as_slice() {
-                    [arg] => match check_expr(interp, arg.as_ref(), keys) {
-                        Expr::Bool(col, value) => Expr::Bool(col, !value),
-                        _ => Expr::Other,
-                    },
+                    [arg] => negate(check_expr(rel, arg.as_ref())),
                     _ => Expr::Other,
                 },
             }
         }
         // A bare boolean key column.
-        ast::Node::ColumnRef(_) => match column_name(Some(node)) {
+        ast::Node::ColumnRef(_) | ast::Node::TypeCast(_) => match column_name(rel, Some(node)) {
             Some(col)
-                if keys.iter().any(|(name, key)| {
+                if rel.keys.iter().any(|(name, key)| {
                     *name == col && interp.unwrap_domain(key.type_oid) == oid::BOOL
                 }) =>
             {
@@ -571,21 +632,23 @@ fn check_expr(interp: &PgCatalog, node: Option<&ast::Node>, keys: &[(&str, &Part
             }
             _ => Expr::Other,
         },
-        ast::Node::NullTest(t) => match column_name(t.arg.as_ref()) {
+        ast::Node::NullTest(t) => match column_name(rel, t.arg.as_ref()) {
             Some(col) if !t.argisrow => match t.nulltesttype {
                 NullTestType::IsNotNull => Expr::NotNull(col.to_owned()),
                 NullTestType::IsNull => Expr::IsNull(col.to_owned()),
             },
             _ => Expr::Other,
         },
-        ast::Node::AExpr(a) => aexpr(interp, a, keys).unwrap_or(Expr::Other),
+        ast::Node::AExpr(a) => aexpr(rel, a).unwrap_or(Expr::Other),
         _ => Expr::Other,
     }
 }
 
-fn aexpr(interp: &PgCatalog, a: &ast::AExpr, keys: &[(&str, &PartKey)]) -> Option<Expr> {
+fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
+    let interp = rel.interp;
+    let keys = rel.keys;
     let compared = |column: Option<&ast::Node>, value: Option<&ast::Node>, op: Op| {
-        let col = column_name(column)?;
+        let col = column_name(rel, column)?;
         let (_, key) = keys.iter().find(|(name, _)| *name == col)?;
         Some(Expr::Cmp(
             col.to_owned(),
@@ -627,10 +690,8 @@ fn aexpr(interp: &PgCatalog, a: &ast::AExpr, keys: &[(&str, &PartKey)]) -> Optio
             .or_else(|| compared(a.rexpr.as_ref(), a.lexpr.as_ref(), op.commuted()))
     };
     if a.kind == AExprKind::AexprOp && operator_name(&a.name) == Some("<>") {
-        return match boolean(binary(Op::Eq)?) {
-            Expr::Bool(col, value) => Some(Expr::Bool(col, !value)),
-            _ => None,
-        };
+        // The negator of the btree equality; a boolean key's is folded.
+        return Some(negate(boolean(binary(Op::Eq)?)));
     }
     let op = Op::from_name(operator_name(&a.name)?)?;
     match a.kind {
@@ -644,12 +705,18 @@ fn aexpr(interp: &PgCatalog, a: &ast::AExpr, keys: &[(&str, &PartKey)]) -> Optio
             if let [value] = list.items.as_slice() {
                 return compared(a.lexpr.as_ref(), value.as_ref(), Op::Eq).map(boolean);
             }
+            if list.items.len() > MAX_SAOP_ARRAY_SIZE {
+                return long_list(rel, a.lexpr.as_ref(), &list.items);
+            }
             equalities(&list.items, |v| compared(a.lexpr.as_ref(), v, Op::Eq))
         }
         AExprKind::AexprOpAny if op == Op::Eq => {
             let Some(ast::Node::AArrayExpr(array)) = a.rexpr.as_ref() else {
                 return None;
             };
+            if array.elements.len() > MAX_SAOP_ARRAY_SIZE {
+                return long_list(rel, a.lexpr.as_ref(), &array.elements);
+            }
             equalities(&array.elements, |v| compared(a.lexpr.as_ref(), v, Op::Eq))
         }
         _ => None,
@@ -671,6 +738,67 @@ fn equalities(
     Some(Expr::Or(arms))
 }
 
+/// `col IN (…)` / `col = ANY (ARRAY[…])` past [`MAX_SAOP_ARRAY_SIZE`]
+/// elements: the opaque atom [`Expr::Saop`], only where its folded array
+/// is the one the bound's would be — every element a non-NULL constant
+/// coerced to the key's own type. transformAExprIn coerces the elements to
+/// the common type of the column and them (select_common_type): for an
+/// integer key, the widest integer type written must be the key's; any
+/// other key takes only literals read as its type (untyped, or cast to
+/// it), each compared by the text it was read from.
+fn long_list(
+    rel: &Rel<'_>,
+    column: Option<&ast::Node>,
+    elements: &[Option<ast::Node>],
+) -> Option<Expr> {
+    let interp = rel.interp;
+    let col = column_name(rel, column)?;
+    let (_, key) = rel.keys.iter().find(|(name, _)| *name == col)?;
+    let base = interp.unwrap_domain(key.type_oid);
+    let key_int = crate::fold::IntType::of(base);
+    let mut widest = key_int;
+    let mut vals = Vec::with_capacity(elements.len());
+    for element in elements {
+        let element = element.as_ref()?;
+        let (literal, cast) = match element {
+            ast::Node::AConst(c) => (c, None),
+            ast::Node::TypeCast(tc) => match tc.arg.as_ref()? {
+                ast::Node::AConst(c) => (c, Some(crate::nonnull::cast_target(tc, interp)?)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if literal.isnull {
+            return None;
+        }
+        let val = check_value(interp, element, key)?;
+        if let Some(key_int) = key_int {
+            let written = match (cast, literal.val.as_ref()?) {
+                (Some(target), _) => Some(crate::fold::IntType::of(target)?),
+                (None, ast::AConstValue::String(_)) => None,
+                (None, ast::AConstValue::Integer(_)) => Some(crate::fold::IntType::Int4),
+                (None, ast::AConstValue::Float(f)) => {
+                    let v = crate::literal_input::parse_pg_integer(&f.fval)?;
+                    i64::try_from(v).ok()?;
+                    Some(crate::fold::IntType::Int8)
+                }
+                _ => return None,
+            };
+            widest = widest.max(written).max(Some(key_int));
+            vals.push(Val { raw: None, ..val });
+        } else {
+            match (cast, literal.val.as_ref()?) {
+                (None, ast::AConstValue::String(_)) => {}
+                (Some(target), ast::AConstValue::String(_)) if target == key.type_oid => {}
+                _ => return None,
+            }
+            val.raw.as_ref()?;
+            vals.push(val);
+        }
+    }
+    (widest == key_int).then(|| Expr::Saop(col.to_owned(), vals))
+}
+
 /// The operator an `A_Expr` names, unqualified or in `pg_catalog` (where
 /// the built-in comparisons are).
 fn operator_name(name: &[Option<ast::Node>]) -> Option<&str> {
@@ -684,13 +812,53 @@ fn operator_name(name: &[Option<ast::Node>]) -> Option<&str> {
     }
 }
 
-/// The column a plain one-name column reference names.
-fn column_name(node: Option<&ast::Node>) -> Option<&str> {
-    let Some(ast::Node::ColumnRef(c)) = node else {
-        return None;
-    };
-    match c.fields.as_slice() {
-        [field] => crate::ddl::util::node_string(field.as_ref()),
+/// The column a `CHECK`'s column reference names, as the parser leaves
+/// it: `col`, or qualified with the relation's own name (`t.col`,
+/// `schema.t.col`), under any casts to the column's own type and type
+/// modifier — coerce_type returns the column itself for its own type, and
+/// coerce_type_typmod skips a typmod it already has
+/// (src/backend/parser/parse_coerce.c). A cast to a domain over that type,
+/// or without the column's typmod, leaves a `CoerceToDomain` /
+/// `RelabelType` the proof doesn't see through.
+fn column_name<'a>(rel: &Rel<'_>, node: Option<&'a ast::Node>) -> Option<&'a str> {
+    let interp = rel.interp;
+    match node? {
+        ast::Node::ColumnRef(c) => {
+            let names = c
+                .fields
+                .iter()
+                .map(|f| crate::ddl::util::node_string(f.as_ref()))
+                .collect::<Option<Vec<&str>>>()?;
+            let class = || interp.pg_class.get(&rel.relid);
+            match names.as_slice() {
+                [col] => Some(col),
+                [table, col] if class()?.relname == *table => Some(col),
+                [schema, table, col]
+                    if class().is_some_and(|c| {
+                        c.relname == *table
+                            && interp.namespace_name(c.relnamespace) == Some(*schema)
+                    }) =>
+                {
+                    Some(col)
+                }
+                _ => None,
+            }
+        }
+        ast::Node::TypeCast(tc) => {
+            let col = column_name(rel, tc.arg.as_ref())?;
+            let type_name = tc.type_name.as_ref()?;
+            if type_name.pct_type || type_name.setof || !type_name.array_bounds.is_empty() {
+                return None;
+            }
+            let target = crate::ddl::util::resolve_type_name(type_name, interp)?;
+            let typmod = if type_name.typmods.is_empty() {
+                None
+            } else {
+                Some(crate::typmod::encode(interp, target, type_name).ok()??)
+            };
+            let attribute = interp.attribute_by_name(rel.relid, col)?;
+            (attribute.atttypid == target && attribute.atttypmod == typmod).then_some(col)
+        }
         _ => None,
     }
 }
@@ -722,6 +890,7 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
             }
             _ => return None,
         },
+        ast::Node::AExpr(_) => return folded(interp, v, base),
         _ => return None,
     };
     let integer = |t: crate::oid::PgTypeOid| [oid::INT2, oid::INT4, oid::INT8].contains(&t);
@@ -834,6 +1003,35 @@ fn bound_text(interp: &PgCatalog, node: Option<&ast::Node>, key: &PartKey) -> Op
     literal_text(node)
 }
 
+/// An operator over constants (`+1000`, `1000 + 0`, `500 * 4`), as
+/// eval_const_expressions folds it before the proof (crate::fold): its
+/// value under the rules [`check_value`] applies to a literal of its type.
+/// An integer compares with an integer key in one btree family, and is
+/// coerced to a `numeric` or `float8` key's type; a `numeric` compares
+/// with a `numeric` key only — against an integer key PostgreSQL casts the
+/// column instead.
+fn folded(interp: &PgCatalog, v: &ast::Node, base: crate::oid::PgTypeOid) -> Option<Val> {
+    let value = crate::fold::fold(Some(v), interp)?.ok()?;
+    let datum = match (value, base) {
+        (crate::fold::Value::Int(i, _), oid::INT2 | oid::INT4 | oid::INT8) => Datum::Int(i),
+        (crate::fold::Value::Int(i, _), oid::FLOAT8) => {
+            Datum::Float(super::float_key(i64::try_from(i).ok()? as f64))
+        }
+        (crate::fold::Value::Int(i, _), oid::NUMERIC) => {
+            Datum::Numeric(NumericKey::parse(&i.to_string())?)
+        }
+        (crate::fold::Value::Numeric(text), oid::NUMERIC) => {
+            Datum::Numeric(NumericKey::parse(&text)?)
+        }
+        _ => return None,
+    };
+    Some(Val {
+        datum,
+        raw: None,
+        days: false,
+    })
+}
+
 /// A literal's text (`'2024-01-01'`, `1000`, `'x'::text`'s `x`), the cast
 /// left out.
 fn literal_text(node: Option<&ast::Node>) -> Option<String> {
@@ -881,6 +1079,17 @@ fn atom_implies(clause: &Expr, predicate: &Expr) -> bool {
     match (clause, predicate) {
         (Expr::NotNull(a), Expr::NotNull(b)) | (Expr::IsNull(a), Expr::IsNull(b)) => a == b,
         (Expr::Bool(a, x), Expr::Bool(b, y)) => a == b && x == y,
+        // equal(): the same values, in the same order.
+        (Expr::Saop(a, xs), Expr::Saop(b, ys)) => {
+            a == b
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| {
+                    x.days == y.days
+                        && x.datum != Datum::Opaque
+                        && x.datum == y.datum
+                        && x.raw == y.raw
+                })
+        }
         // An `= ANY (ARRAY[…])` element is a `b = true` / `b = false` that
         // was never folded: it implies `b` / `NOT b`.
         (
@@ -908,6 +1117,13 @@ fn atom_implies(clause: &Expr, predicate: &Expr) -> bool {
                 (Le, Eq | Lt | Le) => order != Ordering::Greater,
                 (Lt, Eq | Le) => order == Ordering::Less,
                 (Lt, Lt) => order != Ordering::Greater,
+                // RC_implic_table's `<>` column.
+                (Ne, Eq) => order != Ordering::Equal,
+                (Ne, Lt) => order != Ordering::Greater,
+                (Ne, Le) => order == Ordering::Less,
+                (Ne, Ge) => order == Ordering::Greater,
+                (Ne, Gt) => order != Ordering::Less,
+                (Ne, Ne) => order == Ordering::Equal,
                 _ => false,
             }
         }
@@ -971,6 +1187,71 @@ mod tests {
             Expr::And(vec![cmp(Op::Ge, 100), cmp(Op::Lt, 200)]),
         ]);
         assert!(implies(&clause, &predicate));
+    }
+
+    #[test]
+    fn not_equal_follows_predtest_implication_table() {
+        use Op::*;
+        for (clause, predicate, implied) in [
+            (cmp(Eq, 4), cmp(Ne, 5), true),
+            (cmp(Eq, 5), cmp(Ne, 5), false),
+            (cmp(Lt, 5), cmp(Ne, 5), true),
+            (cmp(Lt, 6), cmp(Ne, 5), false),
+            (cmp(Le, 4), cmp(Ne, 5), true),
+            (cmp(Le, 5), cmp(Ne, 5), false),
+            (cmp(Ge, 6), cmp(Ne, 5), true),
+            (cmp(Ge, 5), cmp(Ne, 5), false),
+            (cmp(Gt, 5), cmp(Ne, 5), true),
+            (cmp(Gt, 4), cmp(Ne, 5), false),
+            (cmp(Ne, 5), cmp(Ne, 5), true),
+            (cmp(Ne, 5), cmp(Ne, 6), false),
+            (cmp(Ne, 5), cmp(Ge, 5), false),
+        ] {
+            assert_eq!(
+                implies(&clause, &predicate),
+                implied,
+                "{clause:?} => {predicate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn negation_is_pushed_down_as_negate_clause_does() {
+        // NOT (k < 1000 OR k >= 2000) is k >= 1000 AND k < 2000.
+        let negated = negate(Expr::Or(vec![cmp(Op::Lt, 1000), cmp(Op::Ge, 2000)]));
+        let bound = Expr::And(vec![cmp(Op::Ge, 1000), cmp(Op::Lt, 2000)]);
+        assert!(implies(&negated, &bound));
+        // NOT (k < 1000 AND k >= 2000) is an OR: it proves nothing.
+        let negated = negate(Expr::And(vec![cmp(Op::Lt, 1000), cmp(Op::Ge, 2000)]));
+        assert!(!implies(&negated, &bound));
+        assert!(matches!(
+            negate(Expr::IsNull("k".to_owned())),
+            Expr::NotNull(_)
+        ));
+        assert!(matches!(negate(cmp(Op::Eq, 1)), Expr::Cmp(_, Op::Ne, _)));
+        assert!(matches!(
+            negate(Expr::Bool("b".to_owned(), true)),
+            Expr::Bool(_, false)
+        ));
+        assert!(matches!(
+            negate(Expr::Saop("k".to_owned(), vec![int(1)])),
+            Expr::Other
+        ));
+    }
+
+    #[test]
+    fn a_long_list_is_proven_only_by_an_identical_one() {
+        let saop =
+            |values: &[i128]| Expr::Saop("k".to_owned(), values.iter().map(|&v| int(v)).collect());
+        let values: Vec<i128> = (1..=101).collect();
+        assert!(implies(&saop(&values), &saop(&values)));
+        let mut reordered = values.clone();
+        reordered.rotate_right(1);
+        assert!(!implies(&saop(&reordered), &saop(&values)));
+        assert!(!implies(&saop(&values[..100]), &saop(&values)));
+        // Its elements prove nothing of an equal list's.
+        let or = Expr::Or(values.iter().map(|&v| cmp(Op::Eq, v)).collect());
+        assert!(!implies(&or, &saop(&values)));
     }
 
     #[test]

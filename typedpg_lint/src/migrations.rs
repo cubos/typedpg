@@ -8518,6 +8518,182 @@ mod tests {
         );
     }
 
+    /// The CHECK shapes eval_const_expressions rewrites before the proof:
+    /// `NOT` pushed down (negate_clause), a cast of the column to its own
+    /// type dropped, a column qualified with its table, operators over
+    /// constants folded, and a long `IN` list proven only by an identical
+    /// one. Each `pg` is what PostgreSQL 19.0 did (`true`: it scanned,
+    /// `verifying table`), measured with these tables and
+    /// `client_min_messages = debug1`; `lint` is what the rule reports.
+    #[test]
+    fn attach_partition_scan_proves_rewritten_check_shapes() {
+        let list = |from: i32, to: i32| {
+            (from..=to)
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let l101 = list(1, 101);
+        let id = "id integer NOT NULL";
+        let range = "RANGE (id)";
+        let thousands = "FOR VALUES FROM (1000) TO (2000)";
+        let check =
+            |c: &str| format!("ALTER TABLE measurements_new ADD CONSTRAINT bound CHECK ({c});");
+        let in_list = |values: &str| check(&format!("id IN ({values})"));
+        let values = |values: &str| format!("FOR VALUES IN ({values})");
+        for (columns, key, before, bound, pg, lint) in [
+            // C: NOT over comparisons and over OR / AND.
+            (id, range, check("NOT (id < 1000 OR id >= 2000)"), thousands.to_owned(), false, false),
+            (id, range, check("id >= 1000 AND NOT (id >= 2000)"), thousands.to_owned(), false, false),
+            (id, range, check("NOT (id < 1000)"), thousands.to_owned(), true, true),
+            (id, range, check("NOT (id < 1000 AND id >= 2000)"), thousands.to_owned(), true, true),
+            (id, range, check("id <> 5 AND id >= 1000 AND id < 2000"), thousands.to_owned(), false, false),
+            (
+                "id integer",
+                range,
+                check("NOT (id IS NULL OR id < 1000 OR id >= 2000)"),
+                thousands.to_owned(),
+                false,
+                false,
+            ),
+            ("id integer", range, check("NOT (id < 1000 OR id >= 2000)"), thousands.to_owned(), true, true),
+            // A CHECK still NOT VALID proves nothing.
+            (
+                id,
+                range,
+                "ALTER TABLE measurements_new ADD CONSTRAINT bound
+                     CHECK (NOT (id < 1000 OR id >= 2000)) NOT VALID;"
+                    .to_owned(),
+                thousands.to_owned(),
+                true,
+                true,
+            ),
+            // D: a cast to the column's own type, a qualified column.
+            (id, range, check("id::integer >= 1000 AND id::integer < 2000"), thousands.to_owned(), false, false),
+            (id, range, check("id::bigint >= 1000 AND id::bigint < 2000"), thousands.to_owned(), true, true),
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_int AS integer CHECK (VALUE > 0); {}",
+                    check("id::d_int >= 1000 AND id::d_int < 2000")
+                ),
+                thousands.to_owned(),
+                true,
+                true,
+            ),
+            // A domain without constraints is relabeled away by the
+            // planner (PostgreSQL proves it); the rule still reports.
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_int AS integer; {}",
+                    check("id::d_int >= 1000 AND id::d_int < 2000")
+                ),
+                thousands.to_owned(),
+                false,
+                true,
+            ),
+            (
+                "d date NOT NULL",
+                "RANGE (d)",
+                "ALTER TABLE measurements_new ADD CONSTRAINT bound
+                     CHECK (d::date >= '2024-01-01' AND d::date < '2024-02-01');"
+                    .to_owned(),
+                "FOR VALUES FROM ('2024-01-01') TO ('2024-02-01')".to_owned(),
+                false,
+                false,
+            ),
+            (
+                "id bigint NOT NULL",
+                range,
+                "ALTER TABLE measurements_new ADD CONSTRAINT bound
+                     CHECK (id::bigint >= 1000 AND id::bigint < 2000) NOT VALID;
+                 ALTER TABLE measurements_new VALIDATE CONSTRAINT bound;"
+                    .to_owned(),
+                thousands.to_owned(),
+                false,
+                false,
+            ),
+            (
+                "id bigint NOT NULL",
+                range,
+                "ALTER TABLE measurements_new ADD CONSTRAINT bound
+                     CHECK (measurements_new.id >= 1000 AND public.measurements_new.id < 2000) NOT VALID;
+                 ALTER TABLE measurements_new VALIDATE CONSTRAINT bound;"
+                    .to_owned(),
+                thousands.to_owned(),
+                false,
+                false,
+            ),
+            // E: operators over constants.
+            (id, range, check("id >= +1000 AND id < +2000"), thousands.to_owned(), false, false),
+            (id, range, check("id >= 1000 + 0 AND id < 500 * 4"), thousands.to_owned(), false, false),
+            (id, range, check("id >= 1000.0 + 0 AND id < 2000"), thousands.to_owned(), true, true),
+            // F: more than 100 values, proven only by the same list.
+            (id, "LIST (id)", in_list(&l101), values(&l101), false, false),
+            (id, "LIST (id)", in_list(&format!("101, {}", list(1, 100))), values(&l101), true, true),
+            (id, "LIST (id)", in_list(&format!("1, {l101}")), values(&l101), true, true),
+            (id, "LIST (id)", in_list(&list(1, 102)), values(&l101), true, true),
+            (id, "LIST (id)", in_list(&format!("{l101}, NULL")), values(&l101), true, true),
+            (id, "LIST (id)", in_list(&l101), values(&format!("1, {l101}")), false, false),
+            ("id integer", "LIST (id)", in_list(&l101), values(&format!("{l101}, NULL")), false, false),
+            (id, "LIST (id)", check(&format!("id = ANY (ARRAY[{l101}])")), values(&l101), false, false),
+            ("id bigint NOT NULL", "LIST (id)", in_list(&l101), values(&l101), false, false),
+            ("id smallint NOT NULL", "LIST (id)", in_list(&l101), values(&l101), true, true),
+            (
+                id,
+                "LIST (id)",
+                in_list(&format!("{}, 3000000000", list(1, 100))),
+                values(&format!("{}, 101", list(1, 100))),
+                true,
+                true,
+            ),
+        ] {
+            let reported = !attach_scans(key, columns, &before, &bound).is_empty();
+            assert_eq!(reported, lint, "{columns} / {before} / {bound} (pg: {pg})");
+            // A report where PostgreSQL scans is never missing.
+            assert!(!pg || reported, "{before}");
+        }
+        // A long text list: compared by the text of each value.
+        let texts = (1..=101)
+            .map(|v| format!("'v{v}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            attach_scans(
+                "LIST (id)",
+                "id text NOT NULL",
+                &in_list(&texts),
+                &values(&texts)
+            )
+            .is_empty()
+        );
+        // Boolean keys as before: `CHECK (b)` proves `IN (true)`, `NOT b`
+        // proves `IN (false)`.
+        for (check_b, bound, scans) in [
+            ("b", "true", false),
+            ("NOT b", "false", false),
+            ("NOT b", "true", true),
+            ("NOT NOT b", "true", false),
+        ] {
+            assert_eq!(
+                !attach_scans(
+                    "LIST (b)",
+                    "b boolean NOT NULL",
+                    &format!(
+                        "ALTER TABLE measurements_new ADD CONSTRAINT bound CHECK ({check_b});"
+                    ),
+                    &values(bound),
+                )
+                .is_empty(),
+                scans,
+                "{check_b}"
+            );
+        }
+    }
+
     #[test]
     fn attach_partition_scan_proves_multi_column_ranges() {
         let columns = "a integer NOT NULL, b integer NOT NULL";
