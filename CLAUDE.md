@@ -386,8 +386,15 @@ does anything, so typedpg reports it; those tests call `skip_pg_sanity`,
 since the oracle's execute fallback runs against empty tables. A column's
 own NOT NULL is checked only after the BEFORE ROW triggers
 (`ExecConstraints`), so the NULL is accepted when a BEFORE ROW trigger for
-the event — on the table, on a partition the row is routed to, or (UPDATE)
-a BEFORE ROW INSERT one on a partition a row may move to — can replace it.
+the event — on the table, on the partition the row is routed to (any, when
+the route is unknown), or (UPDATE) a BEFORE ROW INSERT one on a partition a
+row may move to, when the SET list assigns a partition key column — can
+replace it. Only a trigger that fires counts: enabled in an ordinary session
+(`O` or `A`, not disabled nor `REPLICA` — for every check that counts on a
+trigger rewriting the row), in a plain UPDATE one whose `UPDATE OF` columns
+include an assigned one, and whose `WHEN`, read with the values written, is
+not surely FALSE or NULL (MERGE and ON CONFLICT DO UPDATE don't check
+`UPDATE OF` nor `WHEN`). What can't be decided keeps the NULL accepted.
 A NOT NULL domain fails as the row is built, before any trigger, and stays
 rejected. A NULL given for an identity column under `OVERRIDING USER VALUE`
 is never stored (the sequence's value is) and is accepted too. Likewise, an

@@ -422,6 +422,20 @@ fn expand_set_items_replayed<'a>(
     Ok(out)
 }
 
+/// Which statement a SET list belongs to, for the static rejection of
+/// `SET not_null_col = NULL` (or `= DEFAULT` when that is NULL).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NullCheck {
+    /// No rejection.
+    Off,
+    /// A plain UPDATE's: a BEFORE ROW trigger replaces the NULL only if
+    /// it fires for the SET list (`UPDATE OF`) and the row (`WHEN`).
+    Update,
+    /// A MERGE ... UPDATE's: any BEFORE ROW UPDATE trigger that is
+    /// enabled may replace it.
+    MergeUpdate,
+}
+
 /// Analyze an UPDATE-style SET list against `table_attrs` — the shared core
 /// of UPDATE, ON CONFLICT DO UPDATE and MERGE ... UPDATE (PG's
 /// `transformUpdateTargetList`). `null_check` enables the static rejection
@@ -434,7 +448,7 @@ pub(crate) fn analyze_set_clause<'a>(
     table_relname: &str,
     ctx: Ctx<'_>,
     params: &mut ParamCollector,
-    null_check: bool,
+    null_check: NullCheck,
 ) -> Result<std::borrow::Cow<'a, [Option<ast::Node>]>, AnalyzeError> {
     let snapshot = ctx.snapshot;
     if let Some(a) = table_attrs.first() {
@@ -442,6 +456,50 @@ pub(crate) fn analyze_set_clause<'a>(
     }
     let target_list = expand_multi_assign_rows(target_list, ctx, params)?;
     let items = expand_set_items(&target_list, ctx, params)?;
+    // The columns the SET list assigns, and the constants it stores (as a
+    // trigger's WHEN reads NEW), for which BEFORE ROW triggers fire.
+    let set_columns: Vec<String> = items.iter().map(|(rt, _)| rt.name.clone()).collect();
+    let stored: Vec<(&str, Option<crate::nonnull::Literal>)> = items
+        .iter()
+        .filter_map(|(rt, value)| {
+            let tc = table_attrs.iter().find(|c| c.attname == rt.name)?;
+            let SetValue::Expr(val, _) = value else {
+                return None;
+            };
+            if !rt.indirection.is_empty() || is_set_to_default(*val) {
+                return None;
+            }
+            if is_sql_null_literal(*val) {
+                return Some((rt.name.as_str(), None));
+            }
+            if snapshot
+                .effective_typmod(tc.atttypid, tc.atttypmod)
+                .is_some()
+            {
+                return None;
+            }
+            let literal = crate::nonnull::literal_for(*val, tc.atttypid, snapshot)?;
+            Some((rt.name.as_str(), Some(literal)))
+        })
+        .collect();
+    let new_value = |name: &str| -> Option<Option<crate::nonnull::Literal>> {
+        stored
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let firing = match null_check {
+        NullCheck::Update => super::written_row::Firing {
+            set_columns: Some(&set_columns),
+            update_of: true,
+            new_value: Some(&new_value),
+            ..Default::default()
+        },
+        _ => super::written_row::Firing {
+            set_columns: Some(&set_columns),
+            ..Default::default()
+        },
+    };
     // `(column, indirected)` of every assignment, for the rewriter's
     // `multiple assignments to same column` rule.
     let mut assigned: Vec<(&str, bool)> = Vec::with_capacity(items.len());
@@ -487,11 +545,12 @@ pub(crate) fn analyze_set_clause<'a>(
                 // `SET col = DEFAULT` with no default (nor one from its
                 // domain) writes NULL too: the same error, with the same
                 // trigger and rule caveats.
-                if null_check
+                if null_check != NullCheck::Off
                     && !target.indirected
                     && (is_sql_null_literal(val)
                         || is_set_to_default(val) && super::dml::null_default(tc, snapshot))
-                    && let Some(err) = null_assignment_error(tc, snapshot, table_relname, "assign")
+                    && let Some(err) =
+                        null_assignment_error(tc, snapshot, table_relname, "assign", firing)
                 {
                     return Err(err);
                 }

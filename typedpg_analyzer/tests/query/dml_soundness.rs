@@ -551,3 +551,138 @@ fn only_a_before_row_trigger_for_the_event_may_fill_a_null() {
             .starts_with("domain nn does not allow null values")
     );
 }
+
+// ── Only a BEFORE ROW trigger that fires may fill a NULL ─────────────────────
+
+const PARTS: &str = "
+    CREATE TABLE p (id int NOT NULL, v int NOT NULL, w int, PRIMARY KEY (id))
+        PARTITION BY LIST (id);
+    CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+    CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3, 4);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN NEW.v := 7; RETURN NEW; END; $$;";
+
+#[track_caller]
+fn null_in(db: &PgCatalog, sql: &str, relation: &str) {
+    let err = rejected(db, sql);
+    let expected = format!(
+        "null value in column \"v\" of relation \"{relation}\" violates not-null constraint"
+    );
+    assert!(err.starts_with(&expected), "{sql}: {err}");
+}
+
+#[test]
+fn a_disabled_or_replica_before_row_trigger_fills_no_null() {
+    // tgenabled `D` or `R`: the trigger doesn't fire in an ordinary session.
+    for state in ["DISABLE TRIGGER trg", "ENABLE REPLICA TRIGGER trg"] {
+        let db = db(&format!(
+            "{PARTS}
+             CREATE TRIGGER trg BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION f();
+             ALTER TABLE p1 {state};
+             CREATE TABLE c (v int CHECK (v > 0));
+             CREATE TRIGGER trg BEFORE INSERT ON c FOR EACH ROW EXECUTE FUNCTION f();
+             ALTER TABLE c {state};"
+        ));
+        null_in(&db, "INSERT INTO p1 VALUES (1, NULL, 5) RETURNING v", "p1");
+        // Nor does it change a value a CHECK rejects.
+        let err = rejected(&db, "INSERT INTO c VALUES (-1)");
+        assert!(
+            err.starts_with("new row for relation \"c\" violates check constraint \"c_v_check\""),
+            "{state}: {err}"
+        );
+    }
+    let db = db(&format!(
+        "{PARTS}
+         CREATE TRIGGER trg BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION f();
+         ALTER TABLE p1 ENABLE ALWAYS TRIGGER trg;
+         CREATE TABLE c (v int CHECK (v > 0));
+         CREATE TRIGGER trg BEFORE INSERT ON c FOR EACH ROW EXECUTE FUNCTION f();
+         ALTER TABLE c ENABLE ALWAYS TRIGGER trg;"
+    ));
+    assert_eq!(
+        nullable(&db, "INSERT INTO p1 VALUES (1, NULL, 5) RETURNING v"),
+        [false]
+    );
+    nullable(&db, "INSERT INTO c VALUES (-1)");
+}
+
+#[test]
+fn a_before_row_trigger_on_another_partition_fills_no_null() {
+    let db = db(&format!(
+        "{PARTS}
+         CREATE TRIGGER trg BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION f();"
+    ));
+    // Routed to p2, which has no trigger.
+    null_in(&db, "INSERT INTO p VALUES (3, NULL, 5) RETURNING v", "p2");
+    // Routed to p1, or to a partition the parameter decides.
+    for sql in [
+        "INSERT INTO p VALUES (1, NULL, 5) RETURNING v",
+        "INSERT INTO p VALUES ($1, NULL, 5) RETURNING v",
+    ] {
+        assert_eq!(nullable(&db, sql), [false], "{sql}");
+    }
+}
+
+#[test]
+fn an_update_moving_no_row_fires_no_before_row_insert_trigger() {
+    // PG fails only the executions that update a row: not the mirror's.
+    let mut db = db(&format!(
+        "{PARTS}
+         CREATE TRIGGER trg BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE TRIGGER trg BEFORE INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION f();"
+    ));
+    db.skip_pg_sanity();
+    // SET leaves the partition key: no row moves.
+    null_in(&db, "UPDATE p SET v = NULL WHERE id = 1 RETURNING v", "p");
+    // A row moved to p2 is inserted there, through its trigger.
+    assert_eq!(
+        nullable(&db, "UPDATE p SET id = 3, v = NULL RETURNING v"),
+        [false]
+    );
+}
+
+#[test]
+fn an_update_of_trigger_for_other_columns_fills_no_null() {
+    let mut db = db(&format!(
+        "{PARTS}
+         CREATE TRIGGER trg BEFORE UPDATE OF w ON p FOR EACH ROW EXECUTE FUNCTION f();"
+    ));
+    db.skip_pg_sanity();
+    // The SET list doesn't name w; the message names the statement's table.
+    null_in(&db, "UPDATE p SET v = NULL WHERE id = 1 RETURNING v", "p");
+    assert_eq!(
+        nullable(&db, "UPDATE p SET v = NULL, w = 1 WHERE id = 1 RETURNING v"),
+        [false]
+    );
+    let db = self::db(&format!(
+        "{PARTS}
+         CREATE TRIGGER trg BEFORE UPDATE OF v ON p FOR EACH ROW EXECUTE FUNCTION f();"
+    ));
+    assert_eq!(
+        nullable(&db, "UPDATE p SET v = NULL WHERE id = 1 RETURNING v"),
+        [false]
+    );
+}
+
+#[test]
+fn a_before_row_trigger_whose_when_is_false_fills_no_null() {
+    for when in ["NEW.id = 999", "false"] {
+        let db = db(&format!(
+            "{PARTS}
+             CREATE TRIGGER trg2 BEFORE INSERT ON p1 FOR EACH ROW WHEN ({when})
+                 EXECUTE FUNCTION f();"
+        ));
+        null_in(&db, "INSERT INTO p1 VALUES (1, NULL, 5) RETURNING v", "p1");
+        null_in(&db, "INSERT INTO p VALUES (1, NULL, 5) RETURNING v", "p1");
+    }
+    // The condition depends on a value unknown at compile time.
+    let db = db(&format!(
+        "{PARTS}
+         CREATE TRIGGER trg2 BEFORE INSERT ON p1 FOR EACH ROW WHEN (NEW.id = 999)
+             EXECUTE FUNCTION f();"
+    ));
+    assert_eq!(
+        nullable(&db, "INSERT INTO p1 VALUES ($1, NULL, 5) RETURNING v"),
+        [false]
+    );
+}
