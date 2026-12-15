@@ -2427,10 +2427,7 @@ fn null_default_violation(
         .map(|e| RowViolation::of(c, snapshot, e, lands_in.0))
 }
 
-/// What an INSERT row stores in a column, as a trigger's WHEN reads NEW
-/// (see [`crate::resolve::written_row::Firing::new_value`]); `None` when
-/// nothing is known.
-pub(super) type NewValue<'a> = Option<&'a dyn Fn(&str) -> Option<Option<crate::nonnull::Literal>>>;
+use crate::resolve::written_row::NewValue;
 
 /// The error storing NULL into target column `c` raises once the row
 /// lands in `lands_in` (see [`null_assignment_error`]): the NOT NULL may
