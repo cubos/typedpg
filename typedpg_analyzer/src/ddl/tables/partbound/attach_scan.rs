@@ -798,6 +798,21 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
         typmod: None,
         ..key.clone()
     };
+    // A datetime literal stored as written because the settings it was
+    // read under are unknown (the server's default TimeZone, mostly): once
+    // this migration has set its own, neither its reading nor the same
+    // text in the bound is known to be the CHECK's value.
+    let unsettled = crate::ddl::const_output::depends_on_settings(interp, base)
+        && interp.timezone.get() != crate::tz::TzSetting::Default
+        && matches!(literal.val.as_ref(), Some(ast::AConstValue::String(s))
+            if interp.unsettled_datetime_literals.contains(&s.sval));
+    if unsettled {
+        return Some(Val {
+            datum: Datum::Opaque,
+            raw: None,
+            days: base == oid::DATE,
+        });
+    }
     Some(Val {
         datum: normalize(interp, v, &unmodified, super::Reading::migration(interp)),
         raw: Some(raw),

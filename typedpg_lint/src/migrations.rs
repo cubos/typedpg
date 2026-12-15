@@ -8154,6 +8154,38 @@ mod tests {
         );
     }
 
+    /// A CHECK on a timestamptz key written without a zone, in a migration
+    /// whose zone is unknown, is stored as written; the same text in a
+    /// bound read at UTC−5 is five hours later, and PostgreSQL 19.0 scans.
+    #[test]
+    fn attach_partition_scan_never_proves_by_the_text_of_a_check_read_in_another_zone() {
+        let findings = lint(
+            &[
+                (
+                    "001_base.sql",
+                    "CREATE TABLE m (t timestamptz NOT NULL) PARTITION BY RANGE (t);
+                     CREATE TABLE m1 (t timestamptz NOT NULL,
+                         CHECK (t >= '2024-01-01 00:00' AND t < '2024-02-01 00:00'));",
+                    MigrationLint::All,
+                ),
+                (
+                    "002_attach.sql",
+                    "SET TIME ZONE INTERVAL '-05:00' HOUR TO MINUTE;
+                     ALTER TABLE m ATTACH PARTITION m1
+                         FOR VALUES FROM ('2024-01-01 00:00') TO ('2024-02-01 00:00');",
+                    MigrationLint::All,
+                ),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        assert_eq!(
+            only(&findings, Rule::AttachPartitionScan).len(),
+            1,
+            "{findings:?}"
+        );
+    }
+
     #[test]
     fn attach_partition_scan_proves_multi_column_ranges() {
         let columns = "a integer NOT NULL, b integer NOT NULL";
