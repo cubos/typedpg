@@ -8670,6 +8670,54 @@ mod tests {
             )
             .is_empty()
         );
+        // equal() holds only where both arrays have the same type, typmod
+        // and collation: PostgreSQL scans for a domain key, a typmod, a
+        // `varchar` / `char(n)` key or a non-default collation (measured,
+        // `pg` as above).
+        let quoted = (1..=101)
+            .map(|v| format!("'{v}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (key_type, pg) in [
+            ("text", false),
+            ("numeric", false),
+            ("integer", false),
+            ("bigint", false),
+            ("varchar(10)", true),
+            ("varchar", true),
+            ("char(5)", true),
+            ("dtext", true),
+            ("dint", true),
+            ("text COLLATE \"C\"", true),
+            ("numeric(10,2)", true),
+        ] {
+            let base = format!(
+                "CREATE DOMAIN dtext AS text; CREATE DOMAIN dint AS integer;
+                 CREATE TABLE measurements (id {key_type} NOT NULL) PARTITION BY LIST (id);
+                 CREATE TABLE measurements_new (id {key_type} NOT NULL);"
+            );
+            let findings = lint(
+                &[
+                    ("001_base.sql", &base, MigrationLint::All),
+                    ("002_before.sql", &in_list(&quoted), MigrationLint::All),
+                    (
+                        "003_attach.sql",
+                        &format!(
+                            "ALTER TABLE measurements ATTACH PARTITION measurements_new {};",
+                            values(&quoted)
+                        ),
+                        MigrationLint::All,
+                    ),
+                ],
+                true,
+                &LintOptions::default(),
+            );
+            assert_eq!(
+                !only(&findings, Rule::AttachPartitionScan).is_empty(),
+                pg,
+                "{key_type}: {findings:?}"
+            );
+        }
         // Boolean keys as before: `CHECK (b)` proves `IN (true)`, `NOT b`
         // proves `IN (false)`.
         for (check_b, bound, scans) in [

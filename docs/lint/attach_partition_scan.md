@@ -87,7 +87,10 @@ constraint:
   value it computes, under the same type rules as a literal.
 - A list of more than 100 values (`IN (…)` or `= ANY (ARRAY[…])`) is proven
   only by a `CHECK` with the identical list: the same values in the same
-  order, of the key's type, without duplicates or `NULL`. The bound's own
+  order, of the key's type, without duplicates or `NULL` — and never for a
+  domain key, a key with a type modifier (`numeric(10,2)`), a `varchar` or
+  `char(n)` key or a non-default collation, where PostgreSQL's two arrays
+  differ and it scans. The bound's own
   duplicates are dropped and its `NULL` tested apart, as PostgreSQL does, so
   `FOR VALUES IN (1, 1, 2, …, 101, NULL)` is proven by
   `CHECK (id IN (1, 2, …, 101))`.

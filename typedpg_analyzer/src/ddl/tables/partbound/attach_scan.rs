@@ -754,7 +754,22 @@ fn long_list(
     let interp = rel.interp;
     let col = column_name(rel, column)?;
     let (_, key) = rel.keys.iter().find(|(name, _)| *name == col)?;
-    let base = interp.unwrap_domain(key.type_oid);
+    // equal() holds only where both arrays come out of the same type,
+    // typmod and collation: a domain key, a key with a typmod
+    // (`numeric(10,2)`), a `varchar` / `char(n)` key (compared through
+    // its operator class's input type) or a non-default collation make
+    // the CHECK's array differ from the bound's, and PostgreSQL scans.
+    let base = key.type_oid;
+    let attribute = interp.attribute_by_name(rel.relid, col)?;
+    if interp.unwrap_domain(base) != base
+        || attribute.atttypmod.is_some()
+        || [oid::VARCHAR, oid::BPCHAR].contains(&base)
+        || key
+            .collation
+            .is_some_and(|c| c != crate::oid::PgCollationOid::from_raw(100))
+    {
+        return None;
+    }
     let key_int = crate::fold::IntType::of(base);
     let mut widest = key_int;
     let mut vals = Vec::with_capacity(elements.len());
