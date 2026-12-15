@@ -3089,7 +3089,7 @@ fn partition_bounds_of_more_built_in_types_are_compared() {
         ("oid", "'5'", "5"),
         ("bytea", r"'\x01'", r"'\x01'"),
         ("money", "'1.00'", "'1.00'"),
-        ("money", "'1.00'", "'$1'"),
+        ("money", "'1'", "'01'"),
         ("inet", "'10.0.0.1'", "'10.0.0.1'"),
         ("cidr", "'10.0.0.0/8'", "'10.0.0.0/8'"),
         ("macaddr", "'08:00:2b:01:02:03'", "'08:00:2b:01:02:03'"),
@@ -3153,7 +3153,7 @@ fn ranges_of_ordered_built_in_types_may_be_empty() {
         ("oid", "FROM ('100') TO (100)"),
         ("time", "FROM ('13:00') TO ('12:00')"),
         ("pg_lsn", "FROM ('1/0') TO ('0/FFFFFFFF')"),
-        ("money", "FROM ('2.00') TO ('1.99')"),
+        ("money", "FROM ('2') TO ('1')"),
         ("xid8", "FROM ('10') TO ('9')"),
         ("int[]", "FROM (ARRAY[1,2]) TO (ARRAY[1])"),
         // The same text of a type only compared by equality.

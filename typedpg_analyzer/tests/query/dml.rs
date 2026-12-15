@@ -1083,6 +1083,21 @@ fn insert_row_routing_by_input_text_never_proves_no_partition() {
     );
 }
 
+/// The elements of a string array key compare under the key's collation:
+/// a nondeterministic one may find two different strings equal.
+#[test]
+fn insert_row_routing_of_a_string_array_under_a_user_collation_is_unknown() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+         CREATE TABLE t (a text[] COLLATE ci) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (ARRAY['a']);",
+    )
+    .unwrap();
+    // PostgreSQL stores the row in t1.
+    db.analyze("INSERT INTO t VALUES (ARRAY['A'])").unwrap();
+}
+
 /// A VALUES with ORDER BY, LIMIT / OFFSET or its own WITH is analyzed as
 /// a SELECT (transformInsertStmt's isGeneralSelect), but the rows it
 /// yields are stored all the same: one no partition takes, or storing a

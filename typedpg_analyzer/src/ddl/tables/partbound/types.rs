@@ -145,7 +145,11 @@ pub(super) fn ordered_value(
             };
             Some(i128::from(digits(hi)?) << 32 | i128::from(digits(lo)?))
         }
-        Ordered::Money => money_cents(&string_text(interp, v, key)?),
+        // cash_in reads the session's lc_monetary (its decimal point, its
+        // group separator, its number of decimals), which the analyzer
+        // doesn't know: only a whole number reads in the same order under
+        // every one (n × 10^frac_digits).
+        Ordered::Money => money_units(&string_text(interp, v, key)?),
         // time_in: microseconds since midnight (a zone in the text is
         // dropped); time(p) rounds them.
         Ordered::Time => {
@@ -196,34 +200,19 @@ fn round_time(usec: i64, typmod: Option<i32>) -> Option<i64> {
     (0..=86_400_000_000).contains(&usec).then_some(usec)
 }
 
-/// cash_in under the `C` / `en_US` monetary conventions: an optional sign
-/// and `$`, digits (`,` between groups), and at most two decimals — the
-/// value in cents. `None` for anything else (another locale may read it
-/// otherwise).
-fn money_cents(s: &str) -> Option<i128> {
+/// cash_in of a whole number with an optional sign, in units of the
+/// currency: the same order under every lc_monetary. `None` for anything
+/// else.
+fn money_units(s: &str) -> Option<i128> {
     let t = s.trim();
-    let (negative, t) = match t.strip_prefix('-') {
+    let (negative, digits) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t.strip_prefix('+').unwrap_or(t)),
     };
-    let t = t.strip_prefix('$').unwrap_or(t);
-    let (int_part, frac) = t.split_once('.').unwrap_or((t, ""));
-    if int_part.is_empty() || int_part.starts_with(',') || int_part.ends_with(',') {
+    if digits.is_empty() || digits.len() > 14 || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    if !int_part.bytes().all(|c| c.is_ascii_digit() || c == b',')
-        || frac.len() > 2
-        || !frac.bytes().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    let digits: String = int_part.chars().filter(|&c| c != ',').collect();
-    if digits.len() > 16 {
-        return None;
-    }
-    let whole: i128 = digits.parse().ok()?;
-    let cents: i128 = format!("{frac:0<2}").parse().ok()?;
-    let v = whole * 100 + cents;
+    let v: i128 = digits.parse().ok()?;
     Some(if negative { -v } else { v })
 }
 
@@ -283,13 +272,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn money_reads_as_cash_in_does_under_c() {
-        assert_eq!(money_cents("1.00"), Some(100));
-        assert_eq!(money_cents("$1,000.5"), Some(100_050));
-        assert_eq!(money_cents("-$0.01"), Some(-1));
-        assert_eq!(money_cents("1.005"), None);
-        assert_eq!(money_cents("1,00"), Some(10_000));
-        assert_eq!(money_cents("abc"), None);
+    fn money_reads_only_whole_numbers() {
+        assert_eq!(money_units("1"), Some(1));
+        assert_eq!(money_units(" -12 "), Some(-12));
+        // pt_BR reads `1.00` as 100,00 and `1.0` as 10,00.
+        assert_eq!(money_units("1.00"), None);
+        assert_eq!(money_units("1,00"), None);
+        assert_eq!(money_units("$1"), None);
     }
 
     #[test]
