@@ -406,8 +406,12 @@ pub(crate) struct Firing<'a> {
     /// The value the row stores in a column, as a WHEN condition reads
     /// NEW: `Some(None)` NULL, `Some(Some(v))` the constant `v`, `None`
     /// unknown.
-    pub(crate) new_value: Option<&'a dyn Fn(&str) -> Option<Option<Literal>>>,
+    pub(crate) new_value: NewValue<'a>,
 }
+
+/// What a row stores in a column, as a trigger's WHEN reads NEW (see
+/// [`Firing::new_value`]); `None` when nothing is known.
+pub(crate) type NewValue<'a> = Option<&'a dyn Fn(&str) -> Option<Option<Literal>>>;
 
 /// Whether a BEFORE ROW trigger may rewrite a row `event` writes into
 /// table `relid` before ExecConstraints checks it (see
