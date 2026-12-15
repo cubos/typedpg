@@ -2070,9 +2070,8 @@ impl MigrationLinter<'_> {
                 } else if bound.is_default {
                     format!(
                         "first add a CHECK constraint on {name} that excludes every other \
-                         partition's bound, with NOT NULL on the key columns (NOT VALID, then \
-                         VALIDATE CONSTRAINT in an earlier migration): PostgreSQL then skips the \
-                         scan"
+                         partition's bound (NOT VALID, then VALIDATE CONSTRAINT in an earlier \
+                         migration): PostgreSQL then skips the scan"
                     )
                 } else {
                     format!(
