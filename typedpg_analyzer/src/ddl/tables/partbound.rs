@@ -798,11 +798,18 @@ fn normalize(
             string_value(interp, v, part_key, key)
         }
         // timetz_in reads a time without a zone in the session's TimeZone.
-        _ if types::ordered(interp, key).is_some() => types::ordered(interp, key)
-            .and_then(|kind| {
+        _ if types::ordered(interp, key).is_some() => {
+            types::ordered(interp, key).and_then(|kind| {
                 types::ordered_value(interp, v, part_key, key, kind, reading.zone_east)
+                    .map(Datum::Int)
+                    // Any other money text: one value in one session.
+                    .or_else(|| {
+                        (kind == types::Ordered::Money)
+                            .then(|| types::same_input_value(interp, v, key))
+                            .flatten()
+                    })
             })
-            .map(Datum::Int),
+        }
         _ if types::same_input(interp, key) => types::same_input_value(interp, v, key),
         _ => interp
             .get_type(key)
@@ -1425,6 +1432,14 @@ fn route_row_opt<'a>(
             None => None,
             // A domain's CHECK may reject the value as the row is built.
             Some(_) if interp.domain_has_checks(key.type_oid) => return None,
+            // cash_in reads the application session's lc_monetary, which may
+            // not be the migration's.
+            Some(_)
+                if types::ordered(interp, interp.unwrap_domain(key.type_oid))
+                    == Some(types::Ordered::Money) =>
+            {
+                return None;
+            }
             // A row's value is read under the application session's
             // DateStyle and TimeZone.
             Some(v) => match normalize(interp, v, key, Reading::UNKNOWN) {
@@ -1435,13 +1450,15 @@ fn route_row_opt<'a>(
                     return None;
                 }
                 // Equality of strings is byte equality under a deterministic
-                // collation — every built-in one; a user's may not be.
-                Datum::Text(_)
-                    if key.collation.is_some_and(|c| {
-                        interp.pg_collation.get(&c).is_none_or(|c| {
-                            interp.namespace_name(c.collnamespace) != Some("pg_catalog")
-                        })
-                    }) =>
+                // collation — every built-in one; a user's may not be. The
+                // elements of a string array compare under the key's too.
+                ref d
+                    if has_text(d)
+                        && key.collation.is_some_and(|c| {
+                            interp.pg_collation.get(&c).is_none_or(|c| {
+                                interp.namespace_name(c.collnamespace) != Some("pg_catalog")
+                            })
+                        }) =>
                 {
                     return None;
                 }
@@ -1511,6 +1528,15 @@ fn route_row_opt<'a>(
         None => return None,
     };
     route_row_opt(interp, target, value_of)
+}
+
+/// A string, or an array holding one: compared under the key's collation.
+fn has_text(d: &Datum) -> bool {
+    match d {
+        Datum::Text(_) => true,
+        Datum::Array(e) => e.iter().any(has_text),
+        _ => false,
+    }
 }
 
 /// A value the analyzer knows by its input text: different texts may be
