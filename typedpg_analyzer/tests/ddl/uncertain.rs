@@ -2097,3 +2097,23 @@ fn unknown_values_the_code_quotes_itself_stay_accepted() {
     db.analyze("SELECT id FROM uncq_t").unwrap();
     db.analyze("SELECT id FROM uncq_mv").unwrap();
 }
+
+#[test]
+fn a_quoted_value_inside_a_literal_the_code_writes_fails_the_migration() {
+    // `quote_ident` leaves a `'` as it is: inside quotes the code writes
+    // itself, its text may close the literal — PostgreSQL runs
+    // `INSERT INTO names VALUES ('"x'); DROP TABLE victim; --"')`.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "CREATE TABLE victim (a int);
+             CREATE TABLE names (n text);
+             INSERT INTO names VALUES ('x''); DROP TABLE victim; --');
+             DO $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM names LOOP \
+             EXECUTE 'INSERT INTO names VALUES (''' || quote_ident(r.n) || ''')'; \
+             END LOOP; END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+}

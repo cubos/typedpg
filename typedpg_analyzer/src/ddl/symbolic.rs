@@ -1389,7 +1389,8 @@ impl<'a> Runner<'a> {
 /// alternative of a part that is one of a few texts), classified by
 /// [`classify_sql`]. A string whose statements can't be told — a fully
 /// unknown one, one with an unknown part pasted in unquoted (it may close
-/// a literal or the statement and add any other: `' || r.n || '`), one
+/// a literal or the statement and add any other: `' || r.n || '`) or a
+/// quoted one that doesn't stand alone (see [`holes_stand_alone`]), one
 /// that doesn't parse with its parts filled in — may change anything; a
 /// routine's definition redefines that routine. `superuser`: whether the
 /// role running it, and the catalog its calls are found in: see
@@ -1438,9 +1439,36 @@ pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Un
             }
         }
         for sql in alternatives {
+            if holes > 0 && !holes_stand_alone(&sql) {
+                uncertain.catalog = true;
+                return;
+            }
             classify_sql(&sql, runner, uncertain);
         }
     }
+}
+
+/// Whether every quoted unknown part of `sql` (see [`classify_dynamic`])
+/// is a name of its own: a bare identifier token, not inside a literal,
+/// a quoted name or a comment the code writes around it. Quoting makes the
+/// part one token only where it stands alone: `quote_ident` leaves a `'`
+/// as it is, so in `'(''' || quote_ident(r.n) || ''')'` it may close the
+/// literal and run anything after it.
+fn holes_stand_alone(sql: &str) -> bool {
+    let Ok(scanned) = typedpg_pg_query::scan(sql) else {
+        return false;
+    };
+    let bare = scanned
+        .tokens
+        .iter()
+        .filter(|t| t.token == ast::Token::Ident)
+        .filter_map(|t| sql.get(usize::try_from(t.start).ok()?..usize::try_from(t.end).ok()?))
+        .filter(|text| {
+            text.strip_prefix(HOLE)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count();
+    bare == sql.matches(HOLE).count()
 }
 
 /// Whether the role statements run as now is certainly a superuser: a
