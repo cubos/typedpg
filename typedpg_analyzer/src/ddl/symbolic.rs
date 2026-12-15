@@ -169,6 +169,10 @@ pub(crate) enum Scalar {
     Int8,
     /// `text`, or an unconstrained `varchar`: a value is its own text.
     Text,
+    /// `varchar(n)`: a text of at most `n` characters is held unchanged.
+    Varchar(i32),
+    /// `name`: a text shorter than `NAMEDATALEN` bytes is held unchanged.
+    Name,
     Bool,
     Other,
 }
@@ -189,6 +193,9 @@ impl VarType {
             20 => (Scalar::Int8, false),
             25 => (Scalar::Text, false),
             1043 if typmod < 0 => (Scalar::Text, false),
+            // VARHDRSZ.
+            1043 => (Scalar::Varchar(typmod - 4), false),
+            19 => (Scalar::Name, false),
             16 => (Scalar::Bool, false),
             1005 => (Scalar::Int2, true),
             1007 => (Scalar::Int4, true),
@@ -217,6 +224,8 @@ impl VarType {
                 Scalar::Int2 => canonical(i16::MIN.into(), i16::MAX.into()),
                 Scalar::Int4 => canonical(i32::MIN.into(), i32::MAX.into()),
                 Scalar::Int8 => canonical(i64::MIN, i64::MAX),
+                Scalar::Varchar(n) => usize::try_from(n).is_ok_and(|n| text.chars().count() <= n),
+                Scalar::Name => text.len() < 64,
                 Scalar::Bool => matches!(text, "t" | "f"),
                 Scalar::Other => false,
             }

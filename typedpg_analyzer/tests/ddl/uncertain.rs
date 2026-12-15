@@ -2039,13 +2039,37 @@ fn a_variable_whose_value_would_need_a_coercion_is_unknown() {
         "this DO block",
         ANY_STRUCTURE,
     );
+    // Text too long for a varchar(n): PG fails (22001), not followed.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "DO $$ DECLARE t varchar(2) := 'unc05_long'; BEGIN
+               EXECUTE 'CREATE TABLE ' || t || ' (a int)';
+             END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+    // A value already in the type's form is held as it is.
     let db = build_db(&[(
         "0001.sql",
         "DO $$ DECLARE i int := 1; BEGIN
            EXECUTE format('CREATE TABLE unc05_lz_%s (a int)', i);
+         END $$;
+         DO $$ DECLARE t varchar(63) := 'unc05_vc'; BEGIN
+           EXECUTE 'CREATE TABLE ' || t || ' (a int)';
+         END $$;
+         DO $$ DECLARE t name := 'unc05_nm'; BEGIN
+           EXECUTE 'CREATE TABLE ' || t || ' (a int)';
          END $$;",
     )]);
-    db.analyze("SELECT a FROM unc05_lz_1").unwrap();
+    for sql in [
+        "SELECT a FROM unc05_lz_1",
+        "SELECT a FROM unc05_vc",
+        "SELECT a FROM unc05_nm",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
 }
 
 #[test]
