@@ -965,10 +965,7 @@ fn observe(
     }
     // Before the snapshot, so its own scan is not the statement's.
     let detached_empty = match detached_partition(node) {
-        Some(partition) => !scratch
-            .client()
-            .query_one(&format!("SELECT EXISTS (SELECT FROM {partition})"), &[])?
-            .get::<_, bool>(0),
+        Some(partition) => partition_is_empty(scratch, &partition)?,
         None => false,
     };
     let before = scratch.snapshot()?;
@@ -1050,6 +1047,26 @@ fn observe(
         before,
         after,
     })
+}
+
+/// Whether the partition a `DETACH PARTITION` detaches holds no row, read
+/// in a savepoint rolled back after: the lock it takes goes with it (the
+/// migration takes none), and a read that fails — a foreign partition whose
+/// server can't answer, an `IF EXISTS` naming no table — says nothing
+/// (`false`: the claim is still checked) and leaves the replay going.
+fn partition_is_empty(scratch: &mut Scratch, partition: &str) -> Result<bool, postgres::Error> {
+    scratch
+        .client()
+        .batch_execute("SAVEPOINT typedpg_oracle_probe")?;
+    let empty = scratch
+        .client()
+        .query_one(&format!("SELECT NOT EXISTS (SELECT FROM {partition})"), &[])
+        .map(|row| row.get::<_, bool>(0))
+        .unwrap_or(false);
+    scratch.client().batch_execute(
+        "ROLLBACK TO SAVEPOINT typedpg_oracle_probe; RELEASE SAVEPOINT typedpg_oracle_probe",
+    )?;
+    Ok(empty)
 }
 
 /// The partition a `DETACH PARTITION` (not `CONCURRENTLY`, which runs

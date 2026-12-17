@@ -10100,6 +10100,18 @@ $$;
                 vec![schema, "INSERT INTO p VALUES (1, 'x');", detach],
                 true,
             ),
+            // A partition the oracle can't read (here, none: IF EXISTS
+            // skips the statement) leaves the next statements observed.
+            (
+                "3e",
+                vec![
+                    schema,
+                    "INSERT INTO p VALUES (1, 'x');\n\
+                     ALTER TABLE IF EXISTS nope DETACH PARTITION nope1;\n\
+                     ALTER TABLE p DETACH PARTITION p1;",
+                ],
+                true,
+            ),
         ] {
             let files: Vec<(String, &str, MigrationLint)> = files
                 .iter()
