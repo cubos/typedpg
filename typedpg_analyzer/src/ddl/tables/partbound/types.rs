@@ -97,6 +97,24 @@ fn input_text(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<Strin
     }
 }
 
+/// strtoul(s, &end, 0) over the whole text, blanks around it allowed: `0x`
+/// is hexadecimal, a leading `0` octal, anything else decimal. `None` for a
+/// sign (strtoul's negation wraps) or anything the analyzer doesn't read.
+fn strtoul_base0(s: &str) -> Option<u64> {
+    let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (h, 16)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (&t[1..], 8)
+    } else {
+        (t, 10)
+    };
+    if digits.is_empty() || !digits.bytes().all(|c| (c as char).is_digit(radix)) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
 /// An untyped (or key-typed) string literal's text.
 fn string_text(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<String> {
     let s = input_text(interp, v, key)?;
@@ -122,17 +140,17 @@ pub(super) fn ordered_value(
     zone_east: Option<i32>,
 ) -> Option<i128> {
     match kind {
-        // oidin: an unsigned 32-bit number; an integer constant is cast
-        // from int4 / int8 (int8 -> oid checks the range).
+        // oidin: an unsigned 32-bit number, read by strtoul in base 0; an
+        // integer constant is cast from int4 / int8 (int8 -> oid checks the
+        // range).
         Ordered::Oid => {
             let s = input_text(interp, v, key)?;
-            let n: u64 = s.trim().parse().ok()?;
-            u32::try_from(n).ok().map(i128::from)
+            u32::try_from(strtoul_base0(&s)?).ok().map(i128::from)
         }
-        // xid8in: an unsigned 64-bit number.
+        // xid8in: an unsigned 64-bit number, strtou64 in base 0.
         Ordered::Xid8 => {
             let s = string_text(interp, v, key)?;
-            s.trim().parse::<u64>().ok().map(i128::from)
+            strtoul_base0(&s).map(i128::from)
         }
         // pg_lsn_in: `X/Y`, two hexadecimal halves.
         Ordered::PgLsn => {
@@ -218,7 +236,26 @@ fn money_units(s: &str) -> Option<i128> {
 
 /// A bound of a type compared by its input text only.
 pub(super) fn same_input_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<Datum> {
-    input_text(interp, v, key).map(|s| Datum::SameInput(key, s))
+    // A numeric constant goes through a cast (numeric_cash, …), not the
+    // type's input function: its text is no string literal's.
+    let numeric = |n: &ast::Node| {
+        matches!(n, ast::Node::AConst(c)
+            if matches!(c.val, Some(ast::AConstValue::Integer(_) | ast::AConstValue::Float(_))))
+    };
+    let cast_numeric = match v {
+        ast::Node::TypeCast(tc) => tc.arg.as_ref().is_some_and(numeric),
+        _ => numeric(v),
+    };
+    input_text(interp, v, key).map(|s| {
+        Datum::SameInput(
+            key,
+            if cast_numeric {
+                format!("\0numeric {s}")
+            } else {
+                s
+            },
+        )
+    })
 }
 
 /// `ARRAY[…]` of constants for an array key: each element as the element
@@ -243,12 +280,20 @@ pub(super) fn array_value(
         },
         _ => return None,
     };
+    // array_cmp compares the elements by their type's default btree
+    // operator class: only a built-in one's order is known here.
+    let opclass = crate::ddl::opclass::resolve_index_opclass(interp, &[], elem, "btree")
+        .ok()
+        .flatten();
+    if !super::builtin_opclass(interp, opclass) {
+        return None;
+    }
     let elem_key = PartKey {
         type_oid: elem,
         name: None,
         collation: part_key.collation,
         code_point_order: part_key.code_point_order,
-        opclass: None,
+        opclass,
         builtin_order: true,
         strict_attnums: Vec::new(),
         typmod: None,
@@ -270,6 +315,17 @@ pub(super) fn array_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oid_text_reads_as_strtoul_in_base_zero() {
+        assert_eq!(strtoul_base0("10"), Some(10));
+        assert_eq!(strtoul_base0(" 010 "), Some(8));
+        assert_eq!(strtoul_base0("0x10"), Some(16));
+        assert_eq!(strtoul_base0("0"), Some(0));
+        assert_eq!(strtoul_base0("08"), None);
+        assert_eq!(strtoul_base0("-1"), None);
+        assert_eq!(strtoul_base0("0x"), None);
+    }
 
     #[test]
     fn money_reads_only_whole_numbers() {

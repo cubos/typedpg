@@ -3181,6 +3181,55 @@ fn ranges_of_ordered_built_in_types_may_be_empty() {
     )]);
 }
 
+/// oidin and xid8in read with strtoul in base 0: `010` is 8, `0x10` 16.
+#[test]
+fn oid_and_xid8_bounds_read_octal_and_hexadecimal() {
+    build_db(&[(
+        "0001.sql",
+        "CREATE TABLE o (a oid) PARTITION BY LIST (a);
+         CREATE TABLE o1 PARTITION OF o FOR VALUES IN ('010');
+         CREATE TABLE o2 PARTITION OF o FOR VALUES IN ('10');
+         CREATE TABLE x (a xid8) PARTITION BY LIST (a);
+         CREATE TABLE x1 PARTITION OF x FOR VALUES IN ('010');
+         CREATE TABLE x2 PARTITION OF x FOR VALUES IN ('10');
+         CREATE TABLE r (a oid) PARTITION BY RANGE (a);
+         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('010') TO ('9');",
+    )]);
+    for (key, first, second) in [
+        ("oid", "'010'", "8"),
+        ("oid", "'0x10'", "'16'"),
+        ("xid8", "'0x10'", "'16'"),
+        ("xid8", "' 010'", "'8'"),
+    ] {
+        let err = try_apply(&[(
+            "0001.sql",
+            &format!(
+                "CREATE TABLE t (a {key}) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({first});
+                 CREATE TABLE t2 PARTITION OF t FOR VALUES IN ({second});"
+            ),
+        )])
+        .expect_err(second);
+        assert!(
+            err.to_string()
+                .starts_with("partition \"t2\" would overlap partition \"t1\""),
+            "{key}: {first} / {second}\n  got: {err}"
+        );
+    }
+}
+
+/// An array's elements compare by their type's default btree operator
+/// class: citext's (an extension's) ignores case, an order not known here.
+#[test]
+fn array_bounds_of_an_extension_element_type_are_not_ordered() {
+    build_db(&[(
+        "0001.sql",
+        "CREATE EXTENSION citext;
+         CREATE TABLE c (a citext[] COLLATE \"C\") PARTITION BY RANGE (a);
+         CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (ARRAY['a']) TO (ARRAY['B']);",
+    )]);
+}
+
 #[test]
 fn text_range_bounds_under_any_collation_may_be_equal() {
     // Equal strings are equal under every built-in collation (each is

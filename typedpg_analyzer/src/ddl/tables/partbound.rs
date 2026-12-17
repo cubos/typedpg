@@ -178,7 +178,10 @@ fn compares_bytes(interp: &PgCatalog, opclass: Option<crate::oid::PgOpclassOid>)
 
 /// Whether `opclass` is one of `pg_catalog`'s: it compares as the type's
 /// own comparison functions do.
-fn builtin_opclass(interp: &PgCatalog, opclass: Option<crate::oid::PgOpclassOid>) -> bool {
+pub(super) fn builtin_opclass(
+    interp: &PgCatalog,
+    opclass: Option<crate::oid::PgOpclassOid>,
+) -> bool {
     opclass
         .and_then(|oid| crate::ddl::opclass::opclass_by_oid(interp, oid))
         .is_some_and(|c| interp.namespace_name(c.opcnamespace) == Some("pg_catalog"))
