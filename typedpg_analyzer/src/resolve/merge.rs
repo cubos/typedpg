@@ -955,7 +955,7 @@ impl MergeArms<'_> {
                 } else {
                     RowKnowledge::default()
                 };
-                let nn = self.wt.inserted_not_null(self.snapshot, &k);
+                let nn = self.wt.row_not_null(self.snapshot, &k);
                 meet(&mut target, &nn);
                 meet(&mut new, &nn);
                 continue;

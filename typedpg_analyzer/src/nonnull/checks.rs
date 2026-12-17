@@ -50,28 +50,17 @@ impl ClauseSet {
         // DDL statement runs: it changes the catalog as it goes (a view's
         // nullability is worked out again after a constraint is dropped).
         if crate::expr::inline::resolving() {
-            return Self::build(snapshot, relid, false);
+            return Self::build(snapshot, relid);
         }
         let cache = snapshot.relation_checks.clone();
         if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&relid).cloned()) {
             return hit;
         }
-        let built = Self::build(snapshot, relid, false);
+        let built = Self::build(snapshot, relid);
         if let Ok(mut c) = cache.lock() {
             c.insert(relid, built.clone());
         }
         built
-    }
-
-    /// [`Self::of`] for a row an INSERT routes into partitioned table
-    /// `relid`: ExecFindPartition finds it a partition whose bound (and
-    /// whose ancestors' bounds) its key satisfies, a foreign one too.
-    pub(crate) fn of_routed(snapshot: &PgCatalog, relid: PgClassOid) -> Option<RelationChecks> {
-        if reads_foreign_rows(snapshot, relid, 0) {
-            Self::build(snapshot, relid, true)
-        } else {
-            Self::of(snapshot, relid)
-        }
     }
 
     /// Only what PostgreSQL has checked of every row there is: `NOT VALID`
@@ -79,7 +68,7 @@ impl ClauseSet {
     /// is `NOT VALID` or deferrable) are left out — rows older than the
     /// constraint may break it, and a deferrable one may be violated until
     /// COMMIT (see [`Self::fixed_value`]).
-    fn build(snapshot: &PgCatalog, relid: PgClassOid, routed: bool) -> Option<RelationChecks> {
+    fn build(snapshot: &PgCatalog, relid: PgClassOid) -> Option<RelationChecks> {
         let has_children = snapshot.pg_inherits.iter().any(|i| i.inhparent == relid);
         let partitioned = snapshot
             .pg_class
@@ -140,7 +129,7 @@ impl ClauseSet {
                 }
             }
         }
-        clauses.extend(partition_clauses(snapshot, relid, routed));
+        clauses.extend(partition_clauses(snapshot, relid));
         if !has_children || partitioned {
             clauses.extend(match_full_clauses(snapshot, relid));
         }
@@ -174,7 +163,7 @@ impl ClauseSet {
         else {
             return false;
         };
-        let Some(set) = Self::build(snapshot, relid, false) else {
+        let Some(set) = Self::build(snapshot, relid) else {
             return false;
         };
         let non_null = |c: &str| c == column;
@@ -832,13 +821,13 @@ fn null_free_array(n: Option<&ast::Node>, trust: &impl Trust) -> Option<String> 
 /// every one of its partitions' bounds does. Nothing when `relid` reads a
 /// foreign table's rows: PG checks a bound on the rows written through
 /// the local table, never on those a foreign server returns (the bound
-/// only prunes), so they may hold any key, NULL included — unless the
-/// rows are `routed` into `relid` by an INSERT (see
-/// [`ClauseSet::of_routed`]).
-fn partition_clauses(snapshot: &PgCatalog, relid: PgClassOid, routed: bool) -> Vec<Clause> {
+/// only prunes), so they may hold any key, NULL included. Not even a row
+/// an INSERT routes there: its key was checked, but a foreign one's
+/// RETURNING is what the server stored (a remote trigger may change it).
+fn partition_clauses(snapshot: &PgCatalog, relid: PgClassOid) -> Vec<Clause> {
     use crate::ddl::tables::partbound::bound_facts;
     let mut out = Vec::new();
-    if !routed && reads_foreign_rows(snapshot, relid, 0) {
+    if reads_foreign_rows(snapshot, relid, 0) {
         return out;
     }
     let name = |rel: PgClassOid, attnum: i16| {

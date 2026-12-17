@@ -331,22 +331,7 @@ impl WriteTarget {
     /// and CHECK constraints every stored row satisfies, and the generated
     /// columns' expressions over it.
     pub(crate) fn row_not_null(&self, snapshot: &PgCatalog, k: &RowKnowledge) -> HashSet<String> {
-        self.to_target(base_row_not_null(snapshot, self.base, k, false))
-    }
-
-    /// [`Self::row_not_null`] of a row the INSERT stores: routed into a
-    /// partition whose bound its key satisfies, a foreign one too (see
-    /// [`crate::nonnull::checks::RelationChecks::of_routed`]).
-    pub(crate) fn inserted_not_null(
-        &self,
-        snapshot: &PgCatalog,
-        k: &RowKnowledge,
-    ) -> HashSet<String> {
-        self.to_target(base_row_not_null(snapshot, self.base, k, true))
-    }
-
-    /// The target columns storing base columns `base`.
-    fn to_target(&self, base: HashSet<String>) -> HashSet<String> {
+        let base = base_row_not_null(snapshot, self.base, k);
         self.to_base
             .iter()
             .filter(|(_, b)| base.contains(*b))
@@ -555,7 +540,6 @@ pub(crate) fn base_row_not_null(
     snapshot: &PgCatalog,
     relid: PgClassOid,
     k: &RowKnowledge,
-    inserted: bool,
 ) -> HashSet<String> {
     const ALIAS: &str = "\u{1}row";
     let attrs: Vec<&crate::pg_catalog::PgAttribute> = snapshot
@@ -591,12 +575,9 @@ pub(crate) fn base_row_not_null(
             crate::pg_catalog::RelKind::Table | crate::pg_catalog::RelKind::Partitioned
         )
     });
-    let checks = if inserted {
-        crate::nonnull::checks::RelationChecks::of_routed(snapshot, relid)
-    } else {
-        crate::nonnull::checks::RelationChecks::of(snapshot, relid)
-    };
-    if checks_apply && let Some(checks) = checks {
+    if checks_apply
+        && let Some(checks) = crate::nonnull::checks::RelationChecks::of(snapshot, relid)
+    {
         null_ctx.register_checks(ALIAS, checks, base.clone());
     }
     let mut facts = Facts::default();

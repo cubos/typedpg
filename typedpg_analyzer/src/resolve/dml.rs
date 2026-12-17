@@ -348,7 +348,7 @@ fn analyze_insert_here(
         } else {
             RowKnowledge::default()
         };
-        let mut not_null = wt.inserted_not_null(snapshot, &insert_arm);
+        let mut not_null = wt.row_not_null(snapshot, &insert_arm);
         if let Some(oc) = &ins.on_conflict_clause
             && oc.action == ast::OnConflictAction::OnconflictUpdate
         {

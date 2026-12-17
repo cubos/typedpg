@@ -463,11 +463,13 @@ fn a_foreign_partitions_bound_says_nothing_of_its_rows() {
     nullable(&db, "SELECT k FROM p");
     nullable(&db, "SELECT k FROM ft");
     nn(&db, "SELECT k FROM p3");
-    // What an UPDATE or a DELETE returns was read from the partitions; an
-    // inserted row is routed by its key, checked here.
+    // What an UPDATE or a DELETE returns was read from the partitions. An
+    // INSERT routes its row by a key checked here, but a foreign
+    // partition returns the row the server stored: a remote BEFORE
+    // trigger may have set its key to NULL.
     nullable(&db, "UPDATE p SET v = 'x' RETURNING k");
     nullable(&db, "DELETE FROM p RETURNING k");
-    nn(&db, "INSERT INTO p (k, v) VALUES ($1, 'x') RETURNING k");
+    nullable(&db, "INSERT INTO p (k, v) VALUES ($1, 'x') RETURNING k");
 
     // Detached, or never there: the local partitions' bounds hold again.
     let detached = with_foreign_server(&format!("{list} ALTER TABLE p DETACH PARTITION ft;"));
