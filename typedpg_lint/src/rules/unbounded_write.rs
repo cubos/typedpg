@@ -328,7 +328,7 @@ mod tests {
                 // The rows the conditional clause lets through reach the
                 // unconditional one: every row is still written.
                 "MERGE INTO users USING src ON true \
-                 WHEN MATCHED AND false THEN DELETE \
+                 WHEN MATCHED AND src.v IS NULL THEN DELETE \
                  WHEN MATCHED THEN UPDATE SET name = src.v",
                 "MERGE ON true changes or removes every row of users",
             ),
@@ -339,9 +339,22 @@ mod tests {
                 "MERGE ON true changes every row of users",
             ),
             (
+                // WHEN NOT MATCHED clauses, of either kind, don't count.
                 "MERGE INTO users USING src ON TRUE \
                  WHEN MATCHED THEN UPDATE SET name = src.v \
+                 WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
+                "MERGE ON true changes every row of users",
+            ),
+            (
+                "MERGE INTO users USING src ON true \
+                 WHEN MATCHED THEN DELETE \
                  WHEN NOT MATCHED BY SOURCE THEN DELETE",
+                "MERGE ON true removes every row of users",
+            ),
+            (
+                // The "settings" MERGE: one source row, from a parameter.
+                "MERGE INTO users USING (SELECT $1::text AS v) s ON true \
+                 WHEN MATCHED THEN UPDATE SET name = s.v",
                 "MERGE ON true changes every row of users",
             ),
         ] {
@@ -353,6 +366,9 @@ mod tests {
         }
         for sql in [
             "MERGE INTO users USING src ON users.id = src.id WHEN MATCHED THEN UPDATE SET name = src.v",
+            // Only the literal true: a condition always true is
+            // constant_condition's.
+            "MERGE INTO users USING src ON 1 = 1 WHEN MATCHED THEN UPDATE SET name = src.v",
             "MERGE INTO users USING src ON true WHEN MATCHED AND src.v IS NOT NULL THEN UPDATE SET name = src.v",
             "MERGE INTO users USING src ON true WHEN MATCHED THEN DO NOTHING",
             // A conditional DO NOTHING keeps the rows it takes.
@@ -360,7 +376,6 @@ mod tests {
              WHEN MATCHED AND src.v IS NULL THEN DO NOTHING \
              WHEN MATCHED THEN UPDATE SET name = src.v",
             "MERGE INTO users USING src ON true WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
-            "MERGE INTO users USING src ON true WHEN NOT MATCHED BY SOURCE THEN DELETE",
             "MERGE INTO flat_settings USING src ON true WHEN MATCHED THEN UPDATE SET max_nodes = 3",
             "MERGE INTO fleet_settings USING src ON true WHEN MATCHED THEN UPDATE SET max_nodes = 3",
             "MERGE INTO ONLY m USING src ON true WHEN MATCHED THEN UPDATE SET v = src.v",
