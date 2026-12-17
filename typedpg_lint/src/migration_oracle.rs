@@ -1662,3 +1662,56 @@ fn check_schema(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scan of a child counts for its parents (`touches`), so the
+    /// grandchild's scan proves `c`'s too; each listed table is checked.
+    #[test]
+    fn a_set_not_null_scan_claim_holds_for_every_table_it_lists() {
+        let rel = |name: &str| Rel {
+            relfilenode: 0,
+            kind: 'r',
+            name: name.to_owned(),
+            relname: name.to_owned(),
+            indrelid: 0,
+            scans: 0,
+        };
+        let snapshot = Snapshot {
+            rels: HashMap::from([
+                (1, rel("public.p")),
+                (2, rel("public.c")),
+                (3, rel("public.g")),
+            ]),
+            parents: HashMap::from([(2, vec![1]), (3, vec![2])]),
+            locale_keys: HashSet::new(),
+        };
+        let observation = |scanned: &[u32]| Observation {
+            observable: true,
+            lock_timeout: false,
+            gained: HashMap::new(),
+            held_after: HashMap::new(),
+            rewritten: HashSet::new(),
+            indexed: HashSet::new(),
+            scanned: scanned.iter().copied().collect(),
+            before: snapshot.clone(),
+            after: snapshot.clone(),
+        };
+        let message = "ADD PRIMARY KEY sets NOT NULL on the tables inheriting from public.p, \
+                       which scans every row of public.c, public.g under a lock";
+        assert_eq!(
+            claim(Rule::SetNotNullScan, message, &observation(&[2, 3])),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            claim(Rule::SetNotNullScan, message, &observation(&[1])),
+            Some(Err("PostgreSQL did not scan public.c".to_owned()))
+        );
+        assert_eq!(
+            claim(Rule::SetNotNullScan, message, &observation(&[2])),
+            Some(Err("PostgreSQL did not scan public.g".to_owned()))
+        );
+    }
+}

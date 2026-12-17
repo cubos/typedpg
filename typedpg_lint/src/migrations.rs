@@ -1016,7 +1016,7 @@ impl MigrationLinter<'_> {
                         .as_ref()
                         .and_then(|name| resolve_relation(catalog, name))
                         .map(|class| class.oid);
-                    let mut referencing: Vec<&PgClass> = catalog
+                    let mut referencing: Vec<(&PgClass, bool)> = catalog
                         .iter_constraints()
                         .filter(|constraint| {
                             // A foreign key to the partitioned table, or
@@ -1033,14 +1033,35 @@ impl MigrationLinter<'_> {
                                             |class| class.relkind == RelKind::Partitioned,
                                         )))
                         })
-                        .filter_map(|constraint| catalog.class_row(constraint.conrelid))
-                        .filter(|class| {
+                        .filter_map(|constraint| {
+                            catalog
+                                .class_row(constraint.conrelid)
+                                .map(|class| (class, constraint.conenforced))
+                        })
+                        .filter(|(class, _)| {
                             self.pre_existing.contains(&class.oid) && has_rows(catalog, class.oid)
                         })
                         .collect();
-                    referencing.sort_by_key(|class| class.oid);
-                    if let Some(class) = referencing.first() {
+                    referencing.sort_by_key(|(class, _)| class.oid);
+                    if let Some((class, _)) = referencing.first() {
                         let name = qualified_name(catalog, class);
+                        // Dropped and added back, a foreign key keeps what
+                        // it was: a NOT ENFORCED one added back NOT VALID
+                        // would start checking new rows.
+                        let enforced = referencing
+                            .iter()
+                            .filter(|(other, _)| other.oid == class.oid)
+                            .map(|(_, enforced)| *enforced);
+                        let add_back = match (
+                            enforced.clone().any(|enforced| enforced),
+                            enforced.into_iter().any(|enforced| !enforced),
+                        ) {
+                            (true, false) => "NOT VALID",
+                            (false, _) => "NOT ENFORCED",
+                            (true, true) => {
+                                "NOT VALID (an enforced one) or NOT ENFORCED (one that was not)"
+                            }
+                        };
                         out.push(RawFinding {
                             span: 0..0,
                             message: format!(
@@ -1049,7 +1070,7 @@ impl MigrationLinter<'_> {
                             ),
                             help: Some(format!(
                                 "the check can't be skipped: detach while {name} is small, or \
-                                 drop the foreign key first and add it back NOT VALID"
+                                 drop the foreign key first and add it back {add_back}"
                             )),
                             fix: Vec::new(),
                         });
@@ -11043,12 +11064,38 @@ $$;
             last_file(&[base, &fk, detach], Rule::AddConstraintScan),
             reads("child")
         );
+        // Its help keeps it NOT ENFORCED: added back NOT VALID, it would
+        // start checking new rows of child.
+        let all = lint(
+            &[
+                ("001.sql", base, MigrationLint::All),
+                ("002.sql", &fk, MigrationLint::All),
+                ("003.sql", detach, MigrationLint::All),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        let help = |findings: &[MigrationFinding]| {
+            only(findings, Rule::AddConstraintScan)
+                .into_iter()
+                .filter(|finding| finding.file == 2)
+                .map(|finding| finding.finding.help)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            help(&all),
+            [Some(
+                "the check can't be skipped: detach while public.child is small, or drop the \
+                 foreign key first and add it back NOT ENFORCED"
+                    .to_owned()
+            )]
+        );
         // detach_partition_blocking does not change.
         assert_eq!(
             last_file(&[base, &fk, detach], Rule::DetachPartitionBlocking).len(),
             1
         );
-        // An enforced one still warns.
+        // An enforced one still warns, and is added back NOT VALID.
         let fk = format!(
             "{child} ALTER TABLE child ADD CONSTRAINT child_m_fk FOREIGN KEY (m_id) \
              REFERENCES m (id);"
@@ -11056,6 +11103,23 @@ $$;
         assert_eq!(
             last_file(&[base, &fk, detach], Rule::AddConstraintScan),
             reads("child")
+        );
+        let all = lint(
+            &[
+                ("001.sql", base, MigrationLint::All),
+                ("002.sql", &fk, MigrationLint::All),
+                ("003.sql", detach, MigrationLint::All),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        assert_eq!(
+            help(&all),
+            [Some(
+                "the check can't be skipped: detach while public.child is small, or drop the \
+                 foreign key first and add it back NOT VALID"
+                    .to_owned()
+            )]
         );
         // A partitioned table's NOT ENFORCED foreign key to m, or to m1.
         let q = "CREATE TABLE q (id bigint, m_id bigint) PARTITION BY RANGE (id);
