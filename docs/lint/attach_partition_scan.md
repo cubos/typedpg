@@ -83,8 +83,10 @@ constraint:
   is `id >= 1000`, `NOT (a OR b)` is `NOT a AND NOT b`, `NOT (id IS NULL)` is
   `id IS NOT NULL`). The column may be cast to its own type (with its own
   type modifier) and qualified with its table's name. Arithmetic on integer
-  and `numeric` constants (`+1000`, `1000 + 0`, `500 * 4`) counts as the
-  value it computes, under the same type rules as a literal.
+  constants (`+1000`, `1000 + 0`, `500 * 4`) counts as the value it
+  computes, under the same type rules as a literal; arithmetic on
+  `numeric` constants (`+1000.0`, `999.5 + 0.5`) is not folded and proves
+  nothing.
 - A list of more than 100 values (`IN (…)` or `= ANY (ARRAY[…])`) is proven
   only by a `CHECK` with the identical list: the same values in the same
   order, of the key's type, without duplicates or `NULL` — and never for a

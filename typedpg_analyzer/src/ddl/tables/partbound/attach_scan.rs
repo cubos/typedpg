@@ -20,8 +20,7 @@
 //! equalities, a longer one an opaque atom proven only by an identical one,
 //! and `BETWEEN` an `AND`. The `CHECK` is read as eval_const_expressions
 //! leaves it: `NOT` pushed down (negate_clause), a cast of the column to
-//! its own type dropped, operators over integer and `numeric` constants
-//! folded; a column may be qualified with its relation's name. Constants compare across types where predtest's
+//! its own type dropped, operators over integer constants folded; a column may be qualified with its relation's name. Constants compare across types where predtest's
 //! test operator is immutable and the analyzer compares them exactly: the
 //! integer types among themselves, `date` against `timestamp`, and an
 //! integer constant folded into a `numeric` or `float8` key's type. A
@@ -706,7 +705,7 @@ fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
                 return compared(a.lexpr.as_ref(), value.as_ref(), Op::Eq).map(boolean);
             }
             if list.items.len() > MAX_SAOP_ARRAY_SIZE {
-                return long_list(rel, a.lexpr.as_ref(), &list.items);
+                return long_list(rel, a.lexpr.as_ref(), &list.items, false);
             }
             equalities(&list.items, |v| compared(a.lexpr.as_ref(), v, Op::Eq))
         }
@@ -715,7 +714,7 @@ fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
                 return None;
             };
             if array.elements.len() > MAX_SAOP_ARRAY_SIZE {
-                return long_list(rel, a.lexpr.as_ref(), &array.elements);
+                return long_list(rel, a.lexpr.as_ref(), &array.elements, true);
             }
             equalities(&array.elements, |v| compared(a.lexpr.as_ref(), v, Op::Eq))
         }
@@ -746,10 +745,18 @@ fn equalities(
 /// integer key, the widest integer type written must be the key's; any
 /// other key takes only literals read as its type (untyped, or cast to
 /// it), each compared by the text it was read from.
+///
+/// An `ARRAY[…]` constructor (`array`) is typed by its elements alone
+/// (transformArrayExpr), not with the column: `bigint_col = ANY
+/// (ARRAY[1, …])` compares through `int84eq` over an `int4[]`, which is no
+/// `equal()` to the bound's `int8[]`, and PostgreSQL scans. Its elements'
+/// own common type must be the key's, and untyped literals alone make a
+/// `text[]` — the key's array only for a `text` key.
 fn long_list(
     rel: &Rel<'_>,
     column: Option<&ast::Node>,
     elements: &[Option<ast::Node>],
+    array: bool,
 ) -> Option<Expr> {
     let interp = rel.interp;
     let col = column_name(rel, column)?;
@@ -771,7 +778,9 @@ fn long_list(
         return None;
     }
     let key_int = crate::fold::IntType::of(base);
-    let mut widest = key_int;
+    // The column takes part in an IN list's common type, not in an
+    // array's.
+    let mut widest = if array { None } else { key_int };
     let mut vals = Vec::with_capacity(elements.len());
     for element in elements {
         let element = element.as_ref()?;
@@ -787,7 +796,7 @@ fn long_list(
             return None;
         }
         let val = check_value(interp, element, key)?;
-        if let Some(key_int) = key_int {
+        if key_int.is_some() {
             let written = match (cast, literal.val.as_ref()?) {
                 (Some(target), _) => Some(crate::fold::IntType::of(target)?),
                 (None, ast::AConstValue::String(_)) => None,
@@ -799,11 +808,11 @@ fn long_list(
                 }
                 _ => return None,
             };
-            widest = widest.max(written).max(Some(key_int));
+            widest = widest.max(written);
             vals.push(Val { raw: None, ..val });
         } else {
             match (cast, literal.val.as_ref()?) {
-                (None, ast::AConstValue::String(_)) => {}
+                (None, ast::AConstValue::String(_)) if !array || base == oid::TEXT => {}
                 (Some(target), ast::AConstValue::String(_)) if target == key.type_oid => {}
                 _ => return None,
             }

@@ -8541,6 +8541,16 @@ mod tests {
             |c: &str| format!("ALTER TABLE measurements_new ADD CONSTRAINT bound CHECK ({c});");
         let in_list = |values: &str| check(&format!("id IN ({values})"));
         let values = |values: &str| format!("FOR VALUES IN ({values})");
+        let cast_all = |type_name: &str| {
+            (1..=101)
+                .map(|v| format!("{v}::{type_name}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let texts = (1..=101)
+            .map(|v| format!("'v{v}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         for (columns, key, before, bound, pg, lint) in [
             // C: NOT over comparisons and over OR / AND.
             (id, range, check("NOT (id < 1000 OR id >= 2000)"), thousands.to_owned(), false, false),
@@ -8631,6 +8641,24 @@ mod tests {
             (id, range, check("id >= +1000 AND id < +2000"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000 + 0 AND id < 500 * 4"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000.0 + 0 AND id < 2000"), thousands.to_owned(), true, true),
+            // Arithmetic on numeric constants is not folded: PostgreSQL
+            // proves these, the rule reports (the safe direction).
+            (
+                "id numeric NOT NULL",
+                range,
+                check("id >= +1000.0 AND id < 2000"),
+                thousands.to_owned(),
+                false,
+                true,
+            ),
+            (
+                "id numeric NOT NULL",
+                range,
+                check("id >= 999.5 + 0.5 AND id < 2000"),
+                thousands.to_owned(),
+                false,
+                true,
+            ),
             // F: more than 100 values, proven only by the same list.
             (id, "LIST (id)", in_list(&l101), values(&l101), false, false),
             (id, "LIST (id)", in_list(&format!("101, {}", list(1, 100))), values(&l101), true, true),
@@ -8641,6 +8669,41 @@ mod tests {
             ("id integer", "LIST (id)", in_list(&l101), values(&format!("{l101}, NULL")), false, false),
             (id, "LIST (id)", check(&format!("id = ANY (ARRAY[{l101}])")), values(&l101), false, false),
             ("id bigint NOT NULL", "LIST (id)", in_list(&l101), values(&l101), false, false),
+            // An ARRAY[…] is typed by its elements alone: int4 elements
+            // against a bigint key (int84eq over int4[]), int2 against an
+            // integer key, are no equal() to the bound's array.
+            (
+                "id bigint NOT NULL",
+                "LIST (id)",
+                check(&format!("id = ANY (ARRAY[{l101}])")),
+                values(&l101),
+                true,
+                true,
+            ),
+            (
+                "id bigint NOT NULL",
+                "LIST (id)",
+                check(&format!("id = ANY (ARRAY[{}])", cast_all("bigint"))),
+                values(&l101),
+                false,
+                false,
+            ),
+            (
+                id,
+                "LIST (id)",
+                check(&format!("id = ANY (ARRAY[{}])", cast_all("int2"))),
+                values(&l101),
+                true,
+                true,
+            ),
+            (
+                "id text NOT NULL",
+                "LIST (id)",
+                check(&format!("id = ANY (ARRAY[{texts}])")),
+                values(&texts),
+                false,
+                false,
+            ),
             ("id smallint NOT NULL", "LIST (id)", in_list(&l101), values(&l101), true, true),
             (
                 id,
@@ -8657,10 +8720,6 @@ mod tests {
             assert!(!pg || reported, "{before}");
         }
         // A long text list: compared by the text of each value.
-        let texts = (1..=101)
-            .map(|v| format!("'v{v}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
         assert!(
             attach_scans(
                 "LIST (id)",
