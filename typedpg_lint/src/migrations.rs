@@ -8874,6 +8874,8 @@ mod tests {
                     "001_add.sql",
                     "CREATE DOMAIN checked AS int CHECK (VALUE > 0);
                      CREATE DOMAIN required AS int NOT NULL;
+                     CREATE DOMAIN set_required AS int;
+                     ALTER DOMAIN set_required SET NOT NULL;
                      CREATE DOMAIN added AS int;
                      ALTER DOMAIN added ADD CONSTRAINT added_positive CHECK (VALUE > 0);
                      CREATE DOMAIN later AS int;
