@@ -376,6 +376,8 @@ mod tests {
              WHEN MATCHED AND src.v IS NULL THEN DO NOTHING \
              WHEN MATCHED THEN UPDATE SET name = src.v",
             "MERGE INTO users USING src ON true WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
+            // Out of scope: what it deletes depends on the source being empty.
+            "MERGE INTO users USING src ON true WHEN NOT MATCHED BY SOURCE THEN DELETE",
             "MERGE INTO flat_settings USING src ON true WHEN MATCHED THEN UPDATE SET max_nodes = 3",
             "MERGE INTO fleet_settings USING src ON true WHEN MATCHED THEN UPDATE SET max_nodes = 3",
             "MERGE INTO ONLY m USING src ON true WHEN MATCHED THEN UPDATE SET v = src.v",
