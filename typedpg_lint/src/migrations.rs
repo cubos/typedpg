@@ -8600,6 +8600,40 @@ mod tests {
                 true,
                 true,
             ),
+            // oidin reads `010` as 8: the CHECK implies the bound.
+            (
+                "n oid NOT NULL",
+                "RANGE (n)",
+                "CHECK (n >= '8' AND n < '9')",
+                "FOR VALUES FROM ('010') TO ('9')",
+                false,
+                false,
+            ),
+            (
+                "n oid NOT NULL",
+                "RANGE (n)",
+                "CHECK (n >= '9' AND n < '10')",
+                "FOR VALUES FROM ('010') TO ('11')",
+                false,
+                false,
+            ),
+            (
+                "n oid NOT NULL",
+                "RANGE (n)",
+                "CHECK (n >= '16' AND n < '18')",
+                "FOR VALUES FROM ('0x10') TO ('0x11')",
+                true,
+                true,
+            ),
+            // A value known by its text: the same text is the same value.
+            (
+                "a inet NOT NULL",
+                "LIST (a)",
+                "CHECK (a = '10.0.0.1')",
+                "FOR VALUES IN ('10.0.0.1')",
+                false,
+                false,
+            ),
         ] {
             let before = format!("ALTER TABLE measurements_new ADD CONSTRAINT bound {check};");
             let reported = !attach_scans(key, columns, &before, bound).is_empty();

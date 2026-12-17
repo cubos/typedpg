@@ -1083,6 +1083,27 @@ fn insert_row_routing_by_input_text_never_proves_no_partition() {
     );
 }
 
+/// Routing reads oid as oidin does (`010` is 8), and an array of an
+/// extension's type by an order the analyzer doesn't know.
+#[test]
+fn insert_row_routing_reads_oid_spellings_and_never_orders_extension_arrays() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE EXTENSION citext;
+         CREATE TABLE o (a oid) PARTITION BY LIST (a);
+         CREATE TABLE o8 PARTITION OF o FOR VALUES IN (8);
+         CREATE TABLE c (a citext[]) PARTITION BY LIST (a);
+         CREATE TABLE c1 PARTITION OF c FOR VALUES IN (ARRAY['a']);",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO o VALUES ('010')",
+        "INSERT INTO c VALUES (ARRAY['A'])",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
 /// The elements of a string array key compare under the key's collation:
 /// a nondeterministic one may find two different strings equal.
 #[test]
