@@ -284,15 +284,22 @@ pub(crate) fn owned_sequences(
 
 /// A column that goes by a cascade (its type, the row type of a dropped
 /// table, the function of its generation expression) takes the sequences
-/// owned by it, as a direct DROP COLUMN does.
+/// owned by it, with what depends on them (another column's `DEFAULT
+/// nextval(...)`), as a direct DROP COLUMN does.
 pub(crate) fn drop_sequences_owned_by_column(
     interp: &mut PgCatalog,
     relid: PgClassOid,
     attnum: i16,
-) {
+) -> Result<(), DdlError> {
     for seq in owned_sequences(interp, relid, Some(attnum)) {
-        crate::ddl::drop::drop_relation_by_oid(interp, seq);
+        if interp.pg_class.contains_key(&seq) {
+            crate::ddl::depend::cascade_delete(
+                interp,
+                crate::ddl::depend::ObjectAddress::relation(seq),
+            )?;
+        }
     }
+    Ok(())
 }
 
 /// The identity sequence of column `attnum` (`deptype = Internal`).

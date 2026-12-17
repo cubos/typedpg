@@ -2624,6 +2624,12 @@ impl PgCatalog {
             .forget_object(crate::ddl::acl::AclObject::Schema(oid));
         // `ALTER DEFAULT PRIVILEGES IN SCHEMA` entries depend on the schema.
         self.acls.forget_schema_defaults(oid);
+        // Its publications' FOR TABLES IN SCHEMA entries
+        // (pg_publication_namespace, an auto dependency) go, however the
+        // schema goes; the publications stay.
+        for publication in &mut self.publications {
+            publication.forget_schema(oid);
+        }
         self.refresh_search_path();
         Some(row)
     }

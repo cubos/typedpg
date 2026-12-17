@@ -4408,6 +4408,27 @@ fn a_column_dropped_by_a_cascade_takes_its_owned_sequences() {
         ]);
         db.analyze("SELECT id FROM t").unwrap();
     }
+    // What depends on the sequence goes with it: another table's default
+    // nextval('s') is gone, so an INSERT of DEFAULT into the NOT NULL
+    // column fails in PG (23502), and the default no longer types it.
+    let db = build_db(&[
+        (
+            "0001.sql",
+            "CREATE DOMAIN d AS int4; CREATE TABLE t (id int, a d);
+             CREATE SEQUENCE s OWNED BY t.a;
+             CREATE TABLE o (x int NOT NULL DEFAULT nextval('s'));",
+        ),
+        ("0002.sql", "DROP TYPE d CASCADE; CREATE SEQUENCE s;"),
+    ]);
+    let err = db
+        .analyze("INSERT INTO o (x) VALUES (DEFAULT)")
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with(
+            "null value in column \"x\" of relation \"o\" violates not-null constraint"
+        ),
+        "got: {err}"
+    );
 }
 
 #[test]
@@ -4440,4 +4461,13 @@ fn drop_schema_takes_it_out_of_publications() {
         ),
         "got: {err}"
     );
+    // However the schema goes: DROP OWNED BY its owner too.
+    build_db(&[(
+        "0001.sql",
+        "CREATE ROLE r; CREATE SCHEMA s AUTHORIZATION r; CREATE TABLE s.t (id int);
+         CREATE PUBLICATION pub FOR TABLES IN SCHEMA s;
+         DROP OWNED BY r CASCADE;
+         CREATE TABLE x (a int, b int);
+         ALTER PUBLICATION pub ADD TABLE x (a);",
+    )]);
 }

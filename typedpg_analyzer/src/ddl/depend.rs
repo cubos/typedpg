@@ -1830,7 +1830,8 @@ fn drop_column_dependent(interp: &mut PgCatalog, relid: PgClassOid, attnum: i16)
     if generated {
         interp.generated_refs.remove(&(relid, attnum));
         super::statistics::drop_column_statistics(interp, relid, attnum);
-        super::sequences::drop_sequences_owned_by_column(interp, relid, attnum);
+        // A cascade drops with CASCADE: nothing can refuse it.
+        let _ = super::sequences::drop_sequences_owned_by_column(interp, relid, attnum);
         if let Some(attrs) = interp.pg_attribute.get_mut(&relid) {
             attrs.retain(|a| a.attnum != attnum);
         }
