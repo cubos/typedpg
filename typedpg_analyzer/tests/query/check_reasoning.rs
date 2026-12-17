@@ -470,6 +470,10 @@ fn a_foreign_partitions_bound_says_nothing_of_its_rows() {
     nullable(&db, "UPDATE p SET v = 'x' RETURNING k");
     nullable(&db, "DELETE FROM p RETURNING k");
     nullable(&db, "INSERT INTO p (k, v) VALUES ($1, 'x') RETURNING k");
+    // Written to directly, the foreign table returns the server's row too;
+    // a local partition checks its bound on the row it stores.
+    nullable(&db, "INSERT INTO ft (k, v) VALUES (1, 'x') RETURNING k");
+    nn(&db, "INSERT INTO p3 (k, v) VALUES (3, 'x') RETURNING k");
 
     // Detached, or never there: the local partitions' bounds hold again.
     let detached = with_foreign_server(&format!("{list} ALTER TABLE p DETACH PARTITION ft;"));
