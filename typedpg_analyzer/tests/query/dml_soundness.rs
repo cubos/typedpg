@@ -686,3 +686,109 @@ fn a_before_row_trigger_whose_when_is_false_fills_no_null() {
         [false]
     );
 }
+
+#[test]
+fn disable_trigger_all_on_a_partitioned_table_leaves_a_partitions_own_triggers() {
+    // EnableDisableTrigger recurses only into the clones of the parent's
+    // row triggers: p1's own trigger still fires.
+    for what in ["ALL", "USER"] {
+        let db = db(&format!(
+            "{PARTS}
+             CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql
+                 AS $$ BEGIN NEW.w := NULL; RETURN NEW; END $$;
+             CREATE TRIGGER own BEFORE INSERT OR UPDATE ON p1
+                 FOR EACH ROW EXECUTE FUNCTION g();
+             ALTER TABLE p DISABLE TRIGGER {what};"
+        ));
+        assert_eq!(
+            nullable(&db, "INSERT INTO p VALUES (1, 1, 5) RETURNING w"),
+            [true],
+            "{what}"
+        );
+        let db = self::db(&format!(
+            "{PARTS}
+             CREATE TRIGGER own BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION f();
+             ALTER TABLE p DISABLE TRIGGER {what};"
+        ));
+        for sql in [
+            "INSERT INTO p VALUES (1, NULL, 5) RETURNING v",
+            "INSERT INTO p1 VALUES (1, NULL, 5) RETURNING v",
+        ] {
+            assert_eq!(nullable(&db, sql), [false], "{what}: {sql}");
+        }
+    }
+    // The clones of the parent's row triggers are disabled with it.
+    let db = db(&format!(
+        "{PARTS}
+         CREATE TRIGGER trg BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION f();
+         ALTER TABLE p DISABLE TRIGGER ALL;"
+    ));
+    null_in(&db, "INSERT INTO p VALUES (1, NULL, 5) RETURNING v", "p1");
+}
+
+#[test]
+fn a_trigger_that_does_not_fire_keeps_the_written_row() {
+    // RETURNING reads the values written when the only BEFORE ROW trigger
+    // is disabled or REPLICA; an enabled one may change them.
+    let clear = "
+        CREATE FUNCTION clear() RETURNS trigger LANGUAGE plpgsql
+            AS $$ BEGIN NEW.b := NULL; RETURN NEW; END $$;
+        CREATE TABLE t (a int, b int);
+        CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t
+            FOR EACH ROW EXECUTE FUNCTION clear();";
+    for (state, nulls) in [
+        ("DISABLE TRIGGER tr", false),
+        ("ENABLE REPLICA TRIGGER tr", false),
+        ("ENABLE TRIGGER tr", true),
+    ] {
+        let db = db(&format!("{clear} ALTER TABLE t {state};"));
+        for sql in [
+            "INSERT INTO t VALUES (1, 2) RETURNING b",
+            "UPDATE t SET b = 2 RETURNING b",
+        ] {
+            assert_eq!(nullable(&db, sql), [nulls], "{state}: {sql}");
+        }
+    }
+}
+
+#[test]
+fn merge_checks_neither_update_of_nor_when() {
+    // MERGE takes the trigger's state and the row's partition into
+    // account, not UPDATE OF nor WHEN. PG fails only the executions that
+    // write a row: not the mirror's.
+    let mut db = db(&format!(
+        "{PARTS}
+         CREATE TABLE src (id int);
+         CREATE TRIGGER upd BEFORE UPDATE OF w ON p FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE TRIGGER ins BEFORE INSERT ON p1 FOR EACH ROW WHEN (NEW.id = 999)
+             EXECUTE FUNCTION f();"
+    ));
+    db.skip_pg_sanity();
+    for sql in [
+        "MERGE INTO p USING src ON p.id = src.id \
+         WHEN MATCHED THEN UPDATE SET v = NULL RETURNING v",
+        "MERGE INTO p USING src ON p.id = src.id \
+         WHEN NOT MATCHED THEN INSERT VALUES (1, NULL, 5) RETURNING v",
+    ] {
+        assert_eq!(nullable(&db, sql), [false], "{sql}");
+    }
+    // Routed to p2, which has no trigger.
+    null_in(
+        &db,
+        "MERGE INTO p USING src ON p.id = src.id \
+         WHEN NOT MATCHED THEN INSERT VALUES (3, NULL, 5)",
+        "p2",
+    );
+    let mut db = self::db(&format!(
+        "{PARTS}
+         CREATE TABLE src (id int);
+         CREATE TRIGGER upd BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f();
+         ALTER TABLE p DISABLE TRIGGER upd;"
+    ));
+    db.skip_pg_sanity();
+    null_in(
+        &db,
+        "MERGE INTO p USING src ON p.id = src.id WHEN MATCHED THEN UPDATE SET v = NULL",
+        "p",
+    );
+}

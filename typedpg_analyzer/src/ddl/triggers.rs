@@ -145,53 +145,60 @@ pub(crate) fn set_trigger_state(
                 .map_or("", |c| c.relname.as_str())
         )));
     }
-    set_state_with_clones(interp, relid, &cmd.name, None, recurse, state);
+    set_states(interp, relid, Some(&cmd.name), state, recurse);
     Ok(())
 }
 
-/// Sets the state of `rel`'s trigger `name` (the clone of `parent`'s, when
-/// given), then of its clones on `rel`'s partitions when `recurse` and it is
-/// a row trigger of a partitioned table.
-fn set_state_with_clones(
-    interp: &mut PgCatalog,
-    rel: PgClassOid,
-    name: &str,
-    parent: Option<PgClassOid>,
-    recurse: bool,
-    state: TriggerState,
-) {
-    let mut row = false;
-    if let Some(triggers) = interp.triggers.get_mut(&rel) {
-        for trigger in triggers
-            .iter_mut()
-            .filter(|t| t.name == name && (parent.is_none() || t.parent == parent))
-        {
-            trigger.state = state;
-            row |= trigger.row;
-        }
-    }
-    let partitioned = interp
-        .pg_class
-        .get(&rel)
-        .is_some_and(|c| c.relkind == RelKind::Partitioned);
-    if recurse && row && partitioned {
-        for part in partitions_of(interp, rel) {
-            set_state_with_clones(interp, part, name, Some(rel), recurse, state);
-        }
-    }
-}
-
 /// `EnableDisableTrigger` for `ENABLE / DISABLE TRIGGER ALL | USER`: every
-/// trigger of `relid` fires as `state`. The analyzer models no internal
-/// triggers, so ALL and USER are the same here.
+/// trigger of `relid` fires as `state` — on a partitioned table, with
+/// `recurse` (no `ONLY`), the clones of its row triggers too, but not the
+/// partitions' own triggers. The analyzer models no internal triggers, so
+/// ALL and USER are the same here.
 pub(crate) fn set_all_triggers_state(
     interp: &mut PgCatalog,
     relid: PgClassOid,
     state: TriggerState,
+    recurse: bool,
 ) {
-    if let Some(triggers) = interp.triggers.get_mut(&relid) {
-        for trigger in triggers.iter_mut() {
-            trigger.state = state;
+    set_states(interp, relid, None, state, recurse);
+}
+
+/// `EnableDisableTrigger`: the triggers of `relid` named `name` (every
+/// one, for `None`) fire as `state`; with `recurse`, on a partitioned
+/// table, so do the clones of the row ones among them on its partitions
+/// (`tgparentid`), and theirs in turn.
+fn set_states(
+    interp: &mut PgCatalog,
+    relid: PgClassOid,
+    name: Option<&str>,
+    state: TriggerState,
+    recurse: bool,
+) {
+    // A relation, and the partitioned parent whose row triggers' clones
+    // (by name) are the ones to change there.
+    type Clones = Option<(PgClassOid, Vec<String>)>;
+    let mut todo: Vec<(PgClassOid, Clones)> = vec![(relid, None)];
+    while let Some((rel, clones_of)) = todo.pop() {
+        let mut row_names = Vec::new();
+        if let Some(triggers) = interp.triggers.get_mut(&rel) {
+            for trigger in triggers.iter_mut().filter(|t| match &clones_of {
+                None => name.is_none_or(|n| t.name == n),
+                Some((parent, names)) => t.parent == Some(*parent) && names.contains(&t.name),
+            }) {
+                trigger.state = state;
+                if trigger.row {
+                    row_names.push(trigger.name.clone());
+                }
+            }
+        }
+        let partitioned = interp
+            .pg_class
+            .get(&rel)
+            .is_some_and(|c| c.relkind == RelKind::Partitioned);
+        if recurse && partitioned && !row_names.is_empty() {
+            for part in partitions_of(interp, rel) {
+                todo.push((part, Some((rel, row_names.clone()))));
+            }
         }
     }
 }
