@@ -1976,6 +1976,12 @@ fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
         ("unc05_eq_num", "n numeric := 1.50", "n = 1.5"),
         ("unc05_eq_bool", "b bool := true", "b = 'yes'"),
         ("unc05_distinct", "i int := 1", "i IS DISTINCT FROM '01'"),
+        // Ordered as text (or `name`), not as integers: '9' < '10' is
+        // false, and PG keeps the table.
+        ("unc05_lt_varchar", "v varchar(5) := '9'", "v < '10'"),
+        ("unc05_lt_name", "n name := '9'", "n < '10'"),
+        ("unc05_lt_cast", "x int", "'9'::name < '10'"),
+        ("unc05_lt_concat", "x int", "('' || '9') < '10'"),
     ] {
         fails_structurally(
             &[(
@@ -2001,7 +2007,13 @@ fn comparisons_without_coercion_stay_decided() {
          CREATE TABLE unc05_other (a int);
          CREATE TABLE unc05_text (a int);
          CREATE TABLE unc05_textne (a int);
-         DO $$ DECLARE i int := 1; t text := 'a'; BEGIN
+         CREATE TABLE unc05_varchar (a int);
+         CREATE TABLE unc05_lt (a int);
+         CREATE TABLE unc05_lt_lit (a int);
+         DO $$ DECLARE i int := 1; t text := 'a'; v varchar(5) := 'a'; n int := 9; BEGIN
+           IF v = 'b' THEN EXECUTE 'DROP TABLE unc05_varchar'; END IF;
+           IF n < 10 THEN EXECUTE 'DROP TABLE unc05_lt'; END IF;
+           IF n > '10' THEN EXECUTE 'DROP TABLE unc05_lt_lit'; END IF;
            IF i = 1 THEN EXECUTE 'DROP TABLE unc05_same'; END IF;
            IF i = 2 THEN EXECUTE 'DROP TABLE unc05_other'; END IF;
            IF t = 'b' THEN EXECUTE 'DROP TABLE unc05_text'; END IF;
@@ -2012,6 +2024,9 @@ fn comparisons_without_coercion_stay_decided() {
     assert!(db.resolve_table(None, "unc05_other").is_some());
     assert!(db.resolve_table(None, "unc05_text").is_some());
     assert!(db.resolve_table(None, "unc05_textne").is_none());
+    assert!(db.resolve_table(None, "unc05_varchar").is_some());
+    assert!(db.resolve_table(None, "unc05_lt").is_none());
+    assert!(db.resolve_table(None, "unc05_lt_lit").is_some());
 }
 
 #[test]
@@ -2228,9 +2243,42 @@ fn a_user_relation_shadowing_a_catalog_view_leaves_the_block_uncertain() {
         "this DO block",
         ROLES,
     );
+    for (view, column, then, what) in [
+        (
+            "pg_authid",
+            "rolname",
+            "CREATE ROLE unc05_shadow_authid;",
+            ROLES,
+        ),
+        (
+            "pg_user",
+            "usename",
+            "CREATE ROLE unc05_shadow_user;",
+            ROLES,
+        ),
+    ] {
+        fails_structurally(
+            &[(
+                "0001.sql",
+                &format!(
+                    "SET search_path = public, pg_catalog;
+                     CREATE TABLE {view} ({column} name);
+                     {}",
+                    if_missing(view, column, "unc05_absent", then)
+                ),
+            )],
+            "this DO block",
+            what,
+        );
+    }
     for (view, column, columns) in [
         ("pg_extension", "extname", "extname name"),
         ("pg_publication", "pubname", "pubname name"),
+        (
+            "pg_publication_tables",
+            "pubname",
+            "pubname name, schemaname name, tablename name",
+        ),
     ] {
         fails_structurally(
             &[(

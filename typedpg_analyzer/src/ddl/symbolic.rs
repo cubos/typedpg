@@ -1270,8 +1270,16 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
                     Operand::Text | Operand::String
                 )
             );
+            // Ordered as integers only when both sides are: an integer
+            // operand, or a string literal facing one (coerced to its
+            // type). Text, `name`, a concatenation… order by their own
+            // type (`'9' < '10'` is false as text).
             let integers = || -> Option<(i64, i64)> {
-                if texts || matches!(kinds, (Operand::Text, _) | (_, Operand::Text)) {
+                if !matches!(
+                    kinds,
+                    (Operand::Integer, Operand::Integer | Operand::String)
+                        | (Operand::String, Operand::Integer)
+                ) {
                     return None;
                 }
                 Some((
@@ -1330,8 +1338,11 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
 /// What a comparison's operand is, as far as its type goes.
 #[derive(Clone, Copy)]
 enum Operand {
-    /// Of a text type: a text variable, a text function's result.
+    /// Of a text type: a text or `varchar` variable, a text function's
+    /// result.
     Text,
+    /// Of an integer type: an integer constant or variable, a length.
+    Integer,
     /// A string literal: of the other side's type (`unknown` until then).
     String,
     /// Anything else.
@@ -1355,13 +1366,22 @@ const TEXT_FUNCTIONS: &[&str] = &[
 
 fn operand(scope: &dyn Scope, node: &Node) -> Operand {
     match node {
-        Node::AConst(c) if matches!(c.val, Some(ast::AConstValue::String(_))) => Operand::String,
+        Node::AConst(c) => match c.val {
+            Some(ast::AConstValue::String(_)) => Operand::String,
+            Some(ast::AConstValue::Integer(_)) => Operand::Integer,
+            _ => Operand::Other,
+        },
+        // `name` is not text here: it orders differently (by bytes).
         Node::ColumnRef(c) => match c.fields.as_slice() {
             [field] => match string_of(field.as_ref()).and_then(|n| scope.variable_type(n)) {
                 Some(VarType {
-                    scalar: Scalar::Text,
+                    scalar: Scalar::Text | Scalar::Varchar(_),
                     array: false,
                 }) => Operand::Text,
+                Some(VarType {
+                    scalar: Scalar::Int2 | Scalar::Int4 | Scalar::Int8,
+                    array: false,
+                }) => Operand::Integer,
                 _ => Operand::Other,
             },
             _ => Operand::Other,
@@ -1382,6 +1402,14 @@ fn operand(scope: &dyn Scope, node: &Node) -> Operand {
             if function_name(&call.funcname).is_some_and(|f| TEXT_FUNCTIONS.contains(&f)) =>
         {
             Operand::Text
+        }
+        Node::FuncCall(call)
+            if matches!(
+                function_name(&call.funcname),
+                Some("length" | "char_length" | "character_length")
+            ) =>
+        {
+            Operand::Integer
         }
         _ => Operand::Other,
     }
