@@ -484,11 +484,50 @@ fn check_deferrable_arbiters(
         }
         None => return Ok(()),
     };
-    let surely_raises = if snapshot.partition_specs.contains_key(&arbiters.table) {
-        // The rows are routed from the statement's own target only.
-        if arbiters.table != tgt.oid {
-            return Ok(());
+    let inferred = on_conflict.infer.is_some();
+    // The arbiters a row stored in `leaf` is checked against.
+    let leaf_indexes = |leaf| {
+        if !snapshot.partition_specs.contains_key(&arbiters.table) {
+            arbiters.indexes.clone()
+        } else if inferred {
+            leaf_arbiters(snapshot, leaf, &arbiters.indexes)
+        } else {
+            every_unique_index(snapshot, leaf)
         }
+    };
+    // Whether a row stored in `leaf` surely raises the error.
+    let leaf_raises = |leaf| {
+        // A partitioned table without partitions takes no row, nor a
+        // foreign table an arbiter.
+        snapshot.pg_class.get(&leaf).is_some_and(|c| {
+            !matches!(
+                c.relkind,
+                crate::pg_catalog::RelKind::Partitioned | crate::pg_catalog::RelKind::ForeignTable
+            ) || leaf == arbiters.table
+        }) && deferrable_reached(snapshot, &leaf_indexes(leaf))
+            && (leaf == arbiters.table
+                || !crate::resolve::written_row::before_row_trigger_rewrites(
+                    snapshot,
+                    leaf,
+                    DmlEvent::Insert,
+                ))
+    };
+    let leaves = leaf_partitions(snapshot, arbiters.table);
+    let surely_raises = if !leaves.is_empty() && leaves.iter().all(|&l| leaf_raises(l)) {
+        // Wherever a row goes: it raises when the INSERT surely stores one.
+        match ins.select_stmt.as_ref() {
+            // DEFAULT VALUES.
+            None => true,
+            Some(ast::Node::SelectStmt(sel)) => {
+                !sel.values_lists.is_empty()
+                    || select_row::surely_yields_row(sel, ins.with_clause.as_deref(), snapshot)
+            }
+            Some(_) => false,
+        }
+    } else if leaves.len() > 1 && arbiters.table == tgt.oid {
+        // The leaves disagree: when every row of a VALUES (or the DEFAULT
+        // VALUES row) is routed to one that raises it. (Rows routed from
+        // the statement's own target only.)
         let rows: Vec<Vec<Option<&ast::Node>>> = match ins.select_stmt.as_ref() {
             None => vec![Vec::new()],
             Some(ast::Node::SelectStmt(sel))
@@ -505,7 +544,6 @@ fn check_deferrable_arbiters(
             }
             Some(_) => return Ok(()),
         };
-        let inferred = on_conflict.infer.is_some();
         !rows.is_empty()
             && rows.iter().all(|items| {
                 let known = |i: usize| match target_col_at(tgt, i) {
@@ -513,34 +551,12 @@ fn check_deferrable_arbiters(
                     _ => Known::Value(items[i]),
                 };
                 let value_of = |name: &str| row_value(tgt, items, &known, snapshot, name);
-                let Some(leaf) =
-                    crate::ddl::tables::partbound::route_row(snapshot, tgt.oid, &value_of).leaf()
-                else {
-                    return false;
-                };
-                let indexes = if inferred {
-                    leaf_arbiters(snapshot, leaf, &arbiters.indexes)
-                } else {
-                    every_unique_index(snapshot, leaf)
-                };
-                deferrable_reached(snapshot, &indexes)
-                    && !crate::resolve::written_row::before_row_trigger_rewrites(
-                        snapshot,
-                        leaf,
-                        DmlEvent::Insert,
-                    )
+                crate::ddl::tables::partbound::route_row(snapshot, tgt.oid, &value_of)
+                    .leaf()
+                    .is_some_and(&leaf_raises)
             })
     } else {
-        deferrable_reached(snapshot, &arbiters.indexes)
-            && match ins.select_stmt.as_ref() {
-                // DEFAULT VALUES.
-                None => true,
-                Some(ast::Node::SelectStmt(sel)) => {
-                    !sel.values_lists.is_empty()
-                        || select_row::surely_yields_row(sel, ins.with_clause.as_deref(), snapshot)
-                }
-                Some(_) => false,
-            }
+        false
     };
     if !surely_raises
         || crate::resolve::written_row::before_row_trigger_rewrites(
@@ -574,6 +590,26 @@ fn every_unique_index(
         .values()
         .filter(|i| i.indrelid == table && (i.indisunique || i.indisexclusion))
         .map(|i| i.indexrelid)
+        .collect()
+}
+
+/// The leaf partitions under `table`, at any depth — `table` itself when
+/// it isn't partitioned. A partitioned table without partitions counts as
+/// a leaf (no row goes anywhere under it).
+fn leaf_partitions(
+    snapshot: &PgCatalog,
+    table: crate::oid::PgClassOid,
+) -> Vec<crate::oid::PgClassOid> {
+    if !snapshot.partition_specs.contains_key(&table) {
+        return vec![table];
+    }
+    let children = crate::ddl::tables::inherit::children_of(snapshot, table);
+    if children.is_empty() {
+        return vec![table];
+    }
+    children
+        .into_iter()
+        .flat_map(|c| leaf_partitions(snapshot, c))
         .collect()
 }
 

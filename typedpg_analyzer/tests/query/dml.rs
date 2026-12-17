@@ -3598,7 +3598,15 @@ fn on_conflict_deferrable_check_is_the_partitions() {
          CREATE TABLE q1 (a int NOT NULL, b int, CONSTRAINT q1_uq UNIQUE (a) DEFERRABLE);
          ALTER TABLE q ADD CONSTRAINT q_uq UNIQUE (a);
          ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (0) TO (10);
-         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20);",
+         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20);
+         CREATE TABLE d (a int, b int, CONSTRAINT d_uq UNIQUE (a) DEFERRABLE)
+             PARTITION BY RANGE (a);
+         CREATE TABLE d_def PARTITION OF d DEFAULT;
+         CREATE TABLE v (a int NOT NULL, b int) PARTITION BY RANGE (a);
+         CREATE TABLE v1 (a int NOT NULL, b int, CONSTRAINT v1_uq UNIQUE (a) DEFERRABLE);
+         ALTER TABLE v ADD CONSTRAINT v_uq UNIQUE (a);
+         ALTER TABLE v ATTACH PARTITION v1 FOR VALUES FROM (0) TO (10);
+         CREATE VIEW vv AS SELECT * FROM v;",
     )
     .unwrap();
     for sql in [
@@ -3621,6 +3629,13 @@ fn on_conflict_deferrable_check_is_the_partitions() {
         // p2's index is a clone of p's deferrable key.
         "INSERT INTO p (a, b) VALUES (11, 1) ON CONFLICT (a) DO NOTHING",
         "INSERT INTO p (a, b) VALUES (12, 1) ON CONFLICT DO NOTHING",
+        // Every partition's arbiter is deferrable: wherever the row goes.
+        "INSERT INTO d (a, b) VALUES ($p1, $p2) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO d (a, b) SELECT 1, 2 ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO d DEFAULT VALUES ON CONFLICT DO NOTHING",
+        // Through an updatable view over the partitioned table.
+        "INSERT INTO vv VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 2",
+        "INSERT INTO vv VALUES (1, 1) ON CONFLICT DO NOTHING",
     ] {
         assert_analyze_err!(
             db.analyze(sql),
