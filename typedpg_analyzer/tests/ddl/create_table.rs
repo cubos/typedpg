@@ -2754,6 +2754,43 @@ fn a_cast_null_in_a_list_bound_is_the_null_partition() {
     );
 }
 
+/// Any other constant expression PostgreSQL evaluates to NULL makes the
+/// NULL partition too; the analyzer, which doesn't evaluate it, doesn't take
+/// the key for NOT NULL.
+#[test]
+fn a_list_bound_the_analyzer_does_not_evaluate_may_be_the_null_partition() {
+    for bound in ["NULL::int + 0", "abs(NULL::int)"] {
+        let db = build_db(&[(
+            "0001.sql",
+            &format!(
+                "CREATE TABLE t (a int) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({bound});
+                 INSERT INTO t VALUES (NULL);"
+            ),
+        )]);
+        assert_cols(
+            &db.analyze("SELECT a FROM t").unwrap(),
+            vec![cn("a", int4())],
+        );
+    }
+}
+
+/// A cast NULL in a range bound is a NULL all the same.
+#[test]
+fn a_cast_null_in_a_range_bound_is_rejected() {
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE t (a int) PARTITION BY RANGE (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (NULL::int) TO (10);",
+    )])
+    .expect_err("a NULL range bound");
+    assert!(
+        err.to_string()
+            .starts_with("cannot specify NULL in range bound"),
+        "got: {err}"
+    );
+}
+
 #[test]
 fn partition_bound_overlaps_are_found_for_every_key_type() {
     // check_new_partition_bound compares bounds with the key's btree

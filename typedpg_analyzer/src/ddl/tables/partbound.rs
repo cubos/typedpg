@@ -496,7 +496,11 @@ pub(crate) fn same_bound(a: &Bound, b: &Bound) -> bool {
                 && x.iter().all(|v| {
                     y.iter().any(|w| match (v, w) {
                         (Some(v), Some(w)) => datum(v, w),
-                        (None, None) => true,
+                        // An expression the analyzer didn't compute may be
+                        // the NULL PostgreSQL stored.
+                        (None, None)
+                        | (Some(Datum::Opaque), None)
+                        | (None, Some(Datum::Opaque)) => true,
                         _ => false,
                     })
                 })
@@ -1290,7 +1294,11 @@ pub(crate) fn bound_facts(
         }),
         Bound::List(values) => {
             let key = spec.keys.first()?;
-            let has_null = values.iter().any(Option::is_none);
+            // A value the analyzer didn't compute may be NULL (`NULL::int +
+            // 0`, `abs(NULL::int)`): the key is then not known NOT NULL.
+            let has_null = values
+                .iter()
+                .any(|v| matches!(v, None | Some(Datum::Opaque)));
             let column = key
                 .name
                 .as_ref()
