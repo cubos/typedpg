@@ -3078,6 +3078,157 @@ fn a_cast_null_in_a_range_bound_is_rejected() {
 }
 
 #[test]
+fn partition_bound_expressions_of_immutable_builtins_are_evaluated() {
+    // transformPartitionBoundValue runs evaluate_expr on the bound: an
+    // expression of built-in immutable functions and operators is its
+    // value. PG 19.0 rejects each pair below as overlapping.
+    let overlap = |t: &str| format!("partition \"{t}2\" would overlap partition \"{t}1\"");
+    for (key, strategy, b1, b2) in [
+        ("int", "LIST", "IN (abs(-5))", "IN (5)"),
+        ("int", "RANGE", "FROM (1) TO (abs(-5))", "FROM (4) TO (6)"),
+        ("int2", "LIST", "IN (abs(1::int2))", "IN (1)"),
+        ("int", "LIST", "IN (mod(17, 5) * 2 - -1)", "IN (5)"),
+        ("bigint", "LIST", "IN (-abs(3::bigint))", "IN (-3)"),
+        ("numeric", "LIST", "IN (abs(-1.50))", "IN (1.5)"),
+        ("text COLLATE \"C\"", "LIST", "IN ('a' || '')", "IN ('a')"),
+        ("text", "LIST", "IN ('a' || 'b')", "IN ('ab')"),
+        (
+            "date",
+            "LIST",
+            "IN (DATE '2024-01-01' + 30)",
+            "IN ('2024-01-31')",
+        ),
+        (
+            "date",
+            "LIST",
+            "IN (DATE '2024-03-01' - 1)",
+            "IN ('2024-02-29')",
+        ),
+        (
+            "date",
+            "LIST",
+            "IN (DATE '2024-01-31' + INTERVAL '1 month')",
+            "IN ('2024-02-29')",
+        ),
+        (
+            "timestamp",
+            "LIST",
+            "IN ('2024-03-31 10:00'::timestamp - INTERVAL '1 month 1 day 2 hours')",
+            "IN ('2024-02-28 08:00')",
+        ),
+        (
+            "int",
+            "LIST",
+            "IN (DATE '2024-01-02' - DATE '2024-01-01')",
+            "IN (1)",
+        ),
+    ] {
+        bound_rejected(
+            &format!(
+                "CREATE TABLE t (a {key}) PARTITION BY {strategy} (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES {b1};"
+            ),
+            &format!("CREATE TABLE t2 PARTITION OF t FOR VALUES {b2};"),
+            &overlap("t"),
+        );
+    }
+    // Through ATTACH too.
+    bound_rejected(
+        "CREATE TABLE e (k text COLLATE \"C\") PARTITION BY LIST (k);
+         CREATE TABLE e1 (k text COLLATE \"C\");
+         ALTER TABLE e ATTACH PARTITION e1 FOR VALUES IN ('a' || '');
+         CREATE TABLE e2 (k text COLLATE \"C\");",
+        "ALTER TABLE e ATTACH PARTITION e2 FOR VALUES IN ('a');",
+        &overlap("e"),
+    );
+    bound_rejected(
+        "CREATE TABLE t (a int) PARTITION BY RANGE (a);",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (abs(-5)) TO (5);",
+        "empty range bound specified for partition \"t1\"",
+    );
+    // What the evaluation keeps apart stays apart.
+    for (key, b1, b2) in [
+        ("int", "IN (abs(-5))", "IN (-5)"),
+        ("text", "IN ('a' || 'b')", "IN ('a')"),
+        ("date", "IN (DATE '2024-01-01' + 1)", "IN ('2024-01-01')"),
+        (
+            "date",
+            "IN (DATE '2024-01-31' + INTERVAL '1 month')",
+            "IN ('2024-03-02')",
+        ),
+    ] {
+        bound_accepted(
+            &format!(
+                "CREATE TABLE t (a {key}) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES {b1};"
+            ),
+            &format!("CREATE TABLE t2 PARTITION OF t FOR VALUES {b2};"),
+        );
+    }
+}
+
+#[test]
+fn an_attach_with_a_computed_bound_is_rejected_for_overlapping() {
+    bound_rejected(
+        "CREATE TABLE p (d date NOT NULL, v text) PARTITION BY RANGE (d);
+         CREATE TABLE c1 (d date NOT NULL, v text);
+         ALTER TABLE p ATTACH PARTITION c1
+             FOR VALUES FROM (DATE '2024-01-01' + 0) TO (DATE '2024-02-01');
+         CREATE TABLE c2 (d date NOT NULL, v text);",
+        "ALTER TABLE p ATTACH PARTITION c2 FOR VALUES FROM ('2024-01-15') TO ('2024-03-01');",
+        "partition \"c2\" would overlap partition \"c1\"",
+    );
+}
+
+#[test]
+fn a_bound_that_depends_on_the_moment_never_overlaps() {
+    // PostgreSQL evaluates now(), random(), 'today' or a function that is
+    // not immutable once, when the statement runs: the analyzer can't
+    // know the value, so such a bound is accepted beside any other (each
+    // pair here is also accepted by PostgreSQL).
+    for (setup, stmt) in [
+        (
+            "CREATE TABLE t (a timestamptz) PARTITION BY LIST (a);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN (now());",
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('2000-01-01 00:00+00');",
+        ),
+        (
+            "CREATE TABLE t (a timestamptz) PARTITION BY RANGE (a);",
+            "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (now()) TO (now() + INTERVAL '1 day');",
+        ),
+        (
+            "CREATE TABLE t (a float8) PARTITION BY LIST (a);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN (random() + 2);",
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (1);",
+        ),
+        (
+            "CREATE TABLE t (a date) PARTITION BY LIST (a);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('today');",
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('2000-01-01');",
+        ),
+        (
+            "CREATE TABLE t (a date) PARTITION BY RANGE (a);",
+            "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('2000-01-01') TO (current_date + 1);",
+        ),
+        (
+            "CREATE FUNCTION one() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1';
+             CREATE TABLE t (a int) PARTITION BY LIST (a);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN (one());",
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (2);",
+        ),
+        // A function of another schema named like a built-in one.
+        (
+            "CREATE FUNCTION public.abs(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 7';
+             CREATE TABLE t (a int) PARTITION BY LIST (a);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN (pg_catalog.abs(-5));",
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (7);",
+        ),
+    ] {
+        bound_accepted(setup, stmt);
+    }
+}
+
+#[test]
 fn partition_bound_overlaps_are_found_for_every_key_type() {
     // check_new_partition_bound compares bounds with the key's btree
     // comparison, whatever the type, after evaluating them: PG 19.0 rejects

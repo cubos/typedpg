@@ -393,7 +393,7 @@ fn atoi(s: &[u8]) -> i32 {
 }
 
 /// `date2j` (datetime.c), with C's wrapping `int` arithmetic.
-fn date2j(year: i32, month: i32, day: i32) -> i32 {
+pub(crate) fn date2j(year: i32, month: i32, day: i32) -> i32 {
     let (mut year, mut month) = (year, month);
     if month > 2 {
         month = month.wrapping_add(1);
