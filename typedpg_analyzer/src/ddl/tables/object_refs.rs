@@ -520,6 +520,7 @@ pub(super) fn enable_disable_trigger(
     interp: &mut PgCatalog,
     relid: PgClassOid,
     cmd: &AlterTableCmd,
+    recurse: bool,
 ) -> Result<(), DdlError> {
     use crate::ddl::triggers::TriggerState;
     let state = match cmd.subtype {
@@ -528,5 +529,5 @@ pub(super) fn enable_disable_trigger(
         AlterTableType::AtEnableReplicaTrig => TriggerState::Replica,
         _ => TriggerState::Disabled,
     };
-    crate::ddl::triggers::set_trigger_state(interp, relid, cmd, state)
+    crate::ddl::triggers::set_trigger_state(interp, relid, cmd, recurse, state)
 }

@@ -29,6 +29,12 @@ or matched by `ignore`, the help asks for a new migration instead:
   help: in a new migration, CREATE UNIQUE INDEX CONCURRENTLY on the key, then ADD PRIMARY KEY USING INDEX
 ```
 
+For a partitioned table, which refuses both, the help gives each leaf
+partition its key `NOT NULL` without a scan, a unique index built
+`CONCURRENTLY` and a `PRIMARY KEY USING INDEX` it, before `ADD PRIMARY KEY`
+on the partitioned table, which adopts them (its key must include the
+partition key).
+
 ## Why
 
 Without a primary key, duplicate rows go unnoticed and no `UPDATE` or

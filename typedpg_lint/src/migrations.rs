@@ -623,11 +623,18 @@ impl MigrationLinter<'_> {
             message: format!(
                 "CREATE INDEX without CONCURRENTLY blocks writes on {table} for the whole build"
             ),
-            help: Some(
+            help: Some(if after {
+                partitioned_index_help(
+                    catalog,
+                    &self.partitions_built(catalog, relid),
+                    "the same index",
+                    &format!("then this CREATE INDEX on {table} adopts them instead of building"),
+                )
+            } else {
                 "use CREATE INDEX CONCURRENTLY, in a migration whose first line is \
                  -- no-transaction"
-                    .to_owned(),
-            ),
+                    .to_owned()
+            }),
             fix: Vec::new(),
         }]
     }
@@ -664,6 +671,17 @@ impl MigrationLinter<'_> {
             ConstrType::ConstrExclusion => Some(false),
             _ => None,
         };
+        let mut primary_key = false;
+        let mut unique = false;
+        let mut note = |constraint: &typedpg_pg_query::ast::Constraint| {
+            if constraint.indexname.is_empty() {
+                match constraint.contype {
+                    ConstrType::ConstrPrimary => primary_key = true,
+                    ConstrType::ConstrUnique => unique = true,
+                    _ => {}
+                }
+            }
+        };
         let mut built = Vec::new();
         for command in &alter.cmds {
             let Some(command) = alter_command(command.as_ref()) else {
@@ -671,6 +689,7 @@ impl MigrationLinter<'_> {
             };
             match (command.subtype, command.def.as_ref()) {
                 (AlterTableType::AtAddConstraint, Some(N::Constraint(constraint))) => {
+                    note(constraint);
                     built.extend(builds_index(constraint));
                 }
                 (AlterTableType::AtAddColumn, Some(N::ColumnDef(column))) => {
@@ -690,7 +709,10 @@ impl MigrationLinter<'_> {
                     }
                     built.extend(column.constraints.iter().filter_map(
                         |node| match node.as_ref() {
-                            Some(N::Constraint(constraint)) => builds_index(constraint),
+                            Some(N::Constraint(constraint)) => {
+                                note(constraint);
+                                builds_index(constraint)
+                            }
                             _ => None,
                         },
                     ));
@@ -705,13 +727,31 @@ impl MigrationLinter<'_> {
         // index under ACCESS EXCLUSIVE (`AlterTableGetLockLevel`: PRIMARY
         // KEY, UNIQUE and EXCLUDE constraints, and ADD COLUMN), so reads
         // wait too.
-        let help = if built.contains(&true) {
+        let help = if built.contains(&true) && after {
+            let kind = match (primary_key, unique) {
+                (true, false) => "PRIMARY KEY",
+                (false, _) => "UNIQUE",
+                (true, true) => "UNIQUE / PRIMARY KEY",
+            };
+            partitioned_constraint_help(
+                catalog,
+                &self.partitions_built(catalog, relid),
+                kind,
+                primary_key,
+                &format!(
+                    "then this ALTER TABLE on {table}, whose key must include the partition \
+                     key, adopts them instead of building"
+                ),
+            )
+        } else if built.contains(&true) {
             "CREATE UNIQUE INDEX CONCURRENTLY first (in a migration whose first line is \
              -- no-transaction), then ADD CONSTRAINT … UNIQUE / PRIMARY KEY USING INDEX, which \
              only takes the lock briefly"
+                .to_owned()
         } else {
             "an EXCLUDE constraint can't adopt an index built CONCURRENTLY: add it while the \
              table is small, or when the table can be locked for the whole build"
+                .to_owned()
         };
         vec![RawFinding {
             span: 0..0,
@@ -719,7 +759,7 @@ impl MigrationLinter<'_> {
                 "adding the constraint builds its index under an ACCESS EXCLUSIVE lock, blocking \
                  reads and writes on {table} for the whole build"
             ),
-            help: Some(help.to_owned()),
+            help: Some(help),
             fix: Vec::new(),
         }]
     }
@@ -2015,16 +2055,7 @@ impl MigrationLinter<'_> {
         if class.relkind != RelKind::Partitioned || !self.pre_existing.contains(&class.oid) {
             return;
         }
-        let leaves = descendants(catalog, class.oid);
-        let built = catalog.iter_indexes().any(|index| {
-            leaves.contains(&index.indrelid)
-                && self.pre_existing.contains(&index.indrelid)
-                && index.indexrelid.get() >= self.before_oid
-                && catalog
-                    .class_row(index.indexrelid)
-                    .is_some_and(|index| index.relkind == RelKind::Index)
-        });
-        if !built {
+        if self.partitions_built(catalog, class.oid).is_empty() {
             return;
         }
         let findings = match statement.node {
@@ -2035,6 +2066,25 @@ impl MigrationLinter<'_> {
         for raw in findings {
             self.report(Rule::CreateIndexBlocking, self.current_span.clone(), raw);
         }
+    }
+
+    /// The leaf partitions below `relid`, existing before the file, that the
+    /// statement left a new index on: the partitions a statement on a
+    /// partitioned table built an index on.
+    fn partitions_built<'c>(&self, catalog: &'c PgCatalog, relid: PgClassOid) -> Vec<&'c PgClass> {
+        leaf_partitions(catalog, relid)
+            .into_iter()
+            .filter(|leaf| {
+                self.pre_existing.contains(&leaf.oid)
+                    && catalog.iter_indexes().any(|index| {
+                        index.indrelid == leaf.oid
+                            && index.indexrelid.get() >= self.before_oid
+                            && catalog
+                                .class_row(index.indexrelid)
+                                .is_some_and(|index| index.relkind == RelKind::Index)
+                    })
+            })
+            .collect()
     }
 
     /// `ATTACH PARTITION` of a table that lacks an index matching one of the
@@ -2071,7 +2121,7 @@ impl MigrationLinter<'_> {
             }
             let mut tables = vec![class.oid];
             tables.extend(descendants(catalog, class.oid));
-            let mut built: Vec<String> = catalog
+            let new_indexes: Vec<&PgIndex> = catalog
                 .iter_indexes()
                 .filter(|index| {
                     tables.contains(&index.indrelid)
@@ -2080,6 +2130,9 @@ impl MigrationLinter<'_> {
                             .class_row(index.indexrelid)
                             .is_some_and(|index| index.relkind == RelKind::Index)
                 })
+                .collect();
+            let mut built: Vec<String> = new_indexes
+                .iter()
                 .filter_map(|index| catalog.class_row(index.indexrelid))
                 .map(|index| quote_identifier(&index.relname))
                 .collect();
@@ -2088,6 +2141,48 @@ impl MigrationLinter<'_> {
             }
             built.sort();
             let table = qualified_name(catalog, class);
+            // The tables the indexes were built on: the attached table, or
+            // the leaf partitions of a partitioned one.
+            let mut built_on: Vec<&PgClass> = new_indexes
+                .iter()
+                .filter_map(|index| catalog.class_row(index.indrelid))
+                .collect();
+            built_on.sort_by_key(|class| class.oid);
+            built_on.dedup_by_key(|class| class.oid);
+            // AttachPartitionEnsureIndexes adopts a constraint's index only
+            // when it backs a constraint of the same kind.
+            let (constraints, plain): (Vec<&PgIndex>, Vec<&PgIndex>) = new_indexes
+                .iter()
+                .partition(|index| catalog.index_backs_constraint(index.indexrelid));
+            let primary_key = constraints.iter().any(|index| index.indisprimary);
+            let unique = constraints.iter().any(|index| !index.indisprimary);
+            let then = if plain.is_empty() {
+                "ATTACH PARTITION then adopts them instead of building"
+            } else {
+                "build each other index the partitioned table has with CREATE INDEX \
+                 CONCURRENTLY too; ATTACH PARTITION then adopts them instead of building"
+            };
+            let help = if primary_key || unique {
+                let kind = match (primary_key, unique) {
+                    (true, false) => "PRIMARY KEY",
+                    (false, _) => "UNIQUE",
+                    (true, true) => "UNIQUE / PRIMARY KEY",
+                };
+                partitioned_constraint_help(catalog, &built_on, kind, primary_key, then)
+            } else if class.relkind == RelKind::Partitioned {
+                partitioned_index_help(
+                    catalog,
+                    &built_on,
+                    "each index the partitioned table has",
+                    "ATTACH PARTITION then adopts them instead of building",
+                )
+            } else {
+                format!(
+                    "first CREATE INDEX CONCURRENTLY on {table} each index the partitioned \
+                     table has (in a migration whose first line is -- no-transaction): \
+                     ATTACH PARTITION then adopts them"
+                )
+            };
             self.report(
                 Rule::CreateIndexBlocking,
                 self.current_span.clone(),
@@ -2100,11 +2195,7 @@ impl MigrationLinter<'_> {
                         if built.len() == 1 { "index" } else { "indexes" },
                         built.join(", ")
                     ),
-                    help: Some(format!(
-                        "first CREATE INDEX CONCURRENTLY on {table} each index the partitioned \
-                         table has (in a migration whose first line is -- no-transaction): \
-                         ATTACH PARTITION then adopts them"
-                    )),
+                    help: Some(help),
                     fix: Vec::new(),
                 },
             );
@@ -2615,10 +2706,13 @@ impl MigrationLinter<'_> {
 
     fn fk_without_index(&self, catalog: &PgCatalog) -> Vec<SchemaFinding> {
         let mut out = Vec::new();
-        for constraint in catalog
-            .iter_constraints()
-            .filter(|constraint| constraint.contype == ConType::ForeignKey)
-        {
+        // A foreign key once, as written: not the clones PostgreSQL makes of
+        // it on each partition of a partitioned referencing table, and per
+        // partition of a partitioned referenced table (`conparentid`).
+        for constraint in catalog.iter_constraints().filter(|constraint| {
+            constraint.contype == ConType::ForeignKey
+                && catalog.lint_foreign_key_parent(constraint.oid).is_none()
+        }) {
             let Some(class) = catalog.class_row(constraint.conrelid) else {
                 continue;
             };
@@ -2636,44 +2730,31 @@ impl MigrationLinter<'_> {
             if columns.len() != constraint.conkey.len() || columns.is_empty() {
                 continue;
             }
-            let key: HashSet<i16> = constraint.conkey.iter().copied().collect();
-            let indexed = catalog
-                .iter_indexes()
-                .filter(|index| index.indrelid == constraint.conrelid)
-                // The check looks rows up by equality: a btree serves it, and
-                // so does a hash index (always on a single column).
-                .filter(|index| {
-                    matches!(
-                        catalog.index_access_method(index.indexrelid),
-                        "btree" | "hash"
-                    )
-                })
-                .any(|index| {
-                    // The leading key positions that are plain columns of the
-                    // foreign key: the equality lookup descends through them.
-                    // An expression later in the key (or in an INCLUDE
-                    // column) runs after the lookup has found the rows, so it
-                    // does not stop the index from serving the check.
-                    let key_attributes = usize::try_from(index.indnkeyatts).unwrap_or(0);
-                    let leading: HashSet<i16> = index
-                        .indkey
-                        .iter()
-                        .take(key_attributes)
-                        .take_while(|attnum| key.contains(attnum))
-                        .copied()
-                        .collect();
-                    // The lookup's equality implies each referencing column
-                    // is NOT NULL, so a partial index that only requires
-                    // that serves it too.
-                    !leading.is_empty()
-                        && index_serves_foreign_key(catalog, index, &columns)
-                        && (leading == key
-                            || leading_columns_find_one_parent(catalog, constraint, &leading))
-                });
-            if indexed {
+            // A partitioned table's rows are in its leaf partitions: each
+            // one needs an index the check can use (one only on the
+            // partitioned table, `ON ONLY`, serves none of them). With no
+            // partitions, the partitioned table's own index counts.
+            let leaves = if class.relkind == RelKind::Partitioned {
+                leaf_partitions(catalog, constraint.conrelid)
+            } else {
+                Vec::new()
+            };
+            let unindexed: Vec<&PgClass> = if leaves.is_empty() {
+                Some(class)
+                    .filter(|class| !foreign_key_indexed(catalog, class.oid, constraint, &columns))
+                    .into_iter()
+                    .collect()
+            } else {
+                leaves
+                    .into_iter()
+                    .filter(|leaf| !foreign_key_indexed(catalog, leaf.oid, constraint, &columns))
+                    .collect()
+            };
+            if unindexed.is_empty() {
                 continue;
             }
             let table = qualified_name(catalog, class);
+            let raw_columns = columns.clone();
             let columns = columns
                 .iter()
                 .map(|column| quote_identifier(column))
@@ -2690,10 +2771,31 @@ impl MigrationLinter<'_> {
                     help: Some(format!("CREATE INDEX ON {table} ({columns})")),
                     fix: Vec::new(),
                 },
-                help_in_new_migration: Some(format!(
-                    "CREATE INDEX CONCURRENTLY ON {table} ({columns}), in a new migration whose \
-                     first line is -- no-transaction"
-                )),
+                help_in_new_migration: Some(if class.relkind != RelKind::Partitioned {
+                    format!(
+                        "CREATE INDEX CONCURRENTLY ON {table} ({columns}), in a new migration \
+                         whose first line is -- no-transaction"
+                    )
+                } else if unindexed.iter().any(|leaf| leaf.oid != class.oid) {
+                    // CREATE INDEX on the partitioned table adopts a
+                    // partition's index with the same definition, and builds
+                    // one on every other partition.
+                    let to_build: Vec<&PgClass> = leaf_partitions(catalog, class.oid)
+                        .into_iter()
+                        .filter(|leaf| !has_plain_index_on(catalog, leaf.oid, &raw_columns))
+                        .collect();
+                    partitioned_index_help(
+                        catalog,
+                        &to_build,
+                        &format!("an index on ({columns})"),
+                        &format!("then CREATE INDEX ON {table} ({columns}) adopts them instead of building"),
+                    )
+                } else {
+                    format!(
+                        "in a new migration, CREATE INDEX ON {table} ({columns}): with no \
+                         partitions, it builds nothing"
+                    )
+                }),
             });
         }
         out
@@ -2701,10 +2803,13 @@ impl MigrationLinter<'_> {
 
     fn fk_type_mismatch(&self, catalog: &PgCatalog) -> Vec<SchemaFinding> {
         let mut out = Vec::new();
-        for constraint in catalog
-            .iter_constraints()
-            .filter(|constraint| constraint.contype == ConType::ForeignKey)
-        {
+        // A foreign key once, as written: not the clones PostgreSQL makes of
+        // it on each partition of a partitioned referencing table, and per
+        // partition of a partitioned referenced table (`conparentid`).
+        for constraint in catalog.iter_constraints().filter(|constraint| {
+            constraint.contype == ConType::ForeignKey
+                && catalog.lint_foreign_key_parent(constraint.oid).is_none()
+        }) {
             let Some(class) = catalog.class_row(constraint.conrelid) else {
                 continue;
             };
@@ -3079,11 +3184,49 @@ impl MigrationLinter<'_> {
                         ),
                         fix: Vec::new(),
                     },
-                    help_in_new_migration: Some(
+                    help_in_new_migration: Some(if class.relkind != RelKind::Partitioned {
                         "in a new migration, CREATE UNIQUE INDEX CONCURRENTLY on the key, then \
                          ADD PRIMARY KEY USING INDEX"
-                            .to_owned(),
-                    ),
+                            .to_owned()
+                    } else {
+                        let leaves = leaf_partitions(catalog, class.oid);
+                        let partition_key = catalog
+                            .lint_partition_key_columns(class.oid)
+                            .map(|columns| {
+                                columns
+                                    .iter()
+                                    .map(|column| quote_identifier(column))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|columns| !columns.is_empty())
+                            .map_or_else(
+                                || "the partition key".to_owned(),
+                                |columns| format!("the partition key ({columns})"),
+                            );
+                        let then = format!(
+                            "then ALTER TABLE {table} ADD PRIMARY KEY on the key, which must \
+                             include {partition_key}, adopts them instead of building"
+                        );
+                        if leaves.is_empty() {
+                            format!(
+                                "in a new migration, ALTER TABLE {table} ADD PRIMARY KEY on the \
+                                 key, which must include {partition_key}: with no partitions, it \
+                                 builds nothing"
+                            )
+                        } else {
+                            format!(
+                                "in a new migration, {}",
+                                partitioned_constraint_help(
+                                    catalog,
+                                    &leaves,
+                                    "PRIMARY KEY",
+                                    true,
+                                    &then
+                                )
+                            )
+                        }
+                    }),
                 }
             })
             .collect()
@@ -3260,8 +3403,12 @@ impl MigrationLinter<'_> {
         // itself, or, through the reported ones, the one that covers them
         // (covering is transitive). With `(email)`, `(email)` again and
         // `(email, name)`, both `(email)` indexes name `(email, name)`.
+        // A partition's clone of a partitioned index can't be dropped by
+        // itself: the partitioned index is the one reported.
         let reported = |oid: PgClassOid| {
-            covered_by.contains_key(&oid) && self.created_indexes.contains_key(&oid)
+            covered_by.contains_key(&oid)
+                && self.created_indexes.contains_key(&oid)
+                && catalog.lint_index_parent(oid).is_none()
         };
         let survivor = |index: PgClassOid| -> Option<PgClassOid> {
             let mut current = index;
@@ -3308,11 +3455,30 @@ impl MigrationLinter<'_> {
                     )),
                     fix: Vec::new(),
                 },
-                help_in_new_migration: Some(format!(
-                    "DROP INDEX CONCURRENTLY {}, in a new migration whose first line is \
-                     -- no-transaction",
-                    quote_identifier(&name.relname)
-                )),
+                help_in_new_migration: Some(if name.relkind == RelKind::PartitionedIndex {
+                    // DROP INDEX CONCURRENTLY refuses a partitioned index;
+                    // DROP INDEX locks the table and every partition below.
+                    let mut tables = vec![index.indrelid];
+                    tables.extend(descendants(catalog, index.indrelid));
+                    let tables = tables
+                        .into_iter()
+                        .filter_map(|oid| catalog.class_row(oid))
+                        .map(|class| qualified_name(catalog, class))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "DROP INDEX {}, in a new migration: DROP INDEX CONCURRENTLY is refused on \
+                         a partitioned index, and DROP INDEX takes an ACCESS EXCLUSIVE lock on \
+                         {tables} while it runs",
+                        quote_identifier(&name.relname)
+                    )
+                } else {
+                    format!(
+                        "DROP INDEX CONCURRENTLY {}, in a new migration whose first line is \
+                         -- no-transaction",
+                        quote_identifier(&name.relname)
+                    )
+                }),
             });
         }
         out
@@ -5068,6 +5234,172 @@ fn descendants(catalog: &PgCatalog, relid: PgClassOid) -> Vec<PgClassOid> {
         }
     }
     out
+}
+
+/// The leaf partitions below partitioned table `relid`, the tables that
+/// store its rows, in OID order.
+fn leaf_partitions(catalog: &PgCatalog, relid: PgClassOid) -> Vec<&PgClass> {
+    let mut leaves: Vec<&PgClass> = descendants(catalog, relid)
+        .into_iter()
+        .filter_map(|oid| catalog.class_row(oid))
+        .filter(|class| class.relkind == RelKind::Table)
+        .collect();
+    leaves.sort_by_key(|class| class.oid);
+    leaves
+}
+
+/// `on public.m1`, or `on each partition (public.m1, public.m2)`.
+fn on_tables(catalog: &PgCatalog, tables: &[&PgClass]) -> String {
+    let names: Vec<String> = tables
+        .iter()
+        .map(|class| qualified_name(catalog, class))
+        .collect();
+    match names.as_slice() {
+        [one] => format!("on {one}"),
+        _ => format!("on each partition ({})", names.join(", ")),
+    }
+}
+
+/// The help for an index a statement builds on the leaf partitions
+/// `tables` of a partitioned table, which `CREATE INDEX CONCURRENTLY`
+/// refuses: build `index` on each one concurrently, and `then` the
+/// statement adopts them instead of building.
+fn partitioned_index_help(
+    catalog: &PgCatalog,
+    tables: &[&PgClass],
+    index: &str,
+    then: &str,
+) -> String {
+    format!(
+        "CREATE INDEX CONCURRENTLY is refused on a partitioned table: first CREATE INDEX \
+         CONCURRENTLY {index} {}, in a migration whose first line is -- no-transaction; {then}",
+        on_tables(catalog, tables)
+    )
+}
+
+/// The help for a UNIQUE or PRIMARY KEY constraint (`kind`) whose index a
+/// statement builds on the leaf partitions `tables`: a partitioned table
+/// adopts a partition's index only when it backs the same constraint, and
+/// `ADD CONSTRAINT … USING INDEX` is refused on the partitioned table. So
+/// each partition gets its key NOT NULL without a scan (a PRIMARY KEY), a
+/// unique index built concurrently and the constraint using it; `then`
+/// the statement adopts them.
+fn partitioned_constraint_help(
+    catalog: &PgCatalog,
+    tables: &[&PgClass],
+    kind: &str,
+    primary_key: bool,
+    then: &str,
+) -> String {
+    let on = on_tables(catalog, tables);
+    let not_null = if primary_key {
+        format!(
+            "first make the key columns NOT NULL without a scan {on} (ADD CONSTRAINT … CHECK \
+             (column IS NOT NULL) NOT VALID, VALIDATE CONSTRAINT, SET NOT NULL, then drop the \
+             CHECK); "
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "a partitioned table only adopts a partition's index that backs the same constraint, \
+         and refuses ADD CONSTRAINT … USING INDEX: {not_null}CREATE UNIQUE INDEX CONCURRENTLY \
+         on the key {on}, in a migration whose first line is -- no-transaction, and ADD \
+         CONSTRAINT … {kind} USING INDEX with it; {then}"
+    )
+}
+
+/// Whether `relid` has a standalone, non-partial btree index on exactly
+/// the plain `columns`, in order, not attached to a partitioned index: the
+/// one `CREATE INDEX … (columns)` on its partitioned table adopts.
+fn has_plain_index_on(catalog: &PgCatalog, relid: PgClassOid, columns: &[&str]) -> bool {
+    let attributes = catalog.attributes_of(relid);
+    let Some(attnums) = columns
+        .iter()
+        .map(|column| {
+            attributes
+                .iter()
+                .find(|attribute| attribute.attname == *column)
+                .map(|attribute| attribute.attnum)
+        })
+        .collect::<Option<Vec<i16>>>()
+    else {
+        return false;
+    };
+    catalog.iter_indexes().any(|index| {
+        index.indrelid == relid
+            && !index.indisunique
+            && keys_plain(index)
+            && index.indkey == attnums
+            && catalog.index_access_method(index.indexrelid) == "btree"
+            && catalog.lint_index_parent(index.indexrelid).is_none()
+    })
+}
+
+/// Whether `relid`'s indexes serve the foreign key `constraint`'s check:
+/// one leads with plain columns of its referencing `columns` (looked up by
+/// name, as a partition may number them differently) and finds the rows
+/// the whole key does.
+fn foreign_key_indexed(
+    catalog: &PgCatalog,
+    relid: PgClassOid,
+    constraint: &PgConstraint,
+    columns: &[&str],
+) -> bool {
+    let attributes = catalog.attributes_of(relid);
+    let Some(attnums) = columns
+        .iter()
+        .map(|column| {
+            attributes
+                .iter()
+                .find(|attribute| attribute.attname == *column)
+                .map(|attribute| attribute.attnum)
+        })
+        .collect::<Option<Vec<i16>>>()
+    else {
+        return false;
+    };
+    let key: HashSet<i16> = attnums.iter().copied().collect();
+    catalog
+        .iter_indexes()
+        .filter(|index| index.indrelid == relid)
+        // The check looks rows up by equality: a btree serves it, and so
+        // does a hash index (always on a single column).
+        .filter(|index| {
+            matches!(
+                catalog.index_access_method(index.indexrelid),
+                "btree" | "hash"
+            )
+        })
+        .any(|index| {
+            // The leading key positions that are plain columns of the
+            // foreign key: the equality lookup descends through them. An
+            // expression later in the key (or in an INCLUDE column) runs
+            // after the lookup has found the rows, so it does not stop the
+            // index from serving the check.
+            let key_attributes = usize::try_from(index.indnkeyatts).unwrap_or(0);
+            let leading: HashSet<i16> = index
+                .indkey
+                .iter()
+                .take(key_attributes)
+                .take_while(|attnum| key.contains(attnum))
+                .copied()
+                .collect();
+            // The same columns, numbered as in the constraint's table.
+            let leading_in_constraint: HashSet<i16> = attnums
+                .iter()
+                .zip(&constraint.conkey)
+                .filter(|(attnum, _)| leading.contains(attnum))
+                .map(|(_, &conkey)| conkey)
+                .collect();
+            // The lookup's equality implies each referencing column is NOT
+            // NULL, so a partial index that only requires that serves it
+            // too.
+            !leading.is_empty()
+                && index_serves_foreign_key(catalog, index, columns)
+                && (leading == key
+                    || leading_columns_find_one_parent(catalog, constraint, &leading_in_constraint))
+        })
 }
 
 /// Whether `node` reads the column `column` (a plain or qualified
@@ -8608,11 +8940,19 @@ $$;
 
     const PRIVILEGES: &str = "it may grant or revoke privileges";
 
+    /// What [`groups_fail`] expects of code that may run anything: text
+    /// pasted unquoted into an `EXECUTE`.
+    const ANY_STRUCTURE: &str = "it may create, alter or drop tables, types, routines, \
+                                 triggers or other objects, or run statements of a kind \
+                                 typedpg can't tell";
+
     #[test]
     fn a_do_block_that_may_grant_privileges_fails_the_lint() {
         // The first block of issue #329 copies privileges in a loop over
-        // the catalog: the statement fails, naming what it may do.
-        groups_fail(GROUPS, MigrationLint::All, "this DO block", PRIVILEGES);
+        // the catalog: the statement fails, naming what it may do. It
+        // pastes the privilege and the object in unquoted (`%s`): that
+        // text may run anything, not only a grant.
+        groups_fail(GROUPS, MigrationLint::All, "this DO block", ANY_STRUCTURE);
     }
 
     #[test]
@@ -8665,7 +9005,7 @@ $$;
             "-- typedpg-lint: allow(create_index_blocking)\nDO $$",
             1,
         );
-        groups_fail(&sql, MigrationLint::All, "this DO block", PRIVILEGES);
+        groups_fail(&sql, MigrationLint::All, "this DO block", ANY_STRUCTURE);
     }
 
     #[test]
@@ -8674,7 +9014,7 @@ $$;
         // skipped files are still applied to build the schema: code whose
         // effect can't be followed fails there too.
         for mode in [MigrationLint::SchemaOnly, MigrationLint::None] {
-            groups_fail(GROUPS, mode, "this DO block", PRIVILEGES);
+            groups_fail(GROUPS, mode, "this DO block", ANY_STRUCTURE);
         }
     }
 
@@ -8847,7 +9187,9 @@ $$;
         // DELETE trigger an INSERT doesn't fire: nothing reaches what
         // typedpg reads, and the migration lints. An event trigger
         // enabling row-level security on every new table changes what
-        // role checks read: the statement creating the table fails.
+        // role checks read: the statement creating the table fails. It
+        // pastes the object's identity in unquoted (`%s`): that text may
+        // run anything, not only an ALTER TABLE.
         const BENIGN: &str = "CREATE MATERIALIZED VIEW counts AS SELECT count(*) FROM machines;
              CREATE TABLE staging (id int);
              CREATE FUNCTION refresh() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -8887,7 +9229,7 @@ $$;
             &sql,
             MigrationLint::All,
             "the code this statement runs",
-            "it may turn row-level security on or off",
+            ANY_STRUCTURE,
         );
     }
 
@@ -9728,5 +10070,527 @@ $$;
                 "{sql}: {findings:?}"
             );
         }
+    }
+
+    // ── partitioned tables: foreign-key clones and advice PostgreSQL takes ──
+
+    /// Lints `files` with the default options, each as given.
+    fn lint_all(files: &[(&str, &str, MigrationLint)]) -> Vec<MigrationFinding> {
+        lint(files, true, &LintOptions::default())
+    }
+
+    fn in_file(findings: &[MigrationFinding], rule: Rule, file: usize) -> Vec<Finding> {
+        only(findings, rule)
+            .into_iter()
+            .filter(|finding| finding.file == file)
+            .map(|finding| finding.finding)
+            .collect()
+    }
+
+    fn help_of(finding: &Finding) -> &str {
+        finding.help.as_deref().unwrap_or_default()
+    }
+
+    /// Lints `base` (as `base_lint`), then a help's `recipe`, a file per
+    /// statement: a `CONCURRENTLY` one in a file whose first line is
+    /// `-- no-transaction`, any other after a `lock_timeout`. The recipe's
+    /// files have no finding, and under `pg_sanity` PostgreSQL runs them.
+    fn assert_recipe_is_clean(base: &str, base_lint: MigrationLint, recipe: &[&str]) {
+        let mut files = vec![("000_base.sql".to_owned(), base.to_owned(), base_lint)];
+        for (i, statement) in recipe.iter().enumerate() {
+            let sql = if statement.contains("CONCURRENTLY") {
+                format!("-- no-transaction\n{statement}")
+            } else {
+                format!("SET LOCAL lock_timeout = '5s';\n{statement}")
+            };
+            files.push((format!("{:03}_recipe.sql", i + 1), sql, MigrationLint::All));
+        }
+        let files: Vec<(&str, &str, MigrationLint)> = files
+            .iter()
+            .map(|(path, sql, lint)| (path.as_str(), sql.as_str(), *lint))
+            .collect();
+        let findings = lint_all(&files);
+        assert!(
+            findings.iter().all(|finding| finding.file == 0),
+            "{recipe:?}: {findings:?}"
+        );
+    }
+
+    const RANGE_USERS_AND_M: &str = "
+        CREATE TABLE users (id bigint NOT NULL, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+        CREATE TABLE u1 PARTITION OF users FOR VALUES FROM (0) TO (1000);
+        CREATE TABLE u2 PARTITION OF users FOR VALUES FROM (1000) TO (2000);
+        CREATE TABLE m (id bigint NOT NULL, user_id bigint, PRIMARY KEY (id))
+            PARTITION BY RANGE (id);
+        CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+        CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1000) TO (2000);";
+
+    const LIST_POSTS: &str = "
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE posts (
+            id bigint NOT NULL,
+            author_id bigint NOT NULL REFERENCES users,
+            PRIMARY KEY (id)
+        ) PARTITION BY LIST (id);
+        CREATE TABLE posts1 PARTITION OF posts FOR VALUES IN (1);
+        CREATE TABLE posts2 PARTITION OF posts FOR VALUES IN (2);";
+
+    #[test]
+    fn fk_without_index_reports_a_foreign_key_to_a_partitioned_table_once() {
+        // A: the clones per referenced partition (m_user_fk_1, _2) and on
+        // each partition of m are not reported.
+        let findings = lint_all(&[
+            ("001_base.sql", RANGE_USERS_AND_M, MigrationLint::All),
+            (
+                "002_fk.sql",
+                "ALTER TABLE m ADD CONSTRAINT m_user_fk FOREIGN KEY (user_id) REFERENCES users (id);",
+                MigrationLint::All,
+            ),
+        ]);
+        assert_eq!(
+            messages(&findings, Rule::FkWithoutIndex),
+            ["foreign key m_user_fk on public.m (user_id) has no index"],
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn fk_without_index_reports_a_partitioned_referencing_table_once() {
+        // B: one finding, on posts.
+        let findings = lint_all(&[("001.sql", LIST_POSTS, MigrationLint::All)]);
+        assert_eq!(
+            messages(&findings, Rule::FkWithoutIndex),
+            ["foreign key posts_author_id_fkey on public.posts (author_id) has no index"],
+            "{findings:?}"
+        );
+        // B2: each leaf partition has an index serving the key.
+        // The counter-case: the index on the partitioned table builds one
+        // on each partition.
+        for indexes in [
+            "CREATE INDEX ON posts1 (author_id); CREATE INDEX ON posts2 (author_id);",
+            "CREATE INDEX ON posts (author_id);",
+        ] {
+            let findings = lint_all(&[(
+                "001.sql",
+                &format!("{LIST_POSTS}{indexes}"),
+                MigrationLint::All,
+            )]);
+            assert!(
+                only(&findings, Rule::FkWithoutIndex).is_empty(),
+                "{indexes}: {findings:?}"
+            );
+        }
+        // B3: an index ON ONLY the partitioned table serves no partition.
+        // So does one partition without its index.
+        for indexes in [
+            "CREATE INDEX ON ONLY posts (author_id);",
+            "CREATE INDEX ON posts1 (author_id);",
+        ] {
+            let findings = lint_all(&[(
+                "001.sql",
+                &format!("{LIST_POSTS}{indexes}"),
+                MigrationLint::All,
+            )]);
+            assert_eq!(
+                messages(&findings, Rule::FkWithoutIndex),
+                ["foreign key posts_author_id_fkey on public.posts (author_id) has no index"],
+                "{indexes}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fk_without_index_keeps_reporting_a_foreign_key_written_on_a_partition() {
+        let findings = lint_all(&[
+            ("001_base.sql", RANGE_USERS_AND_M, MigrationLint::All),
+            (
+                "002_fk.sql",
+                "ALTER TABLE m1 ADD CONSTRAINT m1_user_fk FOREIGN KEY (user_id) REFERENCES users (id);",
+                MigrationLint::All,
+            ),
+        ]);
+        assert_eq!(
+            messages(&findings, Rule::FkWithoutIndex),
+            ["foreign key m1_user_fk on public.m1 (user_id) has no index"],
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn fk_without_index_reports_a_multi_column_key_to_a_partitioned_table_once() {
+        // C2.
+        let findings = lint_all(&[(
+            "001.sql",
+            "CREATE TABLE part_users (tenant int, id bigint, UNIQUE (tenant, id))
+                 PARTITION BY LIST (tenant);
+             CREATE TABLE part_users1 PARTITION OF part_users FOR VALUES IN (1);
+             CREATE TABLE part_users2 PARTITION OF part_users FOR VALUES IN (2);
+             CREATE TABLE part_posts (
+                 id bigint PRIMARY KEY,
+                 tenant int,
+                 author_id bigint,
+                 FOREIGN KEY (tenant, author_id) REFERENCES part_users (tenant, id)
+             );",
+            MigrationLint::All,
+        )]);
+        assert_eq!(
+            messages(&findings, Rule::FkWithoutIndex),
+            [
+                "foreign key part_posts_tenant_author_id_fkey on public.part_posts \
+                 (tenant, author_id) has no index"
+            ],
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn fk_type_mismatch_reports_a_foreign_key_to_a_partitioned_table_once() {
+        // C, and the counter-case of a plain referenced table.
+        for (users, referenced) in [
+            (
+                "CREATE TABLE pusers (id int PRIMARY KEY) PARTITION BY LIST (id);
+                 CREATE TABLE pusers1 PARTITION OF pusers FOR VALUES IN (1);
+                 CREATE TABLE pusers2 PARTITION OF pusers FOR VALUES IN (2);",
+                "public.pusers",
+            ),
+            ("CREATE TABLE pusers (id int PRIMARY KEY);", "public.pusers"),
+        ] {
+            let findings = lint_all(&[(
+                "001.sql",
+                &format!(
+                    "{users}
+                     CREATE TABLE pposts (id bigint PRIMARY KEY, author_id bigint NOT NULL REFERENCES pusers);"
+                ),
+                MigrationLint::All,
+            )]);
+            assert_eq!(
+                messages(&findings, Rule::FkTypeMismatch),
+                [format!(
+                    "foreign key pposts_author_id_fkey compares public.pposts.author_id (int8) \
+                     with {referenced}.id (int4)"
+                )],
+                "{findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fk_without_index_advises_indexing_a_partitioned_table_through_its_partitions() {
+        // B, already applied: the help builds each partition's index
+        // concurrently, then the partitioned table's, which adopts them.
+        let findings = lint_all(&[("001.sql", LIST_POSTS, MigrationLint::SchemaOnly)]);
+        let found = in_file(&findings, Rule::FkWithoutIndex, 0);
+        assert_eq!(found.len(), 1, "{findings:?}");
+        assert_eq!(
+            help_of(&found[0]),
+            "CREATE INDEX CONCURRENTLY is refused on a partitioned table: first CREATE INDEX \
+             CONCURRENTLY an index on (author_id) on each partition (public.posts1, \
+             public.posts2), in a migration whose first line is -- no-transaction; then CREATE \
+             INDEX ON public.posts (author_id) adopts them instead of building"
+        );
+        assert_recipe_is_clean(
+            LIST_POSTS,
+            MigrationLint::SchemaOnly,
+            &[
+                "CREATE INDEX CONCURRENTLY ON posts1 (author_id);",
+                "CREATE INDEX CONCURRENTLY ON posts2 (author_id);",
+                "CREATE INDEX ON posts (author_id);",
+            ],
+        );
+        // A plain table keeps the CONCURRENTLY advice.
+        let findings = lint_all(&[(
+            "001.sql",
+            "CREATE TABLE users (id bigint PRIMARY KEY);
+             CREATE TABLE posts (id bigint PRIMARY KEY, author_id bigint REFERENCES users);",
+            MigrationLint::SchemaOnly,
+        )]);
+        let found = in_file(&findings, Rule::FkWithoutIndex, 0);
+        assert_eq!(
+            found.iter().map(help_of).collect::<Vec<_>>(),
+            [
+                "CREATE INDEX CONCURRENTLY ON public.posts (author_id), in a new migration \
+                 whose first line is -- no-transaction"
+            ]
+        );
+    }
+
+    const RANGE_M: &str = "
+        CREATE TABLE m (id bigint, v text) PARTITION BY RANGE (id);
+        CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+        CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1000) TO (2000);";
+
+    const RANGE_M_TWO_LEVELS: &str = "
+        CREATE TABLE m (id bigint, v text) PARTITION BY RANGE (id);
+        CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+        CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1000) TO (2000) PARTITION BY RANGE (id);
+        CREATE TABLE m2a PARTITION OF m2 FOR VALUES FROM (1000) TO (1500);
+        CREATE TABLE m2b PARTITION OF m2 FOR VALUES FROM (1500) TO (2000);";
+
+    #[test]
+    fn create_index_blocking_advises_a_partitioned_table_through_its_partitions() {
+        // D1 and D1b: the finding stays, its help builds each leaf
+        // partition's index concurrently, never the partitioned tables'.
+        for (base, leaves) in [
+            (RANGE_M, "public.m1, public.m2"),
+            (RANGE_M_TWO_LEVELS, "public.m1, public.m2a, public.m2b"),
+        ] {
+            let findings = lint_all(&[
+                ("001_base.sql", base, MigrationLint::All),
+                (
+                    "002_index.sql",
+                    "CREATE INDEX m_v_idx ON m (v);",
+                    MigrationLint::All,
+                ),
+            ]);
+            let found = in_file(&findings, Rule::CreateIndexBlocking, 1);
+            assert_eq!(found.len(), 1, "{findings:?}");
+            assert_eq!(
+                found[0].message,
+                "CREATE INDEX without CONCURRENTLY blocks writes on public.m for the whole build"
+            );
+            assert_eq!(
+                help_of(&found[0]),
+                format!(
+                    "CREATE INDEX CONCURRENTLY is refused on a partitioned table: first CREATE \
+                     INDEX CONCURRENTLY the same index on each partition ({leaves}), in a \
+                     migration whose first line is -- no-transaction; then this CREATE INDEX on \
+                     public.m adopts them instead of building"
+                )
+            );
+            let mut recipe: Vec<String> = leaves
+                .split(", ")
+                .map(|leaf| format!("CREATE INDEX CONCURRENTLY ON {leaf} (v);"))
+                .collect();
+            recipe.push("CREATE INDEX m_v_idx ON m (v);".to_owned());
+            let recipe: Vec<&str> = recipe.iter().map(String::as_str).collect();
+            assert_recipe_is_clean(base, MigrationLint::All, &recipe);
+        }
+    }
+
+    #[test]
+    fn create_index_blocking_advises_attaching_a_partitioned_table_through_its_partitions() {
+        // D1b: m, partitioned on two levels, attached to a partitioned
+        // table with an index on v.
+        let base = format!(
+            "{RANGE_M_TWO_LEVELS}
+             CREATE TABLE top (id bigint, v text) PARTITION BY RANGE (id);
+             CREATE INDEX top_v ON top (v);"
+        );
+        let attach = "ALTER TABLE top ATTACH PARTITION m FOR VALUES FROM (0) TO (2000);";
+        let findings = lint_all(&[
+            ("001_base.sql", &base, MigrationLint::All),
+            ("002_attach.sql", attach, MigrationLint::All),
+        ]);
+        let found = in_file(&findings, Rule::CreateIndexBlocking, 1);
+        assert_eq!(found.len(), 1, "{findings:?}");
+        assert_eq!(
+            help_of(&found[0]),
+            "CREATE INDEX CONCURRENTLY is refused on a partitioned table: first CREATE INDEX \
+             CONCURRENTLY each index the partitioned table has on each partition (public.m1, \
+             public.m2a, public.m2b), in a migration whose first line is -- no-transaction; \
+             ATTACH PARTITION then adopts them instead of building"
+        );
+        // Attaching then builds no index (the bound is still checked: that
+        // is attach_partition_scan's).
+        let findings = lint_all(&[
+            ("001_base.sql", &base, MigrationLint::All),
+            (
+                "002_index.sql",
+                "-- no-transaction\nCREATE INDEX CONCURRENTLY ON m1 (v);",
+                MigrationLint::All,
+            ),
+            (
+                "003_index.sql",
+                "-- no-transaction\nCREATE INDEX CONCURRENTLY ON m2a (v);",
+                MigrationLint::All,
+            ),
+            (
+                "004_index.sql",
+                "-- no-transaction\nCREATE INDEX CONCURRENTLY ON m2b (v);",
+                MigrationLint::All,
+            ),
+            ("005_attach.sql", attach, MigrationLint::All),
+        ]);
+        assert!(
+            only(&findings, Rule::CreateIndexBlocking).is_empty(),
+            "{findings:?}"
+        );
+    }
+
+    /// The recipe for a PRIMARY KEY on `m`'s partitions m1 and m2: NOT
+    /// NULL without a scan, a unique index built concurrently and the
+    /// constraint using it on each, then the partitioned table's.
+    const PRIMARY_KEY_RECIPE: &[&str] = &[
+        "ALTER TABLE m1 ADD CONSTRAINT m1_id_nn CHECK (id IS NOT NULL) NOT VALID;",
+        "ALTER TABLE m2 ADD CONSTRAINT m2_id_nn CHECK (id IS NOT NULL) NOT VALID;",
+        "ALTER TABLE m1 VALIDATE CONSTRAINT m1_id_nn;",
+        "ALTER TABLE m2 VALIDATE CONSTRAINT m2_id_nn;",
+        "ALTER TABLE m1 ALTER COLUMN id SET NOT NULL;",
+        "ALTER TABLE m2 ALTER COLUMN id SET NOT NULL;",
+        "ALTER TABLE m1 DROP CONSTRAINT m1_id_nn;",
+        "ALTER TABLE m2 DROP CONSTRAINT m2_id_nn;",
+        "CREATE UNIQUE INDEX CONCURRENTLY m1_pk ON m1 (id);",
+        "CREATE UNIQUE INDEX CONCURRENTLY m2_pk ON m2 (id);",
+        "ALTER TABLE m1 ADD CONSTRAINT m1_pkey PRIMARY KEY USING INDEX m1_pk;",
+        "ALTER TABLE m2 ADD CONSTRAINT m2_pkey PRIMARY KEY USING INDEX m2_pk;",
+        "ALTER TABLE m ADD PRIMARY KEY (id);",
+    ];
+
+    #[test]
+    fn constraint_index_blocking_advises_a_partitioned_table_through_its_partitions() {
+        // D2: the finding stays, its help never says USING INDEX or
+        // CONCURRENTLY on m.
+        for (sql, kind, not_null) in [
+            (
+                "ALTER TABLE m ADD CONSTRAINT m_u UNIQUE (id, v);",
+                "UNIQUE",
+                "",
+            ),
+            (
+                "ALTER TABLE m ADD PRIMARY KEY (id);",
+                "PRIMARY KEY",
+                "first make the key columns NOT NULL without a scan on each partition \
+                 (public.m1, public.m2) (ADD CONSTRAINT … CHECK (column IS NOT NULL) NOT VALID, \
+                 VALIDATE CONSTRAINT, SET NOT NULL, then drop the CHECK); ",
+            ),
+        ] {
+            let findings = lint_all(&[
+                ("001_base.sql", RANGE_M, MigrationLint::All),
+                ("002_constraint.sql", sql, MigrationLint::All),
+            ]);
+            let found = in_file(&findings, Rule::CreateIndexBlocking, 1);
+            assert_eq!(found.len(), 1, "{sql}: {findings:?}");
+            assert_eq!(
+                help_of(&found[0]),
+                format!(
+                    "a partitioned table only adopts a partition's index that backs the same \
+                     constraint, and refuses ADD CONSTRAINT … USING INDEX: {not_null}CREATE \
+                     UNIQUE INDEX CONCURRENTLY on the key on each partition (public.m1, \
+                     public.m2), in a migration whose first line is -- no-transaction, and ADD \
+                     CONSTRAINT … {kind} USING INDEX with it; then this ALTER TABLE on public.m, \
+                     whose key must include the partition key, adopts them instead of building"
+                ),
+                "{sql}"
+            );
+        }
+        assert_recipe_is_clean(
+            RANGE_M,
+            MigrationLint::All,
+            &[
+                "CREATE UNIQUE INDEX CONCURRENTLY m1_u ON m1 (id, v);",
+                "CREATE UNIQUE INDEX CONCURRENTLY m2_u ON m2 (id, v);",
+                "ALTER TABLE m1 ADD CONSTRAINT m1_u UNIQUE USING INDEX m1_u;",
+                "ALTER TABLE m2 ADD CONSTRAINT m2_u UNIQUE USING INDEX m2_u;",
+                "ALTER TABLE m ADD CONSTRAINT m_u UNIQUE (id, v);",
+            ],
+        );
+        assert_recipe_is_clean(RANGE_M, MigrationLint::All, PRIMARY_KEY_RECIPE);
+    }
+
+    #[test]
+    fn table_without_primary_key_advises_a_partitioned_table_through_its_partitions() {
+        // D2b, already applied.
+        let findings = lint_all(&[("001_base.sql", RANGE_M, MigrationLint::SchemaOnly)]);
+        let found = in_file(&findings, Rule::TableWithoutPrimaryKey, 0);
+        assert_eq!(found.len(), 1, "{findings:?}");
+        assert_eq!(
+            help_of(&found[0]),
+            "in a new migration, a partitioned table only adopts a partition's index that backs \
+             the same constraint, and refuses ADD CONSTRAINT … USING INDEX: first make the key \
+             columns NOT NULL without a scan on each partition (public.m1, public.m2) (ADD \
+             CONSTRAINT … CHECK (column IS NOT NULL) NOT VALID, VALIDATE CONSTRAINT, SET NOT \
+             NULL, then drop the CHECK); CREATE UNIQUE INDEX CONCURRENTLY on the key on each \
+             partition (public.m1, public.m2), in a migration whose first line is \
+             -- no-transaction, and ADD CONSTRAINT … PRIMARY KEY USING INDEX with it; then ALTER \
+             TABLE public.m ADD PRIMARY KEY on the key, which must include the partition key \
+             (id), adopts them instead of building"
+        );
+        assert_recipe_is_clean(RANGE_M, MigrationLint::SchemaOnly, PRIMARY_KEY_RECIPE);
+    }
+
+    #[test]
+    fn create_index_blocking_advises_attaching_to_a_unique_constraint() {
+        // D2c: the partitioned table's index backs a UNIQUE constraint, so
+        // the attached table needs one backing the same constraint.
+        let base = "CREATE TABLE pu (id int, UNIQUE (id)) PARTITION BY RANGE (id);
+                    CREATE TABLE pu1 PARTITION OF pu FOR VALUES FROM (0) TO (10);
+                    CREATE TABLE loose (id int NOT NULL, CHECK (id >= 10 AND id < 20));";
+        let attach = "ALTER TABLE pu ATTACH PARTITION loose FOR VALUES FROM (10) TO (20);";
+        let findings = lint_all(&[
+            ("001_base.sql", base, MigrationLint::All),
+            ("002_attach.sql", attach, MigrationLint::All),
+        ]);
+        let found = in_file(&findings, Rule::CreateIndexBlocking, 1);
+        assert_eq!(found.len(), 1, "{findings:?}");
+        assert_eq!(
+            help_of(&found[0]),
+            "a partitioned table only adopts a partition's index that backs the same \
+             constraint, and refuses ADD CONSTRAINT … USING INDEX: CREATE UNIQUE INDEX \
+             CONCURRENTLY on the key on public.loose, in a migration whose first line is \
+             -- no-transaction, and ADD CONSTRAINT … UNIQUE USING INDEX with it; ATTACH \
+             PARTITION then adopts them instead of building"
+        );
+        assert_recipe_is_clean(
+            base,
+            MigrationLint::All,
+            &[
+                "CREATE UNIQUE INDEX CONCURRENTLY loose_id ON loose (id);",
+                "ALTER TABLE loose ADD CONSTRAINT loose_id UNIQUE USING INDEX loose_id;",
+                attach,
+            ],
+        );
+    }
+
+    #[test]
+    fn redundant_index_skips_the_clones_of_a_partitioned_index() {
+        // D3: only p_a2, not its clone on p1.
+        let base = "CREATE TABLE p (a int NOT NULL, b int) PARTITION BY RANGE (a);
+                    CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);";
+        let indexes = "CREATE INDEX p_a ON p (a); CREATE INDEX p_a2 ON p (a);";
+        let findings = lint_all(&[
+            ("001_base.sql", base, MigrationLint::All),
+            ("002_indexes.sql", indexes, MigrationLint::All),
+        ]);
+        assert_eq!(
+            messages(&findings, Rule::RedundantIndex),
+            ["index p_a2 is redundant with p_a"],
+            "{findings:?}"
+        );
+        // Already applied: DROP INDEX, without CONCURRENTLY, locking p and p1.
+        let findings = lint_all(&[
+            ("001_base.sql", base, MigrationLint::SchemaOnly),
+            ("002_indexes.sql", indexes, MigrationLint::SchemaOnly),
+        ]);
+        let found = only(&findings, Rule::RedundantIndex);
+        assert_eq!(found.len(), 1, "{findings:?}");
+        assert_eq!(
+            help_of(&found[0].finding),
+            "DROP INDEX p_a2, in a new migration: DROP INDEX CONCURRENTLY is refused on a \
+             partitioned index, and DROP INDEX takes an ACCESS EXCLUSIVE lock on public.p, \
+             public.p1 while it runs"
+        );
+        // Two equal indexes made on the partition itself keep today's
+        // finding and help.
+        let findings = lint_all(&[
+            ("001_base.sql", base, MigrationLint::SchemaOnly),
+            (
+                "002_indexes.sql",
+                "CREATE INDEX p1_b ON p1 (b); CREATE INDEX p1_b2 ON p1 (b);",
+                MigrationLint::SchemaOnly,
+            ),
+        ]);
+        let found = only(&findings, Rule::RedundantIndex);
+        assert_eq!(
+            found
+                .iter()
+                .map(|finding| (finding.finding.message.as_str(), help_of(&finding.finding)))
+                .collect::<Vec<_>>(),
+            [(
+                "index p1_b2 is redundant with p1_b",
+                "DROP INDEX CONCURRENTLY p1_b2, in a new migration whose first line is \
+                 -- no-transaction"
+            )],
+            "{findings:?}"
+        );
     }
 }

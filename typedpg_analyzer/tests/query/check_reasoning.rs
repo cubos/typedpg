@@ -422,6 +422,86 @@ fn a_foreign_tables_checks_are_trusted_on_reads_only() {
     db.analyze("INSERT INTO f (a) VALUES (NULL)").unwrap();
 }
 
+/// A database with `postgres_fdw` and a server `s` nobody reaches, then
+/// `sql`; the oracle can't read a foreign partition's rows.
+fn with_foreign_server(sql: &str) -> PgCatalog {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE EXTENSION postgres_fdw;
+         CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw;",
+    )
+    .unwrap();
+    db.apply_sql(sql).unwrap();
+    db.skip_pg_sanity();
+    db
+}
+
+#[test]
+fn a_foreign_partitions_bound_says_nothing_of_its_rows() {
+    // PG checks a partition's bound on the rows written through the local
+    // table, never on the rows a foreign server returns: the bound only
+    // prunes, so a foreign partition may return any key, NULL included.
+    for attach in [
+        // A range bound, attached afterwards.
+        "CREATE FOREIGN TABLE ft (k int, v text) SERVER s;
+         CREATE TABLE p (k int, v text) PARTITION BY RANGE (k);
+         ALTER TABLE p ATTACH PARTITION ft FOR VALUES FROM (0) TO (10);",
+        // A range bound, created as a partition.
+        "CREATE TABLE p (k int, v text) PARTITION BY RANGE (k);
+         CREATE FOREIGN TABLE ft PARTITION OF p FOR VALUES FROM (0) TO (10) SERVER s;",
+    ] {
+        let db = with_foreign_server(attach);
+        nullable(&db, "SELECT k FROM p");
+        nullable(&db, "SELECT k FROM ft");
+    }
+
+    // A list bound, beside a local partition.
+    let list = "CREATE TABLE p (k int, v text) PARTITION BY LIST (k);
+         CREATE FOREIGN TABLE ft PARTITION OF p FOR VALUES IN (1, 2) SERVER s;
+         CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3);";
+    let db = with_foreign_server(list);
+    nullable(&db, "SELECT k FROM p");
+    nullable(&db, "SELECT k FROM ft");
+    nn(&db, "SELECT k FROM p3");
+    // What an UPDATE or a DELETE returns was read from the partitions. An
+    // INSERT routes its row by a key checked here, but a foreign
+    // partition returns the row the server stored: a remote BEFORE
+    // trigger may have set its key to NULL.
+    nullable(&db, "UPDATE p SET v = 'x' RETURNING k");
+    nullable(&db, "DELETE FROM p RETURNING k");
+    nullable(&db, "INSERT INTO p (k, v) VALUES ($1, 'x') RETURNING k");
+    // Written to directly, the foreign table returns the server's row too;
+    // a local partition checks its bound on the row it stores.
+    nullable(&db, "INSERT INTO ft (k, v) VALUES (1, 'x') RETURNING k");
+    nullable(&db, "UPDATE ft SET v = 'x' RETURNING k");
+    nullable(&db, "DELETE FROM ft RETURNING k");
+    nn(&db, "INSERT INTO p3 (k, v) VALUES (3, 'x') RETURNING k");
+
+    // Detached, or never there: the local partitions' bounds hold again.
+    let detached = with_foreign_server(&format!("{list} ALTER TABLE p DETACH PARTITION ft;"));
+    nn(&detached, "SELECT k FROM p");
+    nullable(&detached, "SELECT k FROM ft");
+    let local = with_foreign_server(
+        "CREATE TABLE p (k int, v text) PARTITION BY LIST (k);
+         CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3);",
+    );
+    nn(&local, "SELECT k FROM p");
+
+    // Under a local sub-partitioned table: nothing above the foreign one
+    // holds of its rows, and the sub-partition's bound in `p` no longer
+    // holds of the sub-partition's rows; a local sibling keeps both.
+    let db = with_foreign_server(
+        "CREATE TABLE p (k int, v text) PARTITION BY RANGE (k);
+         CREATE TABLE sub PARTITION OF p FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (k);
+         CREATE FOREIGN TABLE ft PARTITION OF sub FOR VALUES FROM (0) TO (10) SERVER s;
+         CREATE TABLE loc PARTITION OF sub FOR VALUES FROM (10) TO (100);",
+    );
+    nullable(&db, "SELECT k FROM p");
+    nullable(&db, "SELECT k FROM sub");
+    nullable(&db, "SELECT k FROM ft");
+    nn(&db, "SELECT k FROM loc");
+}
+
 // ── CASE branches the facts refute ───────────────────────────────────────────
 
 #[test]

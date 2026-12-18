@@ -1936,7 +1936,9 @@ fn apply_alter_subtype(
         AlterTableType::AtEnableTrig
         | AlterTableType::AtEnableAlwaysTrig
         | AlterTableType::AtEnableReplicaTrig
-        | AlterTableType::AtDisableTrig => object_refs::enable_disable_trigger(interp, relid, cmd),
+        | AlterTableType::AtDisableTrig => {
+            object_refs::enable_disable_trigger(interp, relid, cmd, rec.recurse)
+        }
         // Other subtypes are no-ops for schema analysis.
         _ => Ok(()),
     }

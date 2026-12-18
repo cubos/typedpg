@@ -569,6 +569,9 @@ fn drop_relation_oid(
     drop_functions_cascade(interp, &dependent_functions);
     // CASCADE drops those columns (not their relations) and types.
     for (relid, column) in dependent_columns {
+        if let Some(attnum) = interp.attribute_by_name(relid, &column).map(|a| a.attnum) {
+            super::sequences::drop_sequences_owned_by_column(interp, relid, attnum)?;
+        }
         if let Some(attrs) = interp.pg_attribute.get_mut(&relid) {
             attrs.retain(|a| a.attname != column);
         }
@@ -1259,6 +1262,8 @@ fn drop_column_objects(interp: &mut PgCatalog, relid: PgClassOid, attnum: i16) {
     interp.foreign_data.forget_column(relid, attnum);
     super::statistics::drop_column_statistics(interp, relid, attnum);
     super::defaults::forget_default_dependencies(interp, relid, attnum);
+    // A cascade drops with CASCADE: nothing can refuse it.
+    let _ = super::sequences::drop_sequences_owned_by_column(interp, relid, attnum);
 }
 
 /// Remove `type_oid` and what `deps` found depending on it.

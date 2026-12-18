@@ -33,14 +33,20 @@ pub(crate) enum CoercionContext {
 /// `pg_cast` rows this includes element-wise array coercion (`int[]` to
 /// `numeric[]` implicitly, `numeric[]` to `int[]` on assignment) and, from
 /// assignment up, the I/O conversion to a string-category target
-/// (`UPDATE t SET text_col = 780`).
+/// (`UPDATE t SET text_col = 780`). A row type also relabels, in every
+/// context, to the row type of a table its table inherits from or to the
+/// type of its typed table (`INSERT INTO dst (parent_col) SELECT c FROM
+/// child c`) — not inside an array, which has no such relabel.
 pub(crate) fn can_coerce(
     source: PgTypeOid,
     target: PgTypeOid,
     context: CoercionContext,
     snapshot: &PgCatalog,
 ) -> bool {
-    source == target || coercion_pathway(target, source, context, snapshot).is_some()
+    source == target
+        || coercion_pathway(target, source, context, snapshot).is_some()
+        || type_inherits_from(source, target, snapshot)
+        || type_is_of_typed_table(source, target, snapshot)
 }
 
 /// Whether a condition of type `t` passes PG's `coerce_to_boolean` (the
@@ -173,8 +179,8 @@ pub(crate) fn can_coerce_types(
 /// converts to and from nothing; otherwise a
 /// [`coercion_pathway`] is needed, except that `record` relabels to and
 /// from composites, an array of composites to `record[]`, and a row type to
-/// the row type of a table it inherits from or the type of its typed table.
-/// Nothing converts *from* `record[]` but the I/O conversion to a string
+/// the row type of a table it inherits from or the type of its typed table
+/// (as [`can_coerce`]). Nothing converts *from* `record[]` but the I/O conversion to a string
 /// type (`record[]` to `t[]` or to `record` is `cannot cast`).
 fn can_coerce_types_in(
     inputs: &[PgTypeOid],

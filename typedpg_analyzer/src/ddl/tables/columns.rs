@@ -1696,14 +1696,20 @@ fn drop_column_and_children(
         // *same* relation (PK, UNIQUE, CHECK, FK source side, indexes) is
         // dropped silently along with the column, no CASCADE needed. This
         // matches PG's `dropdb` cascade-only-external semantics.
-        let mut blockers: Vec<(String, PgClassOid)> = Vec::new();
-        for c in interp.pg_constraint.values() {
-            // FKs in *other* tables referencing this column.
-            if matches!(c.contype, ConType::ForeignKey)
+        // A self-referencing FK pointing at this column is external too
+        // (it depends on the referenced key's index), unless the column is
+        // also its source: then it goes with the column like any local FK.
+        let references_column = |c: &crate::pg_catalog::PgConstraint| {
+            matches!(c.contype, ConType::ForeignKey)
                 && c.confrelid == Some(relid)
                 && c.confkey.contains(&an)
-                && c.conrelid != relid
-            {
+                && (c.conrelid != relid || !c.conkey.contains(&an))
+        };
+        let mut blockers: Vec<(String, PgClassOid)> = Vec::new();
+        for c in interp.pg_constraint.values() {
+            // FKs referencing this column from other tables, or from this
+            // one through other columns.
+            if references_column(c) {
                 blockers.push((c.conname.clone(), c.conrelid));
             }
         }
@@ -1780,17 +1786,13 @@ fn drop_column_and_children(
         }
 
         if cascade && !blockers.is_empty() {
-            // CASCADE: drop the external FKs (in other tables) that
-            // reference this column. Local stuff was already removed above.
+            // CASCADE: drop the external FKs (in other tables, or
+            // self-referencing through other columns) that reference this
+            // column. Local stuff was already removed above.
             let to_drop_constraints: Vec<_> = interp
                 .pg_constraint
                 .values()
-                .filter(|c| {
-                    matches!(c.contype, ConType::ForeignKey)
-                        && c.confrelid == Some(relid)
-                        && c.confkey.contains(&an)
-                        && c.conrelid != relid
-                })
+                .filter(|c| references_column(c))
                 .map(|c| c.oid)
                 .collect();
             for oid in to_drop_constraints {
@@ -2521,7 +2523,8 @@ fn recheck_dependents_of_retyped_column(
                         .find(|a| a.attnum == attnum)
                         .cloned()
                 };
-                for (&fk, &pk) in con.conkey.iter().zip(&con.confkey) {
+                let keys = con.conkey.len().min(con.confkey.len());
+                for (i, (&fk, &pk)) in con.conkey.iter().zip(&con.confkey).enumerate() {
                     let (Some(fk), Some(pk)) = (column(con.conrelid, fk), column(target, pk))
                     else {
                         continue;
@@ -2531,6 +2534,7 @@ fn recheck_dependents_of_retyped_column(
                         pk.atttypid,
                         fk.atttypid,
                         con.conperiod,
+                        con.conperiod && i + 1 == keys,
                     ) {
                         return Err(DdlError::DependencyError(format!(
                             "foreign key constraint \"{}\" cannot be implemented (Key columns \

@@ -1038,7 +1038,7 @@ impl Run {
                         refuse_copy_to_or_from_client(raw.stmt.as_ref())?;
                     }
                 }
-                if !runs_in_a_function(query) {
+                if !runs_in_a_function(interp, query) {
                     return self.unknown(interp, stmt);
                 }
                 let query = match self.reads_variables(query) {
@@ -1079,7 +1079,7 @@ impl Run {
                     // A string that may be NULL fails on that one.
                     None => return self.unknown(interp, stmt),
                 };
-                if !runs_in_a_function(&sql) {
+                if !runs_in_a_function(interp, &sql) {
                     return self.unknown(interp, stmt);
                 }
                 // exec_stmt_dynexecute runs it atomically (SPI_execute_extended
@@ -1157,7 +1157,7 @@ impl Run {
                     _ => self.unknown(interp, stmt),
                 }
             }
-            Stmt::Fori(s) => match (self.fori_values(interp, s), s.var) {
+            Stmt::Fori(s) => match (self.fori_values(interp, s)?, s.var) {
                 (Some(values), Some(var)) => {
                     let bindings = values
                         .into_iter()
@@ -1217,24 +1217,47 @@ impl Run {
     }
 
     /// The `FOR i IN lower .. upper [BY step]` values, when its bounds are
-    /// constants.
-    fn fori_values(&self, interp: &PgCatalog, s: &plpgsql::StmtFori) -> Option<Vec<i64>> {
-        let int = |expr: Option<&plpgsql::Expr>| -> Option<i64> {
-            symbolic::eval(&Live(self, interp), expr_query(expr)?)
-                .as_known()?
-                .as_deref()?
-                .parse()
-                .ok()
+    /// constants. exec_stmt_fori evaluates the lower bound, the upper one,
+    /// then the step, each checked as it comes: a NULL one, or a step that
+    /// isn't positive, fails. Only one written as a literal fails here
+    /// (once every value before it is known): one a variable or an
+    /// expression gives leaves the loop uncertain.
+    fn fori_values(
+        &self,
+        interp: &PgCatalog,
+        s: &plpgsql::StmtFori,
+    ) -> Result<Option<Vec<i64>>, DdlError> {
+        let int = |expr: Option<&plpgsql::Expr>, what: &str| -> Result<Option<i64>, DdlError> {
+            let Some(query) = expr_query(expr) else {
+                return Ok(None);
+            };
+            match symbolic::eval(&Live(self, interp), query).as_known() {
+                Some(None) if constant(query).is_some() => Err(DdlError::UnsupportedDdl(format!(
+                    "{what} of FOR loop cannot be null"
+                ))),
+                Some(Some(value)) => Ok(value.trim().parse().ok()),
+                _ => Ok(None),
+            }
         };
-        let lower = int(s.lower.as_ref())?;
-        let upper = int(s.upper.as_ref())?;
+        let literal = |expr: Option<&plpgsql::Expr>| expr_query(expr).and_then(constant).is_some();
+        let Some(lower) = int(s.lower.as_ref(), "lower bound")? else {
+            return Ok(None);
+        };
+        let Some(upper) = int(s.upper.as_ref(), "upper bound")? else {
+            return Ok(None);
+        };
         let step = match s.step.as_ref() {
-            Some(step) => int(Some(step))?,
+            Some(expr) => match int(Some(expr), "BY value")? {
+                Some(step) if step <= 0 && literal(Some(expr)) => {
+                    return Err(DdlError::UnsupportedDdl(
+                        "BY value of FOR loop must be greater than zero".into(),
+                    ));
+                }
+                Some(step) if step > 0 => step,
+                _ => return Ok(None),
+            },
             None => 1,
         };
-        if step <= 0 {
-            return None;
-        }
         let mut values = Vec::new();
         let mut i = lower;
         loop {
@@ -1243,16 +1266,20 @@ impl Run {
                 break;
             }
             if values.len() >= MAX_ITERATIONS {
-                return None;
+                return Ok(None);
             }
             values.push(i);
-            i = if s.reverse {
-                i.checked_sub(step)?
+            let next = if s.reverse {
+                i.checked_sub(step)
             } else {
-                i.checked_add(step)?
+                i.checked_add(step)
             };
+            let Some(next) = next else {
+                return Ok(None);
+            };
+            i = next;
         }
-        Some(values)
+        Ok(Some(values))
     }
 
     /// Run a loop over values the analyzer knows, iteration by iteration
@@ -1415,9 +1442,11 @@ impl Run {
         let entry = self.clone();
         let raised_before = std::mem::replace(&mut self.may_raise, false);
         let guarded_before = std::mem::replace(&mut self.guarded, true);
-        let result = self
-            .initialize(interp, block)
-            .and_then(|()| self.statements(interp, &block.body));
+        let result = {
+            let _subtransaction = enter_subtransaction();
+            self.initialize(interp, block)
+                .and_then(|()| self.statements(interp, &block.body))
+        };
         self.guarded = guarded_before;
         let may_raise = std::mem::replace(&mut self.may_raise, raised_before);
         match result {
@@ -1990,6 +2019,34 @@ fn enter_body(proc: Option<PgProcOid>) -> Option<Leave> {
     })
 }
 
+thread_local! {
+    /// How many PL/pgSQL blocks with exception handlers are running their
+    /// body, each inside a subtransaction (exec_stmt_block's
+    /// BeginInternalSubTransaction).
+    static SUBTRANSACTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Leaves the subtransaction [`enter_subtransaction`] entered.
+struct LeaveSubtransaction;
+
+impl Drop for LeaveSubtransaction {
+    fn drop(&mut self) {
+        SUBTRANSACTIONS.set(SUBTRANSACTIONS.get() - 1);
+    }
+}
+
+/// A block with exception handlers starts running its body.
+fn enter_subtransaction() -> LeaveSubtransaction {
+    SUBTRANSACTIONS.set(SUBTRANSACTIONS.get() + 1);
+    LeaveSubtransaction
+}
+
+/// Whether a running body's statement runs inside a subtransaction
+/// (IsSubTransaction): the body of a block with exception handlers.
+pub(crate) fn in_subtransaction() -> bool {
+    SUBTRANSACTIONS.get() > 0
+}
+
 /// Whether a `DO` block or a procedure's body is running: a statement runs
 /// from inside user code, under the executor state of the code running it.
 pub(crate) fn running_body() -> bool {
@@ -2549,7 +2606,7 @@ fn sql_body_statement(
         // A SQL function's statements run atomically.
         ast::Node::CallStmt(_) => run_call(interp, stmt, true),
         ast::Node::DoStmt(_) => run_nested_do(interp, stmt, true),
-        _ if !statement_runs_in_a_function(stmt) => Ok(Flow::Unknown),
+        _ if !statement_runs_in_a_function(interp, stmt) => Ok(Flow::Unknown),
         _ => {
             super::apply_statement(interp, stmt)?;
             Ok(Flow::Done)
@@ -2680,15 +2737,15 @@ impl Params {
 /// PreventInTransactionBlock / RequireTransactionBlock refuse from a
 /// function, WAIT (top level only, PostgreSQL 19), and transaction control
 /// (only a non-atomic DO may commit).
-fn runs_in_a_function(sql: &str) -> bool {
+fn runs_in_a_function(interp: &PgCatalog, sql: &str) -> bool {
     let Ok(parsed) = typedpg_pg_query::parse(sql) else {
         return true;
     };
-    parsed
-        .tree
-        .stmts
-        .iter()
-        .all(|raw| raw.stmt.as_ref().is_none_or(statement_runs_in_a_function))
+    parsed.tree.stmts.iter().all(|raw| {
+        raw.stmt
+            .as_ref()
+            .is_none_or(|stmt| statement_runs_in_a_function(interp, stmt))
+    })
 }
 
 /// _SPI_execute_plan: a COPY to or from the client (no file name) is
@@ -2702,13 +2759,20 @@ fn refuse_copy_to_or_from_client(stmt: Option<&ast::Node>) -> Result<(), DdlErro
     }
 }
 
-/// [`runs_in_a_function`] for one parsed statement.
-fn statement_runs_in_a_function(stmt: &ast::Node) -> bool {
+/// [`runs_in_a_function`] for one parsed statement. What
+/// PreventInTransactionBlock refuses runs, to its error
+/// ([`super::txblock::check_in_body`]), and so does REINDEX, which refuses
+/// a partitioned relation the same way once it has found it.
+fn statement_runs_in_a_function(interp: &PgCatalog, stmt: &ast::Node) -> bool {
+    if !matches!(stmt, ast::Node::TransactionStmt(_))
+        && super::txblock::forbidden_in_block(interp, stmt).is_some()
+    {
+        return true;
+    }
     !(matches!(
         stmt,
         ast::Node::TransactionStmt(_)
             | ast::Node::VacuumStmt(_)
-            | ast::Node::ReindexStmt(_)
             | ast::Node::RepackStmt(_)
             | ast::Node::WaitStmt(_)
             | ast::Node::CreatedbStmt(_)
@@ -2716,10 +2780,12 @@ fn statement_runs_in_a_function(stmt: &ast::Node) -> bool {
             | ast::Node::CreateTableSpaceStmt(_)
             | ast::Node::DropTableSpaceStmt(_)
             | ast::Node::AlterSystemStmt(_)
-            | ast::Node::DiscardStmt(_)
             | ast::Node::LockStmt(_)
             | ast::Node::DeclareCursorStmt(_)
-    ) || matches!(stmt, ast::Node::IndexStmt(i) if i.concurrent))
+    ) || matches!(stmt, ast::Node::IndexStmt(i) if i.concurrent)
+        // DISCARD TEMP drops temporary tables the analyzer doesn't follow
+        // (PLANS and SEQUENCES change nothing it reads).
+        || matches!(stmt, ast::Node::DiscardStmt(d) if d.target == ast::DiscardMode::DiscardTemp))
 }
 
 /// A constant coerced to `type_name`: what the type's input function

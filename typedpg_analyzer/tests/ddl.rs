@@ -24,6 +24,8 @@ mod catalog_state;
 mod constraints;
 #[path = "ddl/create_table.rs"]
 mod create_table;
+#[path = "ddl/do_block_errors.rs"]
+mod do_block_errors;
 #[path = "ddl/drop.rs"]
 mod drop_objects;
 #[path = "ddl/enforced.rs"]

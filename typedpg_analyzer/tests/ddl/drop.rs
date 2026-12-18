@@ -4336,3 +4336,138 @@ fn a_policy_depends_on_the_types_it_names() {
     db.apply_sql("DROP TYPE e CASCADE; CREATE POLICY p ON t USING (true);")
         .unwrap();
 }
+
+// ── What a DROP takes along ─────────────────────────────────────────────────
+
+#[test]
+fn drop_column_referenced_by_a_self_referencing_fk_needs_cascade() {
+    // PG: a self-referencing FK depends on the key it points at, like one
+    // from another table: DROP COLUMN of that key needs CASCADE.
+    let setup = "CREATE TABLE t (id int8 PRIMARY KEY, ref int8);
+                 ALTER TABLE t ADD CONSTRAINT k FOREIGN KEY (ref) REFERENCES t;";
+    let err = try_apply(&[
+        ("0001.sql", setup),
+        ("0002.sql", "ALTER TABLE t DROP COLUMN id;"),
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().starts_with(
+            "cannot drop column id of table t because other objects depend on it \
+             (constraint k on table t depends on column id of table t)"
+        ),
+        "got: {err}"
+    );
+    // With CASCADE the constraint goes: its name is free again.
+    build_db(&[
+        ("0001.sql", setup),
+        (
+            "0002.sql",
+            "ALTER TABLE t DROP COLUMN id CASCADE;
+             ALTER TABLE t ADD CONSTRAINT k CHECK (ref > 0);",
+        ),
+    ]);
+    // A column that is the FK's source as well as its target goes without
+    // CASCADE, its FK with it.
+    build_db(&[(
+        "0001.sql",
+        "CREATE TABLE u (id int8 PRIMARY KEY REFERENCES u, x int);
+         ALTER TABLE u DROP COLUMN id;
+         ALTER TABLE u ADD CONSTRAINT u_id_fkey CHECK (x > 0);",
+    )]);
+}
+
+#[test]
+fn a_column_dropped_by_a_cascade_takes_its_owned_sequences() {
+    // PG: the sequence OWNED BY a column goes with it however the column
+    // goes, so its name is free again.
+    for (setup, drop) in [
+        (
+            "CREATE DOMAIN d AS int4; CREATE TABLE t (id int, a d);",
+            "DROP TYPE d CASCADE;",
+        ),
+        (
+            "CREATE DOMAIN d AS int4; CREATE TABLE t (id int, a d);",
+            "DROP DOMAIN d CASCADE;",
+        ),
+        (
+            "CREATE TABLE r (x int); CREATE TABLE t (id int, a r);",
+            "DROP TABLE r CASCADE;",
+        ),
+        (
+            "CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1';
+             CREATE TABLE t (id int, a int GENERATED ALWAYS AS (f(id)) STORED);",
+            "DROP FUNCTION f CASCADE;",
+        ),
+    ] {
+        let db = build_db(&[
+            (
+                "0001.sql",
+                &format!("{setup} CREATE SEQUENCE s OWNED BY t.a;"),
+            ),
+            ("0002.sql", &format!("{drop} CREATE SEQUENCE s;")),
+        ]);
+        db.analyze("SELECT id FROM t").unwrap();
+    }
+    // What depends on the sequence goes with it: another table's default
+    // nextval('s') is gone, so an INSERT of DEFAULT into the NOT NULL
+    // column fails in PG (23502), and the default no longer types it.
+    let db = build_db(&[
+        (
+            "0001.sql",
+            "CREATE DOMAIN d AS int4; CREATE TABLE t (id int, a d);
+             CREATE SEQUENCE s OWNED BY t.a;
+             CREATE TABLE o (x int NOT NULL DEFAULT nextval('s'));",
+        ),
+        ("0002.sql", "DROP TYPE d CASCADE; CREATE SEQUENCE s;"),
+    ]);
+    let err = db
+        .analyze("INSERT INTO o (x) VALUES (DEFAULT)")
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with(
+            "null value in column \"x\" of relation \"o\" violates not-null constraint"
+        ),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn drop_schema_takes_it_out_of_publications() {
+    // PG: the publication's FOR TABLES IN SCHEMA entry goes with the
+    // schema; the publication stays.
+    let setup = "CREATE SCHEMA s;
+                 CREATE TABLE s.t (id int);
+                 CREATE PUBLICATION pub FOR TABLES IN SCHEMA s;
+                 CREATE SCHEMA s2;
+                 CREATE TABLE u (id int);
+                 CREATE PUBLICATION pub2 FOR TABLE u, TABLES IN SCHEMA s, s2;";
+    let mut db = build_db(&[
+        ("0001.sql", setup),
+        (
+            "0002.sql",
+            "DROP SCHEMA s CASCADE;
+             CREATE TABLE x (a int, b int);
+             ALTER PUBLICATION pub ADD TABLE x (a);
+             ALTER PUBLICATION pub2 DROP TABLE u;",
+        ),
+    ]);
+    // pub2 keeps s2: a column list is still refused there.
+    let err = db
+        .apply_sql("ALTER PUBLICATION pub2 ADD TABLE x (a);")
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with(
+            "cannot use column list for relation \"public.x\" in publication \"pub2\""
+        ),
+        "got: {err}"
+    );
+    // However the schema goes: DROP OWNED BY its owner too.
+    build_db(&[(
+        "0001.sql",
+        "CREATE ROLE r; CREATE SCHEMA s AUTHORIZATION r; CREATE TABLE s.t (id int);
+         CREATE PUBLICATION pub FOR TABLES IN SCHEMA s;
+         DROP OWNED BY r CASCADE;
+         CREATE TABLE x (a int, b int);
+         ALTER PUBLICATION pub ADD TABLE x (a);",
+    )]);
+}

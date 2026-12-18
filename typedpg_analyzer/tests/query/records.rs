@@ -2792,6 +2792,58 @@ fn composite_casts_between_unrelated_types_are_rejected() {
         .unwrap();
 }
 
+/// can_coerce_type relabels a row type to the row type of a table its
+/// table inherits from, or to the type of its typed table, on assignment
+/// as anywhere — but not an array of it, nor a row of an unrelated table.
+#[test]
+fn child_rowtype_assigns_to_a_parent_rowtype_column() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE p (a int, b text);
+         CREATE TABLE c (extra int) INHERITS (p);
+         CREATE TABLE dst (r p);
+         CREATE TABLE dsta (r p[]);
+         CREATE TABLE u (a int, b text);
+         CREATE TYPE pt AS (a int, b text);
+         CREATE TABLE o OF pt;
+         CREATE TABLE dst2 (r pt);",
+    )
+    .unwrap();
+    let s = db
+        .analyze("INSERT INTO dst (r) SELECT c FROM c RETURNING r")
+        .unwrap();
+    assert!(matches!(&s.columns[0].pg_type, Type::Composite { name, .. } if name == "p"));
+    for sql in [
+        "INSERT INTO dst (r) VALUES (ROW(1, 'x', 2)::c)",
+        "UPDATE dst SET r = c FROM c",
+        "SELECT c::p FROM c",
+        "SELECT p2 FROM p p2",
+        "INSERT INTO dst2 (r) SELECT o FROM o",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, msg) in [
+        (
+            "INSERT INTO dst (r) SELECT u FROM u",
+            "column \"r\" is of type p but expression is of type u",
+        ),
+        (
+            "INSERT INTO dsta (r) SELECT ARRAY[c] FROM c",
+            "column \"r\" is of type p[] but expression is of type c[]",
+        ),
+        (
+            "INSERT INTO dst (r) SELECT o FROM o",
+            "column \"r\" is of type p but expression is of type o",
+        ),
+        (
+            "INSERT INTO dst2 (r) SELECT p FROM p",
+            "column \"r\" is of type pt but expression is of type p",
+        ),
+    ] {
+        assert_err_prefix!(db.analyze(sql), AnalyzeError::Invalid(_), msg);
+    }
+}
+
 /// coerce_type leaves a composite value cast to `record` as it is, so the
 /// column keeps the composite type (and its fields stay selectable).
 #[test]

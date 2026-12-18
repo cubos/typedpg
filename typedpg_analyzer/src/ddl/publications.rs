@@ -1089,6 +1089,11 @@ impl Publication {
         self.tables.retain(|t| t.relid != relid);
     }
 
+    /// A dropped schema leaves the publication.
+    pub(crate) fn forget_schema(&mut self, nsoid: PgNamespaceOid) {
+        self.schemas.retain(|&s| s != nsoid);
+    }
+
     /// Whether the publication lists table `relid`.
     /// The `pg_publication_rel` identity of table `relid`, if listed.
     pub(crate) fn relation_oid(&self, relid: PgClassOid) -> Option<crate::oid::PgGenericOid> {

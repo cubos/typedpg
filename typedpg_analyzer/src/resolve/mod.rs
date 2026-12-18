@@ -1496,6 +1496,13 @@ fn validate_on_conflict_target(
                     .get(&idx.indexrelid)
                     .is_some_and(|c| c.relname == found.conname)
         });
+        // infer_arbiter_indexes skips an invalid index — an ON ONLY
+        // partitioned key whose partitions lack theirs: nothing matches.
+        if let Some(i) = index
+            && snapshot.invalid_indexes.contains(&i.indexrelid)
+        {
+            return Err(crate::pgmsg::no_on_conflict_arbiter(table_relname).finalize_implicit());
+        }
         return Ok(as_arbiters(
             index.map(|i| i.indexrelid).into_iter().collect(),
             table_oid,
@@ -1636,13 +1643,15 @@ fn validate_on_conflict_target(
         .collect();
     let index_matches = !matched.is_empty();
     // Constraint-backed keys, for catalogs whose constraints carry no
-    // pg_index row (and so no collations or operator classes to match).
+    // pg_index row (and so no collations or operator classes to match) —
+    // never one whose index is invalid, which the filter above dropped.
     let constraint_matches = target_exprs.is_empty()
         && qualified.is_empty()
         && snapshot.pg_constraint_values().any(|c| {
             c.conrelid == table_oid
                 && matches!(c.contype, ConType::PrimaryKey | ConType::Unique)
                 && !c.conperiod
+                && !snapshot.constraint_index_invalid(c)
                 && c.conkey
                     .iter()
                     .copied()

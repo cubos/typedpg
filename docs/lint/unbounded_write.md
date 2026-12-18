@@ -53,7 +53,11 @@ checked, not what it says.
   design: a primary key or unique key whose every column is `NOT NULL` and
   fixed to one value by a validated `CHECK` (`id boolean PRIMARY KEY CHECK
   (id)`, `id int PRIMARY KEY CHECK (id = 1)`), on a plain table with no
-  inheritance children and no rewrite rules.
+  inheritance children, or on a partitioned table (its primary key covers
+  every partition, and so does its `CHECK`), with no rewrite rules.
+- `UPDATE ONLY` / `DELETE FROM ONLY` a partitioned table: its parent has no
+  rows of its own, so the statement writes none. `ONLY` a plain inheritance
+  parent is still reported.
 - `TRUNCATE`, `MERGE`, `INSERT … ON CONFLICT DO UPDATE`.
 - Migrations.
 

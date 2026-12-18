@@ -68,6 +68,26 @@ migration file:
 For `EXCLUDE`, which can't adopt an existing index, the help says to add it
 while the table is small or can be locked for the whole build.
 
+PostgreSQL refuses `CREATE INDEX CONCURRENTLY` on a partitioned table, and
+`ADD CONSTRAINT … USING INDEX` there. On one, the help builds the index on
+each leaf partition first, which the statement on the partitioned table (or
+the `ATTACH PARTITION`) then adopts:
+
+```sql
+-- no-transaction
+CREATE INDEX CONCURRENTLY ON events_2025 (account_id);
+CREATE INDEX CONCURRENTLY ON events_2026 (account_id);
+CREATE INDEX ON events (account_id);   -- adopts them, builds nothing
+```
+
+A partitioned table adopts a partition's index for a `UNIQUE` or `PRIMARY
+KEY` only when it backs the same constraint: the help gives each leaf
+partition its key `NOT NULL` without a scan (for a primary key: `CHECK (… IS
+NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT`, `SET NOT NULL`), a unique index
+built `CONCURRENTLY` and the constraint `USING INDEX` it, before the
+constraint on the partitioned table, whose key must include the partition
+key.
+
 ## Not reported
 
 - `CREATE INDEX CONCURRENTLY` (it needs `-- no-transaction` as the file's

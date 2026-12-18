@@ -50,7 +50,10 @@ of that table is read anywhere in the query, and either:
   each row matches at most one row of `t`;
 - `[INNER] JOIN parent ON …` equates exactly the columns of a foreign key
   that is `NOT NULL`, validated and not deferrable, into a parent without
-  row-level security: each row matches exactly one parent row.
+  row-level security: each row matches exactly one parent row. A partition
+  of the referencing table, at any level, carries a copy of its foreign
+  key: `FROM posts_2025 p JOIN users u ON u.id = p.author_id` is reported
+  like `FROM posts p …`.
 
 ## Not reported
 
@@ -63,6 +66,8 @@ of that table is read anywhere in the query, and either:
 - An `ON` with an extra condition, `OR`, or only part of a composite key.
 - A `DEFERRABLE` or `NOT VALID` foreign key; an inner join on a unique key
   no foreign key backs.
+- A join with a partition of the referenced table: the rows whose key
+  points at another partition find nothing there and are dropped.
 - `USING`, `NATURAL`, `LATERAL`, subquery and function joins.
 - Queries with `WITH`, set operations, `FOR UPDATE`/`FOR SHARE`, views,
   volatile functions or `$..spread` parameters; `UPDATE … FROM` and

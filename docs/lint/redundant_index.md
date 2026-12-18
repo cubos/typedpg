@@ -39,6 +39,8 @@ warning[performance/redundant_index]: index users_id_idx is redundant with users
 When the migration is unchanged from `--previous-deployment` or matched by
 `ignore`, the help puts the drop in a new migration instead:
 `help: DROP INDEX CONCURRENTLY users_email_idx, in a new migration whose first line is -- no-transaction`.
+A partitioned index can't be dropped `CONCURRENTLY`: its help is a plain
+`DROP INDEX`, which locks the table and every partition below it.
 
 ## Why
 
@@ -73,6 +75,8 @@ them leaves one that covers the rest.
 - A deferrable unique constraint next to an immediate unique index.
 - An index backing a constraint (primary key, unique, exclusion): the
   standalone index it duplicates is reported instead, even if older.
+- A partition's copy of a partitioned index: it can't be dropped by itself,
+  and the partitioned index is reported instead.
 - Indexes created by `extra_migrations`.
 
 To drop a redundant index from a table with rows, see
