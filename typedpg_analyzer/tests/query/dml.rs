@@ -1054,6 +1054,71 @@ fn insert_row_routing_depending_on_the_session_is_accepted() {
     }
 }
 
+/// A key value the analyzer knows only by its input text (`inet`, `jsonb`,
+/// …) never proves that no partition takes the row: another text may be
+/// the same value (`'10.0.0.1/32'` is `'10.0.0.1'`).
+#[test]
+fn insert_row_routing_by_input_text_never_proves_no_partition() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE n (a inet) PARTITION BY LIST (a);
+         CREATE TABLE n1 PARTITION OF n FOR VALUES IN ('10.0.0.1');
+         CREATE TABLE o (a oid) PARTITION BY LIST (a);
+         CREATE TABLE o1 PARTITION OF o FOR VALUES IN (5);",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO n VALUES ('10.0.0.1/32')",
+        "INSERT INTO n VALUES ('10.0.0.1')",
+        "INSERT INTO n VALUES ('10.0.0.2')",
+        "INSERT INTO o VALUES (5)",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // An ordered type decides.
+    assert_err_prefix!(
+        db.analyze("INSERT INTO o VALUES (6)"),
+        AnalyzeError::CheckViolation(_),
+        r#"no partition of relation "o" found for row"#
+    );
+}
+
+/// Routing reads oid as oidin does (`010` is 8), and an array of an
+/// extension's type by an order the analyzer doesn't know.
+#[test]
+fn insert_row_routing_reads_oid_spellings_and_never_orders_extension_arrays() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE EXTENSION citext;
+         CREATE TABLE o (a oid) PARTITION BY LIST (a);
+         CREATE TABLE o8 PARTITION OF o FOR VALUES IN (8);
+         CREATE TABLE c (a citext[]) PARTITION BY LIST (a);
+         CREATE TABLE c1 PARTITION OF c FOR VALUES IN (ARRAY['a']);",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO o VALUES ('010')",
+        "INSERT INTO c VALUES (ARRAY['A'])",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// The elements of a string array key compare under the key's collation:
+/// a nondeterministic one may find two different strings equal.
+#[test]
+fn insert_row_routing_of_a_string_array_under_a_user_collation_is_unknown() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+         CREATE TABLE t (a text[] COLLATE ci) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (ARRAY['a']);",
+    )
+    .unwrap();
+    // PostgreSQL stores the row in t1.
+    db.analyze("INSERT INTO t VALUES (ARRAY['A'])").unwrap();
+}
+
 /// A VALUES with ORDER BY, LIMIT / OFFSET or its own WITH is analyzed as
 /// a SELECT (transformInsertStmt's isGeneralSelect), but the rows it
 /// yields are stored all the same: one no partition takes, or storing a
