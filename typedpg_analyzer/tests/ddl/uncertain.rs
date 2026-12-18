@@ -1978,6 +1978,8 @@ fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
         ("unc05_distinct", "i int := 1", "i IS DISTINCT FROM '01'"),
         ("unc05_eq_sign", "i int := 1", "i = '+1'"),
         ("unc05_eq_space", "i int := 1", "i = ' 1'"),
+        ("unc05_lt_space", "i int := 1", "i < ' 2'"),
+        ("unc05_lt_zero", "i int := 1", "i < '02'"),
         // Ordered as text (or `name`), not as integers: '9' < '10' is
         // false, and PG keeps the table.
         ("unc05_lt_varchar", "v varchar(5) := '9'", "v < '10'"),

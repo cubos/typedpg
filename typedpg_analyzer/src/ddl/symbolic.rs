@@ -1282,10 +1282,11 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
                 ) {
                     return None;
                 }
-                Some((
-                    left.as_deref()?.trim().parse().ok()?,
-                    right.as_deref()?.trim().parse().ok()?,
-                ))
+                // Only a literal already in the integer's own form: `' 2'`
+                // or `'02'` is 2 only through the type's input function.
+                let canonical =
+                    |text: &str| text.parse::<i64>().ok().filter(|n| n.to_string() == text);
+                Some((canonical(left.as_deref()?)?, canonical(right.as_deref()?)?))
             };
             // Whether two non-NULL values are equal, when that doesn't
             // depend on coercing one to the other's type (no coercion is
