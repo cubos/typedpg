@@ -303,6 +303,25 @@ impl PgCatalog {
                 )
         })
     }
+    /// The domain constraints left `NOT VALID`: each one's domain, its
+    /// `pg_constraint.oid` and its name, in OID order. A value already of
+    /// the domain type may break one, so inference over stored values
+    /// ignores it until `ALTER DOMAIN … VALIDATE CONSTRAINT`.
+    pub fn lint_unvalidated_domain_constraints(&self) -> Vec<(PgTypeOid, u32, &str)> {
+        let mut out: Vec<_> = self
+            .domain_constraints
+            .iter()
+            .flat_map(|(&domain, constraints)| {
+                constraints
+                    .iter()
+                    .filter(|constraint| !constraint.validated)
+                    .map(move |constraint| (domain, constraint.oid.get(), constraint.name.as_str()))
+            })
+            .collect();
+        out.sort_by_key(|&(_, oid, _)| oid);
+        out
+    }
+
     /// Whether `oid` is a domain (or a domain over one) with a CHECK or NOT
     /// NULL constraint: a column of it added with `ADD COLUMN` makes
     /// PostgreSQL evaluate the constraints on every row, rewriting the table

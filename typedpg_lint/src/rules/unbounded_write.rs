@@ -2,6 +2,13 @@
 //! `WHERE` clause, which writes every row of its table — including one
 //! inside a CTE. Only the presence of `WHERE` is read, not what it says.
 //!
+//! A `MERGE` whose `ON` is the literal `true` matches every row of its
+//! target with each source row: when its `WHEN MATCHED` clauses surely
+//! update or delete each row they get (see [`merge_write`]), it writes every
+//! row like an `UPDATE` without `WHERE` (with a single source row — a
+//! "settings" MERGE fed by a parameter — silently; with several, PG fails at
+//! run time). `WHEN NOT MATCHED [BY SOURCE]` clauses are not read.
+//!
 //! A table that provably holds at most one row has no "every row" to write
 //! by mistake: a settings table keyed by `id boolean PRIMARY KEY CHECK
 //! (id)` is written without `WHERE` by design (see
@@ -11,7 +18,7 @@
 
 use typedpg_analyzer::RelationRef;
 use typedpg_pg_query::NodeRef;
-use typedpg_pg_query::ast::RangeVar;
+use typedpg_pg_query::ast::{AConstValue, CmdType, MergeMatchKind, MergeStmt, Node, RangeVar};
 
 use super::{location, only_partitioned, relation_end, table_name};
 use crate::{Ctx, RawFinding};
@@ -21,10 +28,15 @@ pub(super) fn findings(ctx: &Ctx<'_>) -> Vec<RawFinding> {
     for (node, _) in ctx.tree.nodes() {
         match node {
             NodeRef::UpdateStmt(stmt) if stmt.where_clause.is_none() => {
-                write_finding(ctx, "UPDATE", "changes", stmt.relation.as_deref(), &mut out);
+                write_finding(ctx, &UPDATE, stmt.relation.as_deref(), &mut out);
             }
             NodeRef::DeleteStmt(stmt) if stmt.where_clause.is_none() => {
-                write_finding(ctx, "DELETE", "removes", stmt.relation.as_deref(), &mut out);
+                write_finding(ctx, &DELETE, stmt.relation.as_deref(), &mut out);
+            }
+            NodeRef::MergeStmt(stmt) => {
+                if let Some(write) = merge_write(stmt) {
+                    write_finding(ctx, write, stmt.relation.as_deref(), &mut out);
+                }
             }
             _ => {}
         }
@@ -32,13 +44,91 @@ pub(super) fn findings(ctx: &Ctx<'_>) -> Vec<RawFinding> {
     out
 }
 
+/// How a finding names the statement's write.
+struct Write {
+    keyword: &'static str,
+    /// What the statement lacks, or has, that makes it write every row.
+    unbounded: &'static str,
+    verb: &'static str,
+    /// The fix the help suggests.
+    bound: &'static str,
+}
+
+const UPDATE: Write = Write {
+    keyword: "UPDATE",
+    unbounded: "without WHERE",
+    verb: "changes",
+    bound: "add a WHERE clause",
+};
+
+const DELETE: Write = Write {
+    keyword: "DELETE",
+    unbounded: "without WHERE",
+    verb: "removes",
+    bound: "add a WHERE clause",
+};
+
+/// The write of a `MERGE` whose `ON` is the literal `true` and whose
+/// `WHEN MATCHED` clauses write every target row: PG runs, for each row,
+/// the first clause whose condition holds, so every row is written when
+/// the clauses end with an unconditional `UPDATE` or `DELETE` (a clause
+/// after an unconditional one is refused) and no conditional clause before
+/// it does nothing. `None` for any other `MERGE`.
+fn merge_write(merge: &MergeStmt) -> Option<&'static Write> {
+    const MERGE_UPDATE: Write = Write {
+        keyword: "MERGE",
+        unbounded: "ON true",
+        verb: "changes",
+        bound: "match on a key in ON",
+    };
+    const MERGE_DELETE: Write = Write {
+        verb: "removes",
+        ..MERGE_UPDATE
+    };
+    // A conditional DELETE before an unconditional UPDATE, or the reverse.
+    const MERGE_BOTH: Write = Write {
+        verb: "changes or removes",
+        ..MERGE_UPDATE
+    };
+    let Some(Node::AConst(on)) = merge.join_condition.as_ref() else {
+        return None;
+    };
+    if on.isnull || !matches!(&on.val, Some(AConstValue::Boolean(b)) if b.boolval) {
+        return None;
+    }
+    let (mut updates, mut deletes) = (false, false);
+    for clause in &merge.merge_when_clauses {
+        let Some(Node::MergeWhenClause(clause)) = clause else {
+            return None;
+        };
+        if clause.match_kind != MergeMatchKind::MergeWhenMatched {
+            continue;
+        }
+        match clause.command_type {
+            CmdType::CmdUpdate => updates = true,
+            CmdType::CmdDelete => deletes = true,
+            // A row this clause takes is left alone.
+            _ => return None,
+        }
+        if clause.condition.is_none() {
+            return Some(match (updates, deletes) {
+                (true, true) => &MERGE_BOTH,
+                (true, false) => &MERGE_UPDATE,
+                _ => &MERGE_DELETE,
+            });
+        }
+    }
+    // Every clause has a condition: a row none of them takes is left alone.
+    None
+}
+
 fn write_finding(
     ctx: &Ctx<'_>,
-    keyword: &str,
-    verb: &str,
+    write: &Write,
     relation: Option<&RangeVar>,
     out: &mut Vec<RawFinding>,
 ) {
+    let keyword = write.keyword;
     let Some(relation) = relation else {
         return;
     };
@@ -65,11 +155,14 @@ fn write_finding(
     let table = table_name(relation);
     out.push(RawFinding {
         span: start..end.max(start + keyword.len()),
-        message: format!("{keyword} without WHERE {verb} every row of {table}"),
-        help: Some(
-            "add a WHERE clause, or allow it with -- typedpg-lint: allow(unbounded_write)"
-                .to_owned(),
+        message: format!(
+            "{keyword} {} {} every row of {table}",
+            write.unbounded, write.verb
         ),
+        help: Some(format!(
+            "{}, or allow it with -- typedpg-lint: allow(unbounded_write)",
+            write.bound
+        )),
         fix: Vec::new(),
     });
 }
@@ -202,5 +295,100 @@ mod tests {
             assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
             assert_eq!(findings[0].message, message, "{sql}");
         }
+    }
+
+    /// A `MERGE` whose `ON` is `true` and whose `WHEN MATCHED` clauses write
+    /// every row they get writes every target row, like an `UPDATE` without
+    /// `WHERE`; with the same exceptions.
+    #[test]
+    fn a_merge_on_true_writing_every_matched_row_is_reported() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE TABLE users (id bigint PRIMARY KEY, name text);
+             CREATE TABLE src (id bigint NOT NULL, v text);
+             CREATE TABLE flat_settings (id boolean NOT NULL, max_nodes int, PRIMARY KEY (id), CHECK (id));
+             CREATE TABLE fleet_settings (id boolean NOT NULL, max_nodes int, PRIMARY KEY (id), CHECK (id)) PARTITION BY LIST (id);
+             CREATE TABLE fleet_settings_true PARTITION OF fleet_settings FOR VALUES IN (true);
+             CREATE TABLE m (id int NOT NULL, v text, PRIMARY KEY (id)) PARTITION BY LIST (id);
+             CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1);",
+        )
+        .unwrap();
+        const HELP: &str =
+            "match on a key in ON, or allow it with -- typedpg-lint: allow(unbounded_write)";
+        for (sql, message) in [
+            (
+                "MERGE INTO users USING src ON true WHEN MATCHED THEN UPDATE SET name = src.v",
+                "MERGE ON true changes every row of users",
+            ),
+            (
+                "MERGE INTO users USING src ON true WHEN MATCHED THEN DELETE",
+                "MERGE ON true removes every row of users",
+            ),
+            (
+                // The rows the conditional clause lets through reach the
+                // unconditional one: every row is still written.
+                "MERGE INTO users USING src ON true \
+                 WHEN MATCHED AND src.v IS NULL THEN DELETE \
+                 WHEN MATCHED THEN UPDATE SET name = src.v",
+                "MERGE ON true changes or removes every row of users",
+            ),
+            (
+                "MERGE INTO users USING src ON true \
+                 WHEN MATCHED AND src.v IS NULL THEN UPDATE SET name = 'none' \
+                 WHEN MATCHED THEN UPDATE SET name = src.v",
+                "MERGE ON true changes every row of users",
+            ),
+            (
+                // WHEN NOT MATCHED clauses, of either kind, don't count.
+                "MERGE INTO users USING src ON TRUE \
+                 WHEN MATCHED THEN UPDATE SET name = src.v \
+                 WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
+                "MERGE ON true changes every row of users",
+            ),
+            (
+                "MERGE INTO users USING src ON true \
+                 WHEN MATCHED THEN DELETE \
+                 WHEN NOT MATCHED BY SOURCE THEN DELETE",
+                "MERGE ON true removes every row of users",
+            ),
+            (
+                // The "settings" MERGE: one source row, from a parameter.
+                "MERGE INTO users USING (SELECT $1::text AS v) s ON true \
+                 WHEN MATCHED THEN UPDATE SET name = s.v",
+                "MERGE ON true changes every row of users",
+            ),
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+            assert_eq!(&sql[findings[0].span.clone()], "MERGE INTO users", "{sql}");
+            assert_eq!(findings[0].message, message, "{sql}");
+            assert_eq!(findings[0].help.as_deref(), Some(HELP), "{sql}");
+        }
+        for sql in [
+            "MERGE INTO users USING src ON users.id = src.id WHEN MATCHED THEN UPDATE SET name = src.v",
+            // Only the literal true: a condition always true is
+            // constant_condition's.
+            "MERGE INTO users USING src ON 1 = 1 WHEN MATCHED THEN UPDATE SET name = src.v",
+            "MERGE INTO users USING src ON true WHEN MATCHED AND src.v IS NOT NULL THEN UPDATE SET name = src.v",
+            "MERGE INTO users USING src ON true WHEN MATCHED THEN DO NOTHING",
+            // A conditional DO NOTHING keeps the rows it takes.
+            "MERGE INTO users USING src ON true \
+             WHEN MATCHED AND src.v IS NULL THEN DO NOTHING \
+             WHEN MATCHED THEN UPDATE SET name = src.v",
+            "MERGE INTO users USING src ON true WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
+            // Out of scope: what it deletes depends on the source being empty.
+            "MERGE INTO users USING src ON true WHEN NOT MATCHED BY SOURCE THEN DELETE",
+            "MERGE INTO flat_settings USING src ON true WHEN MATCHED THEN UPDATE SET max_nodes = 3",
+            "MERGE INTO fleet_settings USING src ON true WHEN MATCHED THEN UPDATE SET max_nodes = 3",
+            "MERGE INTO ONLY m USING src ON true WHEN MATCHED THEN UPDATE SET v = src.v",
+            "-- typedpg-lint: allow(unbounded_write)\n\
+             MERGE INTO users USING src ON true WHEN MATCHED THEN DELETE",
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
+        }
+        // The UPDATE without WHERE next to them still is.
+        let findings = lint_rule(&db, "UPDATE users SET name = 'z'", RULE);
+        assert_eq!(findings.len(), 1, "{findings:?}");
     }
 }

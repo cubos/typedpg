@@ -1,6 +1,7 @@
 # `unbounded_write`
 
-An `UPDATE` or `DELETE` without a `WHERE` clause.
+An `UPDATE` or `DELETE` without a `WHERE` clause, or a `MERGE … ON true`
+that writes every matched row.
 
 | Category | Level | Applies to | Fix |
 |---|---|---|---|
@@ -44,6 +45,15 @@ Any `UPDATE` or `DELETE` without `WHERE`, including one inside a CTE, on a
 table that may hold more than one row. Only the presence of `WHERE` is
 checked, not what it says.
 
+A `MERGE` with the literal `ON true` whose `WHEN MATCHED` clauses
+write every row they get: they end with an `UPDATE` or `DELETE` without an
+`AND` condition, and no conditional clause before it is `DO NOTHING` (PG
+runs, for each row, the first clause whose condition holds). Each source
+row matches every target row (`MERGE ON true changes every row of users`).
+With one source row — a "settings" `MERGE` fed by a parameter — it writes
+the whole table silently; with several, PostgreSQL fails at run time. Its
+`WHEN NOT MATCHED [BY SOURCE]` clauses are not read.
+
 ## Not reported
 
 - Any `WHERE`, including `WHERE CURRENT OF`, `DELETE … USING … WHERE …`, and
@@ -58,7 +68,10 @@ checked, not what it says.
 - `UPDATE ONLY` / `DELETE FROM ONLY` a partitioned table: its parent has no
   rows of its own, so the statement writes none. `ONLY` a plain inheritance
   parent is still reported.
-- `TRUNCATE`, `MERGE`, `INSERT … ON CONFLICT DO UPDATE`.
+- A `MERGE` matching on anything but `ON true`, or whose `WHEN MATCHED`
+  clauses may leave a row alone (all of them conditional, or a `DO
+  NOTHING`); the same exceptions as `UPDATE` for its target.
+- `TRUNCATE`, `INSERT … ON CONFLICT DO UPDATE`.
 - Migrations.
 
 ## Configuration
