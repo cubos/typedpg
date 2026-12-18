@@ -98,10 +98,15 @@ fn input_text(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<Strin
 }
 
 /// strtoul(s, &end, 0) over the whole text, blanks around it allowed: `0x`
-/// is hexadecimal, a leading `0` octal, anything else decimal. `None` for a
-/// sign (strtoul's negation wraps) or anything the analyzer doesn't read.
+/// is hexadecimal, a leading `0` octal, anything else decimal; a sign is
+/// read, a negative value wrapping around as strtoul's does. `None` for
+/// anything else.
 fn strtoul_base0(s: &str) -> Option<u64> {
     let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(t) => (true, t),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
     let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         (h, 16)
     } else if t.len() > 1 && t.starts_with('0') {
@@ -112,7 +117,12 @@ fn strtoul_base0(s: &str) -> Option<u64> {
     if digits.is_empty() || !digits.bytes().all(|c| (c as char).is_digit(radix)) {
         return None;
     }
-    u64::from_str_radix(digits, radix).ok()
+    let value = u64::from_str_radix(digits, radix).ok()?;
+    Some(if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    })
 }
 
 /// An untyped (or key-typed) string literal's text.
@@ -145,7 +155,18 @@ pub(super) fn ordered_value(
         // range).
         Ordered::Oid => {
             let s = input_text(interp, v, key)?;
-            u32::try_from(strtoul_base0(&s)?).ok().map(i128::from)
+            let n = strtoul_base0(&s)?;
+            // uint32in_subr also takes a negative int32, sign-extended by
+            // strtoul (`-1` is 4294967295).
+            u32::try_from(n)
+                .ok()
+                .or_else(|| {
+                    i32::try_from(n as i64)
+                        .ok()
+                        .filter(|&i| i < 0)
+                        .map(|i| i as u32)
+                })
+                .map(i128::from)
         }
         // xid8in: an unsigned 64-bit number, strtou64 in base 0.
         Ordered::Xid8 => {
@@ -323,7 +344,9 @@ mod tests {
         assert_eq!(strtoul_base0("0x10"), Some(16));
         assert_eq!(strtoul_base0("0"), Some(0));
         assert_eq!(strtoul_base0("08"), None);
-        assert_eq!(strtoul_base0("-1"), None);
+        assert_eq!(strtoul_base0("-1"), Some(u64::MAX));
+        assert_eq!(strtoul_base0("+5"), Some(5));
+        assert_eq!(strtoul_base0("- 1"), None);
         assert_eq!(strtoul_base0("0x"), None);
     }
 
