@@ -1976,6 +1976,8 @@ fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
         ("unc05_eq_num", "n numeric := 1.50", "n = 1.5"),
         ("unc05_eq_bool", "b bool := true", "b = 'yes'"),
         ("unc05_distinct", "i int := 1", "i IS DISTINCT FROM '01'"),
+        ("unc05_eq_sign", "i int := 1", "i = '+1'"),
+        ("unc05_eq_space", "i int := 1", "i = ' 1'"),
         // Ordered as text (or `name`), not as integers: '9' < '10' is
         // false, and PG keeps the table.
         ("unc05_lt_varchar", "v varchar(5) := '9'", "v < '10'"),
@@ -2008,10 +2010,15 @@ fn comparisons_without_coercion_stay_decided() {
          CREATE TABLE unc05_text (a int);
          CREATE TABLE unc05_textne (a int);
          CREATE TABLE unc05_varchar (a int);
+         CREATE TABLE unc05_same_lit (a int);
+         CREATE TABLE unc05_other_lit (a int);
          CREATE TABLE unc05_lt (a int);
          CREATE TABLE unc05_lt_lit (a int);
          DO $$ DECLARE i int := 1; t text := 'a'; v varchar(5) := 'a'; n int := 9; BEGIN
            IF v = 'b' THEN EXECUTE 'DROP TABLE unc05_varchar'; END IF;
+           -- A string literal of the integer's own form: '1' is 1, '2' is 2.
+           IF i = '1' THEN EXECUTE 'DROP TABLE unc05_same_lit'; END IF;
+           IF i = '2' THEN EXECUTE 'DROP TABLE unc05_other_lit'; END IF;
            IF n < 10 THEN EXECUTE 'DROP TABLE unc05_lt'; END IF;
            IF n > '10' THEN EXECUTE 'DROP TABLE unc05_lt_lit'; END IF;
            IF i = 1 THEN EXECUTE 'DROP TABLE unc05_same'; END IF;
@@ -2025,6 +2032,8 @@ fn comparisons_without_coercion_stay_decided() {
     assert!(db.resolve_table(None, "unc05_text").is_some());
     assert!(db.resolve_table(None, "unc05_textne").is_none());
     assert!(db.resolve_table(None, "unc05_varchar").is_some());
+    assert!(db.resolve_table(None, "unc05_same_lit").is_none());
+    assert!(db.resolve_table(None, "unc05_other_lit").is_some());
     assert!(db.resolve_table(None, "unc05_lt").is_none());
     assert!(db.resolve_table(None, "unc05_lt_lit").is_some());
 }
