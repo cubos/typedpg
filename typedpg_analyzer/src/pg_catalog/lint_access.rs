@@ -357,6 +357,17 @@ impl PgCatalog {
         self.index_parents.get(&index).copied()
     }
 
+    /// The foreign key `constraint` was cloned from (`conparentid`): set on
+    /// the clones PostgreSQL makes of a foreign key on each partition of a
+    /// partitioned referencing table and per partition of a partitioned
+    /// referenced table.
+    pub fn lint_foreign_key_parent(
+        &self,
+        constraint: crate::oid::PgConstraintOid,
+    ) -> Option<crate::oid::PgConstraintOid> {
+        self.fk_details.get(&constraint)?.parent
+    }
+
     /// The typed tables (`CREATE TABLE … OF type`) of the composite type
     /// `oid`.
     pub fn lint_typed_tables(&self, oid: PgTypeOid) -> Vec<PgClassOid> {

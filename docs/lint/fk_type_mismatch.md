@@ -41,6 +41,9 @@ ignoring domains (a domain over `bigint` is `bigint`) and type modifiers
 (`varchar(20)` referencing `varchar(10)` is fine). `text` referencing
 `varchar` is reported. The message names the first mismatching pair.
 
+A foreign key is reported once, with its own name: not the copies
+PostgreSQL makes of it per partition of a partitioned table.
+
 The finding is placed on the statement that created the foreign key; a later
 `ALTER COLUMN … TYPE` on either side that makes the types match resolves it.
 When that statement's file can't change any more (unchanged from
