@@ -152,6 +152,18 @@ pub(crate) fn infer_over_relation(
     Some(infer_expr(expr.as_ref(), ctx, &mut params, TypeGoal::NONE))
 }
 
+/// [`infer_over_relation`] as PG transforms and plans the expression of a
+/// partition key, an index or a generated column before checking its
+/// mutability: the errors only evaluating it raises are left out.
+pub(crate) fn infer_unexecuted(
+    interp: &PgCatalog,
+    relid: crate::oid::PgClassOid,
+    expr: Option<&ast::Node>,
+    used: Option<&std::cell::RefCell<Vec<crate::oid::PgProcOid>>>,
+) -> Option<Result<crate::expr::ExprType, crate::error::AnalyzeError>> {
+    crate::resolve::without_execution(|| infer_over_relation(interp, relid, expr, used))
+}
+
 /// The columns of `relid` an expression over its row is strict in: when
 /// the expression is non-NULL, so are they (what a partition key
 /// expression's `IS NOT NULL` proves). Empty when it doesn't analyze.
@@ -247,16 +259,22 @@ pub(crate) fn check_mutability(
     // CheckMutability plans the expression first (`expression_planner`),
     // folding its constants: an error that adds (`40000::int2`) is the
     // statement's.
+    // Nothing is evaluated before it (`current_setting('x')` fails only
+    // when it runs).
     match crate::expr::with_plan_time_checks(|| {
         crate::expr::with_io_functions_recorded(|| {
-            infer_over_relation(interp, relid, expr, Some(&used))
+            infer_unexecuted(interp, relid, expr, Some(&used))
         })
     }) {
         Some(Ok(_)) => {}
-        Some(Err(e)) if matches!(infer_over_relation(interp, relid, expr, None), Some(Ok(_))) => {
+        Some(Err(e)) if matches!(infer_unexecuted(interp, relid, expr, None), Some(Ok(_))) => {
             return Err(DdlError::UnsupportedDdl(e.to_string()));
         }
         _ => return Ok(()),
+    }
+    // contain_mutable_functions: every SQLValueFunction is mutable.
+    if let Some(name) = expr.and_then(sql_value_function) {
+        return Err(loc.error(name));
     }
     for oid in used.into_inner() {
         let Some(proc) = interp.pg_proc.get(&oid) else {
@@ -271,6 +289,31 @@ pub(crate) fn check_mutability(
         }
     }
     Ok(())
+}
+
+/// The first SQL value function (`CURRENT_USER`, `CURRENT_DATE`, …)
+/// `node` evaluates, by the name it is written with: all of them are
+/// stable.
+fn sql_value_function(node: &ast::Node) -> Option<&'static str> {
+    use ast::SqlValueFunctionOp as Op;
+    node.nodes().find_map(|(n, _)| {
+        let typedpg_pg_query::NodeRef::SqlValueFunction(svf) = n else {
+            return None;
+        };
+        Some(match svf.op {
+            Op::SvfopCurrentDate => "current_date",
+            Op::SvfopCurrentTime | Op::SvfopCurrentTimeN => "current_time",
+            Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => "current_timestamp",
+            Op::SvfopLocaltime | Op::SvfopLocaltimeN => "localtime",
+            Op::SvfopLocaltimestamp | Op::SvfopLocaltimestampN => "localtimestamp",
+            Op::SvfopCurrentRole => "current_role",
+            Op::SvfopCurrentUser => "current_user",
+            Op::SvfopUser => "user",
+            Op::SvfopSessionUser => "session_user",
+            Op::SvfopCurrentCatalog => "current_catalog",
+            Op::SvfopCurrentSchema => "current_schema",
+        })
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +471,11 @@ fn walk(
         ast::Node::RowExpr(r) => {
             for a in &r.args {
                 walk(a.as_ref(), loc, snapshot)?;
+            }
+        }
+        ast::Node::SqlValueFunction(_) => {
+            if let Some(name) = sql_value_function(inner) {
+                return Err(loc.error(name));
             }
         }
         // Leaf-like nodes carry no sub-expression — nothing to walk.
