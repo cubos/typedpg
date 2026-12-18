@@ -541,11 +541,11 @@ pub struct PgCatalog {
     pub(crate) statement_sql: Option<String>,
     pub(crate) in_migration: bool,
     /// How migrations are run. `None` (the default): each is sent as one
-    /// bare simple query, as `batch_execute` alone does — what the
-    /// `pg_sanity` mirror does. `Some(use_transaction)`: as the migration
-    /// runner runs them — in a transaction of its own when
-    /// `use_transaction`, unless the file opts out with `-- no-transaction`,
-    /// and otherwise one statement at a time.
+    /// bare simple query, as `batch_execute` alone does.
+    /// `Some(use_transaction)`: as the migration runner runs them — in a
+    /// transaction of its own when `use_transaction`, unless the file opts
+    /// out with `-- no-transaction`, and otherwise one statement at a time.
+    /// The `pg_sanity` mirror sends them the same way.
     pub(crate) migration_runner: Option<bool>,
     /// `ON COMMIT DROP` temporary tables of the current transaction.
     pub(crate) on_commit_drop: Shared<Vec<PgClassOid>>,
@@ -2405,6 +2405,8 @@ impl PgCatalog {
             std::sync::Mutex::new(server)
         });
         let mut guard = mutex.lock().expect("pg_sanity: pg sanity mutex poisoned");
+        // The mirror runs migrations as the analyzer does.
+        guard.migration_runner = self.migration_runner;
         Some(f(&mut guard))
     }
 

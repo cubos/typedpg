@@ -36,7 +36,10 @@
 //!    and timestamp infinities, the empty string.
 //! 7. `not-valid` — only when a table has a `NOT VALID` constraint: in a
 //!    savepoint, those CHECK and NOT NULL constraints are dropped (the
-//!    savepoint's rollback restores them), fresh null/full rows are
+//!    savepoint's rollback restores them), the validated copies their
+//!    partitions and inheritance children held, which the drop takes with
+//!    it, are added back to each (PostgreSQL rejects rows breaking those
+//!    in the real schema), fresh null/full rows are
 //!    seeded with `session_replication_role = replica`, and one row of
 //!    each `NOT VALID` foreign key's child is pointed at a parent key
 //!    that does not exist, so rows breaking the constraints are there to
@@ -296,6 +299,10 @@ struct UnvalidatedParts {
     /// `ALTER TABLE … DROP CONSTRAINT …` for each `NOT VALID` CHECK and
     /// NOT NULL constraint (in the savepoint; rolled back with it).
     drops: Vec<String>,
+    /// `ALTER TABLE … ADD CONSTRAINT …` giving back to each partition or
+    /// inheritance child the validated copy of a dropped constraint it
+    /// held (not local: the drop removes it), outermost first.
+    restores: Vec<String>,
     /// One child row of each `NOT VALID` foreign key pointed at a parent
     /// key that does not exist.
     fk_orphans_not_valid: Vec<String>,
@@ -623,6 +630,50 @@ impl Soundness {
             )
         })
         .collect();
+        // The validated, inherited-only copies of those constraints: a
+        // CHECK merges by name, a NOT NULL by column. Added back to an
+        // outer partition first, recursing into its own; a copy already
+        // there makes the next ADD fail, harmlessly (`try_execute`).
+        let restores = text_rows(
+            tx,
+            "WITH RECURSIVE anc(rel, ancestor, depth) AS ( \
+               SELECT inhrelid, inhparent, 1 FROM pg_catalog.pg_inherits \
+               UNION ALL \
+               SELECT a.rel, i.inhparent, a.depth + 1 FROM anc a \
+               JOIN pg_catalog.pg_inherits i ON i.inhrelid = a.ancestor) \
+             SELECT n.nspname, c.relname, con.conname, \
+                    pg_catalog.pg_get_constraintdef(con.oid) \
+             FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE con.contype IN ('c', 'n') AND con.conenforced AND con.convalidated \
+               AND NOT con.conislocal AND con.coninhcount > 0 \
+               AND EXISTS (SELECT 1 FROM anc a \
+                 JOIN pg_catalog.pg_constraint pc ON pc.conrelid = a.ancestor \
+                 WHERE a.rel = con.conrelid AND pc.contype = con.contype \
+                   AND pc.conenforced AND NOT pc.convalidated \
+                   AND pc.conislocal AND pc.coninhcount = 0 \
+                   AND CASE WHEN con.contype = 'c' THEN pc.conname = con.conname \
+                       ELSE (SELECT attname FROM pg_catalog.pg_attribute \
+                             WHERE attrelid = pc.conrelid AND attnum = pc.conkey[1]) \
+                          = (SELECT attname FROM pg_catalog.pg_attribute \
+                             WHERE attrelid = con.conrelid AND attnum = con.conkey[1]) END) \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg_%' \
+             ORDER BY (SELECT max(depth) FROM anc a WHERE a.rel = con.conrelid), \
+                      n.nspname, c.relname, con.conname",
+            4,
+        )
+        .iter()
+        .map(|r| {
+            format!(
+                "ALTER TABLE {} ADD CONSTRAINT {} {}",
+                qualified(&r[0], &r[1]),
+                quote(&r[2]),
+                r[3]
+            )
+        })
+        .collect();
         // One orphan row per NOT VALID / deferrable foreign key: a child
         // row pointed at a parent key no parent row holds (max + 1 for
         // numbers, dates and timestamps; the greatest text value with a
@@ -751,6 +802,7 @@ impl Soundness {
         .collect();
         let parts = UnvalidatedParts {
             drops,
+            restores,
             fk_orphans_not_valid,
             fk_orphans_deferred,
             duplicates,
@@ -781,6 +833,9 @@ impl Soundness {
             .ok()?;
         for drop in &parts.drops {
             try_execute(&mut sp, drop);
+        }
+        for restore in &parts.restores {
+            try_execute(&mut sp, restore);
         }
         let mut seeded: Vec<(&str, SeedPlan)> = Vec::new();
         for mode in [1, 2] {
