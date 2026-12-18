@@ -3606,7 +3606,13 @@ fn on_conflict_deferrable_check_is_the_partitions() {
          CREATE TABLE v1 (a int NOT NULL, b int, CONSTRAINT v1_uq UNIQUE (a) DEFERRABLE);
          ALTER TABLE v ADD CONSTRAINT v_uq UNIQUE (a);
          ALTER TABLE v ATTACH PARTITION v1 FOR VALUES FROM (0) TO (10);
-         CREATE VIEW vv AS SELECT * FROM v;",
+         CREATE VIEW vv AS SELECT * FROM v;
+         CREATE TABLE w (a int NOT NULL DEFAULT 1, b int) PARTITION BY RANGE (a);
+         CREATE TABLE w1 (a int NOT NULL DEFAULT 1, b int,
+             CONSTRAINT w1_uq UNIQUE (a) DEFERRABLE);
+         ALTER TABLE w ADD CONSTRAINT w_uq UNIQUE (a);
+         ALTER TABLE w ATTACH PARTITION w1 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE w2 PARTITION OF w FOR VALUES FROM (10) TO (20);",
     )
     .unwrap();
     for sql in [
@@ -3619,6 +3625,8 @@ fn on_conflict_deferrable_check_is_the_partitions() {
         // A row may go to q2.
         "INSERT INTO q (a, b) VALUES (1, 1), (11, 1) ON CONFLICT (a) DO NOTHING",
         "INSERT INTO q (a, b) VALUES ($p1, 1) ON CONFLICT (a) DO NOTHING",
+        // The default routes the row to w2, immediate.
+        "INSERT INTO w (a, b) VALUES (11, 1) ON CONFLICT (a) DO NOTHING",
     ] {
         db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
@@ -3636,6 +3644,10 @@ fn on_conflict_deferrable_check_is_the_partitions() {
         // Through an updatable view over the partitioned table.
         "INSERT INTO vv VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 2",
         "INSERT INTO vv VALUES (1, 1) ON CONFLICT DO NOTHING",
+        // The partitions disagree: the column's default routes the row.
+        "INSERT INTO w DEFAULT VALUES ON CONFLICT DO NOTHING",
+        "INSERT INTO w (b) VALUES (1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO w (a, b) VALUES (DEFAULT, 1) ON CONFLICT (a) DO NOTHING",
     ] {
         assert_analyze_err!(
             db.analyze(sql),

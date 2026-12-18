@@ -550,7 +550,10 @@ fn check_deferrable_arbiters(
                     Some(tc) if is_null_value(items[i], tc, None, snapshot) => Known::Null,
                     _ => Known::Value(items[i]),
                 };
-                let value_of = |name: &str| row_value(tgt, items, &known, snapshot, name);
+                let value_of = |name: &str| {
+                    row_value(tgt, items, &known, snapshot, name)
+                        .or_else(|| constant_default(tgt, items, snapshot, name).map(Some))
+                };
                 crate::ddl::tables::partbound::route_row(snapshot, tgt.oid, &value_of)
                     .leaf()
                     .is_some_and(&leaf_raises)
@@ -591,6 +594,37 @@ fn every_unique_index(
         .filter(|i| i.indrelid == table && (i.indisunique || i.indisexclusion))
         .map(|i| i.indexrelid)
         .collect()
+}
+
+/// The constant DEFAULT (a literal, under casts) column `name` of `tgt`
+/// takes in the INSERT row `items` (none for DEFAULT VALUES) that leaves
+/// it out or gives it `DEFAULT` — for routing the row.
+fn constant_default<'a>(
+    tgt: &InsertTarget,
+    items: &[Option<&ast::Node>],
+    snapshot: &'a PgCatalog,
+    name: &str,
+) -> Option<&'a ast::Node> {
+    let c = tgt.attrs.iter().find(|c| c.attname == name)?;
+    if c.attidentity.is_some() || c.attgenerated.is_some() || tgt.discards(c) {
+        return None;
+    }
+    let given =
+        (0..items.len()).find(|&i| target_col_at(tgt, i).is_some_and(|t| t.attname == name));
+    if given.is_some_and(|i| !is_set_to_default(items[i])) {
+        return None;
+    }
+    let Some(crate::ddl::tables::check_inherit::StoredExpr::Written(e)) =
+        snapshot.attr_default_exprs.get(&(c.attrelid, c.attnum))
+    else {
+        return None;
+    };
+    let node = (**e).as_ref()?;
+    let mut inner = node;
+    while let ast::Node::TypeCast(tc) = inner {
+        inner = tc.arg.as_ref()?;
+    }
+    matches!(inner, ast::Node::AConst(k) if !k.isnull).then_some(node)
 }
 
 /// The leaf partitions under `table`, at any depth — `table` itself when
