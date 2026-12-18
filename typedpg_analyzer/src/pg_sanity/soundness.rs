@@ -58,8 +58,18 @@
 //! scratch database and builds INSERTs that respect NOT NULL, defaults,
 //! identity / generated columns, CHECKs (by retrying with filled values)
 //! and foreign keys (by retrying in passes); a table it can't seed is
-//! skipped and reported. Seeding plans are cached per schema generation
-//! (every DDL batch bumps it) and replayed.
+//! skipped and reported. A RANGE or LIST partitioned table is seeded
+//! through its partitions, each with key values its bound takes (a
+//! DEFAULT partition also with the NULL key and one outside the others);
+//! a foreign table is reported as not seedable. Seeding plans are cached
+//! per schema generation (every DDL batch bumps it) and replayed.
+//!
+//! A query that read a relation the seeder left empty (in a scenario that
+//! seeds, the relations from PG's generic plan, views and partitions
+//! expanded) only ran over part of the adversarial data, and one that
+//! failed in every scenario over none of it: both are counted
+//! (`read_unseeded`, `never_executed`), and `PG_SANITY_STRICT_SEED=1`
+//! makes either a divergence naming the query and the relations.
 //!
 //! Parameters bind NULL when the analyzer lets them be NULL, and a sample
 //! value of their type (in text format) otherwise; a query with a NOT NULL
@@ -160,11 +170,53 @@ const BOUNDS_MODE: i32 = 4;
 const MAX_LITERALS: usize = 12;
 
 /// What `typedpg_seed(mode)` did: the INSERTs that succeeded, in order,
-/// and the tables it skipped (`table: reason`).
+/// the tables it skipped (`table: reason`), and the relations those
+/// left empty (the skipped one and its partitions), each with its skip.
 #[derive(Debug, Clone, Default)]
 struct SeedPlan {
     inserts: Vec<String>,
     skips: Vec<String>,
+    unseeded: Vec<(u32, String)>,
+}
+
+impl SeedPlan {
+    /// The plan `typedpg_seed`'s `(kind, detail)` rows describe.
+    fn from_rows(rows: &[postgres::Row]) -> Self {
+        let mut plan = SeedPlan::default();
+        for row in rows {
+            let kind: String = row.get(0);
+            let detail: String = row.get(1);
+            match kind.as_str() {
+                "insert" => plan.inserts.push(detail),
+                // The relations of the skip right before.
+                "unseeded" => {
+                    if let (Ok(oid), Some(skip)) = (detail.parse(), plan.skips.last()) {
+                        plan.unseeded.push((oid, skip.clone()));
+                    }
+                }
+                _ => plan.skips.push(detail),
+            }
+        }
+        plan
+    }
+}
+
+/// The oracle's counters (see the module docs), as
+/// `$TYPEDPG_SOUNDNESS_STATS` gets them, for tests to read in process.
+#[derive(Debug, Clone, Default)]
+pub struct SoundnessStats {
+    /// Queries with a NOT NULL promise that were executed.
+    pub checked: u64,
+    /// Scenario executions that returned rows (or ran to completion).
+    pub executions: u64,
+    /// Checked queries that read a relation the seeder left empty.
+    pub read_unseeded: u64,
+    /// Checked queries that failed in every scenario.
+    pub never_executed: u64,
+    /// Every distinct `table: reason` the seeder skipped.
+    pub seed_skips: Vec<String>,
+    /// Every distinct INSERT the seeder ran.
+    pub seeded: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -185,6 +237,12 @@ struct Stats {
     no_param_sample: u64,
     /// Every distinct `table: reason` the seeder skipped.
     seed_skips: BTreeMap<String, u64>,
+    /// Every distinct INSERT the seeder ran.
+    seeded: std::collections::BTreeSet<String>,
+    /// Checked queries that read a relation the seeder left empty.
+    read_unseeded: u64,
+    /// Checked queries that failed in every scenario.
+    never_executed: u64,
     /// The runtime errors of `exec_errors`, by SQLSTATE.
     exec_error_codes: BTreeMap<String, u64>,
     /// Simplified queries executed next to the one written.
@@ -222,6 +280,13 @@ pub(super) struct Soundness {
     /// for the extra scenarios, built once from the mirror's catalog.
     unvalidated: Option<UnvalidatedParts>,
     stats: Stats,
+    /// `PG_SANITY_STRICT_SEED=1`: a query that read a relation the seeder
+    /// left empty, or never ran, is a divergence.
+    strict_seed: bool,
+    /// The check under way's relations left empty (with their skip), and
+    /// its scenarios' runtime errors.
+    current_unseeded: BTreeMap<u32, String>,
+    current_errors: Vec<String>,
 }
 
 /// The statements the `not-valid` and `deferred` scenarios run in their
@@ -253,6 +318,22 @@ impl Soundness {
             param_texts: HashMap::new(),
             unvalidated: None,
             stats: Stats::default(),
+            strict_seed: std::env::var("PG_SANITY_STRICT_SEED").is_ok_and(|v| v == "1"),
+            current_unseeded: BTreeMap::new(),
+            current_errors: Vec::new(),
+        }
+    }
+
+    /// The counters so far.
+    pub(super) fn stats(&self) -> SoundnessStats {
+        let s = &self.stats;
+        SoundnessStats {
+            checked: s.checked,
+            executions: s.executions,
+            read_unseeded: s.read_unseeded,
+            never_executed: s.never_executed,
+            seed_skips: s.seed_skips.keys().cloned().collect(),
+            seeded: s.seeded.iter().cloned().collect(),
         }
     }
 
@@ -326,7 +407,67 @@ impl Soundness {
             values: &values,
             literals: &literals,
         };
-        self.check_scenarios(&mut tx, ours, &run, &param_refs)
+        self.current_unseeded.clear();
+        self.current_errors.clear();
+        let executions = self.stats.executions;
+        if let Some(divergence) = self.check_scenarios(&mut tx, ours, &run, &param_refs) {
+            return Some(divergence);
+        }
+        self.check_coverage(&mut tx, sql, self.stats.executions - executions)
+    }
+
+    /// Count the check that just ran as `read_unseeded` / `never_executed`
+    /// (see the module docs), a divergence under `PG_SANITY_STRICT_SEED`.
+    fn check_coverage(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        sql: &str,
+        executions: u64,
+    ) -> Option<Divergence> {
+        let read = if self.current_unseeded.is_empty() {
+            Vec::new()
+        } else {
+            read_relations(tx, sql)
+        };
+        let empty: Vec<String> = read
+            .iter()
+            .filter_map(|(oid, name)| {
+                let skip = self.current_unseeded.get(oid)?;
+                Some(format!("{name} (skipped {skip})"))
+            })
+            .collect();
+        let never = executions == 0;
+        if !empty.is_empty() {
+            self.stats.read_unseeded += 1;
+        }
+        if never {
+            self.stats.never_executed += 1;
+        }
+        if !self.strict_seed || (empty.is_empty() && !never) {
+            return None;
+        }
+        let mut message = format!(
+            "pg_sanity: the nullability oracle could not check this query over seeded rows \
+             (PG_SANITY_STRICT_SEED=1).\nSQL:\n---\n{sql}\n---\n"
+        );
+        for e in &empty {
+            message.push_str(&format!("read a relation the seeder left empty: {e}\n"));
+        }
+        if never {
+            message.push_str("executed in no scenario:\n");
+            for e in &self.current_errors {
+                message.push_str(&format!("    {e}\n"));
+            }
+            for (oid, name) in &read {
+                if !self.current_unseeded.contains_key(oid) {
+                    message.push_str(&format!("read: {name}\n"));
+                }
+            }
+        }
+        Some(Divergence {
+            kind: DivergenceKind::UnseededRead,
+            message,
+        })
     }
 
     /// Parameter values: NULL where the analyzer allows it, a sample of the
@@ -390,6 +531,8 @@ impl Soundness {
                 for skip in &plan.skips {
                     *self.stats.seed_skips.entry(skip.clone()).or_default() += 1;
                 }
+                self.stats.seeded.extend(plan.inserts.iter().cloned());
+                self.current_unseeded.extend(plan.unseeded.iter().cloned());
                 *self
                     .stats
                     .seeded_rows
@@ -417,6 +560,8 @@ impl Soundness {
             let rows = match rows {
                 Ok(rows) => rows,
                 Err(e) => {
+                    self.current_errors
+                        .push(format!("{scenario}: {}", super::render_pg_error(&e)));
                     self.stats.exec_errors += 1;
                     let code = e.code().map_or("(no SQLSTATE)", |c| c.code());
                     *self
@@ -728,6 +873,8 @@ impl Soundness {
         {
             Ok(rows) => rows,
             Err(e) => {
+                self.current_errors
+                    .push(format!("{scenario}: {}", super::render_pg_error(&e)));
                 self.stats.exec_errors += 1;
                 let code = e.code().map_or("(no SQLSTATE)", |c| c.code());
                 *self
@@ -921,16 +1068,7 @@ impl Soundness {
             &[&mode, &key.2],
         ) {
             Ok(rows) => {
-                let mut plan = SeedPlan::default();
-                for row in rows {
-                    let kind: String = row.get(0);
-                    let detail: String = row.get(1);
-                    if kind == "insert" {
-                        plan.inserts.push(detail);
-                    } else {
-                        plan.skips.push(detail);
-                    }
-                }
+                let plan = SeedPlan::from_rows(&rows);
                 sp.commit()
                     .unwrap_or_else(|e| panic!("pg_sanity: RELEASE SAVEPOINT failed: {e}"));
                 plan
@@ -941,6 +1079,7 @@ impl Soundness {
                     "(every table): typedpg_seed failed: {}",
                     super::render_pg_error(&e)
                 )],
+                unseeded: Vec::new(),
             },
         };
         self.plans.insert(key, plan.clone());
@@ -1014,6 +1153,8 @@ impl Soundness {
         for (name, n) in [
             ("checked", s.checked),
             ("executions", s.executions),
+            ("read_unseeded", s.read_unseeded),
+            ("never_executed", s.never_executed),
             ("exec_errors", s.exec_errors),
             ("no_promise", s.no_promise),
             ("not_executable", s.not_executable),
@@ -1131,17 +1272,49 @@ fn seed_fresh(sp: &mut Transaction<'_>, mode: i32) -> Option<SeedPlan> {
             &[&mode, &Vec::<String>::new()],
         )
         .ok()?;
-    let mut plan = SeedPlan::default();
-    for row in &rows {
-        let kind: String = row.get(0);
-        let detail: String = row.get(1);
-        if kind == "insert" {
-            plan.inserts.push(detail);
-        } else {
-            plan.skips.push(detail);
-        }
-    }
-    Some(plan)
+    Some(SeedPlan::from_rows(&rows))
+}
+
+/// The relations `sql` reads (OID and name): the scans of PG's generic
+/// plan, views and partitions expanded (a DML statement's target only
+/// where it is scanned). Nothing when it can't be explained.
+fn read_relations(tx: &mut Transaction<'_>, sql: &str) -> Vec<(u32, String)> {
+    let Ok(mut sp) = tx.transaction() else {
+        return Vec::new();
+    };
+    let plan = match sp.simple_query(&format!(
+        "EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) {sql}"
+    )) {
+        Ok(messages) => messages
+            .iter()
+            .filter_map(|m| match m {
+                postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+                _ => None,
+            })
+            .collect::<String>(),
+        Err(_) => return Vec::new(),
+    };
+    sp.query(
+        "SELECT DISTINCT c.oid::pg_catalog.int8,
+                pg_catalog.quote_ident(s.nspname) || '.' || pg_catalog.quote_ident(c.relname)
+         FROM pg_catalog.jsonb_path_query($1::pg_catalog.text::pg_catalog.jsonb, 'lax $.**') AS n(node)
+         JOIN pg_catalog.pg_class c ON c.oid = CASE
+             WHEN pg_catalog.jsonb_typeof(n.node) = 'object'
+                  AND n.node ? 'Relation Name' AND n.node ? 'Schema'
+                  AND n.node ->> 'Node Type' <> 'ModifyTable'
+             THEN pg_catalog.to_regclass(pg_catalog.quote_ident(n.node ->> 'Schema') || '.'
+                                         || pg_catalog.quote_ident(n.node ->> 'Relation Name'))
+         END
+         JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace
+         ORDER BY 2",
+        &[&plan],
+    )
+    .map(|rows| {
+        rows.iter()
+            .filter_map(|r| Some((u32::try_from(r.get::<_, i64>(0)).ok()?, r.get(1))))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Run `sql` in a nested savepoint of `sp`, ignoring failure (the

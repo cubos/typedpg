@@ -88,6 +88,9 @@ mod nullability_soundness;
 mod on_conflict_do_select;
 #[path = "query/params.rs"]
 mod params;
+#[cfg(feature = "pg_sanity")]
+#[path = "query/partition_seeding.rs"]
+mod partition_seeding;
 #[path = "query/query_view.rs"]
 mod query_view;
 #[path = "query/records.rs"]
