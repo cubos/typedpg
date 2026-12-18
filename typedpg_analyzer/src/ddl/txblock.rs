@@ -544,9 +544,38 @@ pub(crate) fn reindex_tablespace(params: &[Option<typedpg_pg_query::ast::Node>])
     })
 }
 
+/// PreventInTransactionBlock: `what` runs only as a top-level statement
+/// outside a transaction block. Inside one — a migration's own
+/// transaction, the implicit block of a multi-statement query, `BEGIN`, or
+/// the body of a PL/pgSQL block with exception handlers, whose internal
+/// subtransaction turns a bare statement's transaction into an implicit
+/// block (BeginInternalSubTransaction) — it "cannot run inside a
+/// transaction block"; elsewhere in a `DO` block's or a routine's body
+/// (`isTopLevel` false) it "cannot be executed from a function or
+/// procedure".
+pub(crate) fn prevent_in_transaction_block(db: &PgCatalog, what: &str) -> Result<(), DdlError> {
+    let context = if db.in_transaction_block || super::do_block::in_subtransaction() {
+        "cannot run inside a transaction block"
+    } else if super::do_block::running_body() {
+        "cannot be executed from a function or procedure"
+    } else {
+        return Ok(());
+    };
+    Err(DdlError::UnsupportedDdl(format!("{what} {context}")))
+}
+
+/// A statement a running body executes that PreventInTransactionBlock
+/// refuses before it does anything (see [`forbidden_in_block`]): its error.
+pub(crate) fn check_in_body(db: &PgCatalog, stmt: &ast::Node) -> Result<(), DdlError> {
+    match forbidden_in_block(db, stmt) {
+        Some(what) => prevent_in_transaction_block(db, what),
+        None => Ok(()),
+    }
+}
+
 /// PreventInTransactionBlock callers. (A REINDEX whose options are invalid
 /// fails on them first, in [`super::maintenance::reindex`].)
-fn forbidden_in_block(db: &PgCatalog, stmt: &ast::Node) -> Option<&'static str> {
+pub(crate) fn forbidden_in_block(db: &PgCatalog, stmt: &ast::Node) -> Option<&'static str> {
     match stmt {
         ast::Node::VacuumStmt(v) if v.is_vacuumcmd => Some("VACUUM"),
         ast::Node::IndexStmt(i) if i.concurrent => Some("CREATE INDEX CONCURRENTLY"),
