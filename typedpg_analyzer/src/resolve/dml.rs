@@ -1663,6 +1663,7 @@ fn row_violation<'a>(
         snapshot,
         statement_target,
         &lands_in,
+        new_value,
     ));
     violations.extend(partition_violation(tgt, items, known, snapshot));
     violations.into_iter().min_by_key(|v| v.order)
@@ -1880,8 +1881,9 @@ fn row_value<'a>(
 /// stored).
 /// A column's value counts only when it is stored as written (see
 /// [`known_literal`]). None when the statement isn't run, or a BEFORE
-/// ROW trigger may change the row — on the table or a partition the row
-/// may be routed to — or a row-level security policy may reject it first,
+/// ROW trigger that fires for the row may change it — on the partition it
+/// is routed to (any, when unknown), enabled, its WHEN not surely false —
+/// or a row-level security policy may reject it first,
 /// or the row's partition is unknown, or (for the check options) ON
 /// CONFLICT may skip the row. (A DO INSTEAD rule or INSTEAD OF trigger
 /// was ruled out by [`row_violation`].)
@@ -1892,11 +1894,17 @@ fn check_violation<'a>(
     snapshot: &PgCatalog,
     statement_target: crate::oid::PgClassOid,
     lands_in: &(crate::oid::PgClassOid, String),
+    new_value: NewValue<'_>,
 ) -> Option<RowViolation> {
     use crate::nonnull::checks::{Knowledge, RelationChecks};
     use crate::nonnull::{Literal, ValPred};
     if !super::executes()
-        || before_row_trigger_rewrites(snapshot, tgt.oid, DmlEvent::Insert)
+        || crate::resolve::written_row::before_row_trigger_fires(
+            snapshot,
+            tgt.oid,
+            DmlEvent::Insert,
+            insert_firing(snapshot, lands_in, new_value),
+        )
         || [tgt.oid, lands_in.0]
             .iter()
             .any(|r| snapshot.may_have_row_security(r))
@@ -2429,6 +2437,25 @@ fn null_default_violation(
 
 use crate::resolve::written_row::NewValue;
 
+/// Which BEFORE ROW triggers fire for an INSERT row landing in `lands_in`
+/// (only a table's, not a partitioned one's, are known to), their WHEN
+/// reading NEW as `new_value` says.
+fn insert_firing<'a>(
+    snapshot: &PgCatalog,
+    lands_in: &(crate::oid::PgClassOid, String),
+    new_value: NewValue<'a>,
+) -> crate::resolve::written_row::Firing<'a> {
+    crate::resolve::written_row::Firing {
+        lands_in: snapshot
+            .pg_class
+            .get(&lands_in.0)
+            .is_some_and(|r| r.relkind == crate::pg_catalog::RelKind::Table)
+            .then_some(lands_in.0),
+        new_value,
+        ..Default::default()
+    }
+}
+
 /// The error storing NULL into target column `c` raises once the row
 /// lands in `lands_in` (see [`null_assignment_error`]): the NOT NULL may
 /// be the partition's own (`PARTITION OF … (b NOT NULL)`), checked there.
@@ -2440,15 +2467,7 @@ pub(super) fn insert_null_error(
     lands_in: &(crate::oid::PgClassOid, String),
     new_value: NewValue<'_>,
 ) -> Option<AnalyzeError> {
-    let firing = crate::resolve::written_row::Firing {
-        lands_in: snapshot
-            .pg_class
-            .get(&lands_in.0)
-            .is_some_and(|r| r.relkind == crate::pg_catalog::RelKind::Table)
-            .then_some(lands_in.0),
-        new_value,
-        ..Default::default()
-    };
+    let firing = insert_firing(snapshot, lands_in, new_value);
     null_assignment_error(c, snapshot, &lands_in.1, "insert", firing).or_else(|| {
         let leaf = snapshot.attribute_by_name(lands_in.0, &c.attname)?;
         // A BEFORE ROW trigger on the target may replace the NULL too.
