@@ -1539,9 +1539,16 @@ impl Run {
                     symbolic::eval(&Live(self, interp), default)
                 }
             };
+            let guarded = self.guarded;
             if let Some(v) = self.variable_mut(varno) {
                 v.set(value);
                 v.record = None;
+                // Computing a DEFAULT the analyzer doesn't know may fail,
+                // inside the handlers' subtransaction.
+                let certain = is_certain(&v.value);
+                if guarded && !certain {
+                    self.may_raise = true;
+                }
             }
         }
         Ok(())

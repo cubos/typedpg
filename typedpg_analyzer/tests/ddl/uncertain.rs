@@ -2161,6 +2161,12 @@ fn a_handler_around_a_body_that_may_fail_on_data_is_uncertain() {
             "DECLARE n int := 0; x int; BEGIN x := 1 / n; END;",
             "division_by_zero",
         ),
+        // The division is a declaration's DEFAULT, run on block entry.
+        (
+            "",
+            "DECLARE n int := 0; x int := 1 / n; BEGIN NULL; END;",
+            "division_by_zero",
+        ),
     ] {
         fails_structurally(
             &[(
