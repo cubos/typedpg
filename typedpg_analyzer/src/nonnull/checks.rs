@@ -818,10 +818,18 @@ fn null_free_array(n: Option<&ast::Node>, trust: &impl Trust) -> Option<String> 
 
 /// The constraint partition `relid`'s bound and its ancestors' put on its
 /// rows (`get_qual_from_partbound`), and — for a partitioned table — what
-/// every one of its partitions' bounds does.
+/// every one of its partitions' bounds does. Nothing when `relid` reads a
+/// foreign table's rows: PG checks a bound on the rows written through
+/// the local table, never on those a foreign server returns (the bound
+/// only prunes), so they may hold any key, NULL included. Not even a row
+/// an INSERT routes there: its key was checked, but a foreign one's
+/// RETURNING is what the server stored (a remote trigger may change it).
 fn partition_clauses(snapshot: &PgCatalog, relid: PgClassOid) -> Vec<Clause> {
     use crate::ddl::tables::partbound::bound_facts;
     let mut out = Vec::new();
+    if reads_foreign_rows(snapshot, relid, 0) {
+        return out;
+    }
     let name = |rel: PgClassOid, attnum: i16| {
         snapshot
             .attributes_of(rel)
@@ -899,6 +907,21 @@ fn below_not_null(snapshot: &PgCatalog, rel: PgClassOid, depth: u32) -> HashSet<
         });
     }
     common.unwrap_or_default()
+}
+
+/// Whether scanning `rel` reads a foreign table's rows: it is one, or one
+/// of its partitions (recursively) is.
+fn reads_foreign_rows(snapshot: &PgCatalog, rel: PgClassOid, depth: u32) -> bool {
+    match snapshot.pg_class.get(&rel).map(|c| c.relkind) {
+        Some(crate::pg_catalog::RelKind::ForeignTable) => true,
+        Some(crate::pg_catalog::RelKind::Partitioned) => {
+            depth > 32
+                || crate::ddl::tables::inherit::children_of(snapshot, rel)
+                    .into_iter()
+                    .any(|c| reads_foreign_rows(snapshot, c, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 /// A `MATCH FULL` foreign key of `relid` over several columns: its
