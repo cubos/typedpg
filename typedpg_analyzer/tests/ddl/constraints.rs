@@ -2696,3 +2696,43 @@ fn foreign_key_collations_must_agree_when_one_is_nondeterministic() {
         ),
     )]);
 }
+
+/// transformFkeyCheckAttrs and transformFkeyGetPrimaryKey skip an invalid
+/// index: an `ALTER TABLE ONLY` key of a partitioned table, until the
+/// partitions' indexes are attached to it.
+#[test]
+fn foreign_key_to_an_invalid_partitioned_key_is_rejected() {
+    let base = "CREATE TABLE p (a int NOT NULL, b int) PARTITION BY RANGE (a);
+                CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+                ALTER TABLE ONLY p ADD CONSTRAINT p_pk PRIMARY KEY (a);";
+    let err = try_apply(&[
+        ("0001.sql", base),
+        ("0002.sql", "CREATE TABLE r (x int REFERENCES p (a));"),
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().starts_with(
+            "there is no unique constraint matching given keys for referenced table \"p\""
+        ),
+        "{err}"
+    );
+    let err = try_apply(&[
+        ("0001.sql", base),
+        ("0002.sql", "CREATE TABLE r (x int REFERENCES p);"),
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("there is no primary key for referenced table \"p\""),
+        "{err}"
+    );
+    let valid = "ALTER TABLE p1 ADD CONSTRAINT p1_pk PRIMARY KEY (a);
+                 ALTER INDEX p_pk ATTACH PARTITION p1_pk;";
+    for fk in [
+        "CREATE TABLE r (x int REFERENCES p (a));",
+        "CREATE TABLE r (x int REFERENCES p);",
+    ] {
+        try_apply(&[("0001.sql", base), ("0002.sql", valid), ("0003.sql", fk)])
+            .unwrap_or_else(|e| panic!("{fk}: {e}"));
+    }
+}
