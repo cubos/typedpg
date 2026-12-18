@@ -19,7 +19,7 @@ pgvector = { version = "0.4", features = ["postgres"] }
 typedpg_core = { path = "../typedpg_core" }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 typedpg_test_support = { path = "../typedpg_test_support" }
 bb8 = "0.9"
 bb8-postgres = "0.9"
