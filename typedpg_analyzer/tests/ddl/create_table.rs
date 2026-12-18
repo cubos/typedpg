@@ -2974,6 +2974,110 @@ fn infinite_interval_partition_bounds_compare() {
 }
 
 #[test]
+fn a_cast_null_in_a_list_bound_is_the_null_partition() {
+    // transformPartitionBoundValue evaluates `NULL::int` to a NULL constant:
+    // PG stores the bound as `FOR VALUES IN (NULL)`, so the partition takes
+    // NULL and the key read through the parent is nullable.
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE TABLE t (a int) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (NULL::int);
+         INSERT INTO t VALUES (NULL);
+         CREATE TABLE s (a text) PARTITION BY LIST (a);
+         CREATE TABLE s1 PARTITION OF s FOR VALUES IN (NULL::text, 'x');",
+    )]);
+    assert_cols(
+        &db.analyze("SELECT a FROM t").unwrap(),
+        vec![cn("a", int4())],
+    );
+    assert_cols(
+        &db.analyze("SELECT a FROM t1").unwrap(),
+        vec![cn("a", int4())],
+    );
+    assert_cols(
+        &db.analyze("SELECT a FROM s1").unwrap(),
+        vec![cn("a", text())],
+    );
+    // It is the NULL partition: another one is an overlap.
+    for (stmt, msg) in [
+        (
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (NULL);",
+            "partition \"t2\" would overlap partition \"t1\"",
+        ),
+        (
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (CAST(NULL AS bigint));",
+            "partition \"t2\" would overlap partition \"t1\"",
+        ),
+        (
+            "CREATE TABLE s2 PARTITION OF s FOR VALUES IN (NULL);",
+            "partition \"s2\" would overlap partition \"s1\"",
+        ),
+    ] {
+        let err = try_apply(&[
+            (
+                "0001.sql",
+                "CREATE TABLE t (a int) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN (NULL::int);
+                 CREATE TABLE s (a text) PARTITION BY LIST (a);
+                 CREATE TABLE s1 PARTITION OF s FOR VALUES IN (NULL::text, 'x');",
+            ),
+            ("0002.sql", stmt),
+        ])
+        .expect_err(stmt);
+        assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
+    }
+    // A cast of NULL is still checked against the key type.
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE t (a int) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (NULL::date);",
+    )])
+    .expect_err("date is not cast to int");
+    assert!(
+        err.to_string()
+            .starts_with("specified value cannot be cast to type integer for column \"a\""),
+        "got: {err}"
+    );
+}
+
+/// Any other constant expression PostgreSQL evaluates to NULL makes the
+/// NULL partition too; the analyzer, which doesn't evaluate it, doesn't take
+/// the key for NOT NULL.
+#[test]
+fn a_list_bound_the_analyzer_does_not_evaluate_may_be_the_null_partition() {
+    for bound in ["NULL::int + 0", "abs(NULL::int)"] {
+        let db = build_db(&[(
+            "0001.sql",
+            &format!(
+                "CREATE TABLE t (a int) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({bound});
+                 INSERT INTO t VALUES (NULL);"
+            ),
+        )]);
+        assert_cols(
+            &db.analyze("SELECT a FROM t").unwrap(),
+            vec![cn("a", int4())],
+        );
+    }
+}
+
+/// A cast NULL in a range bound is a NULL all the same.
+#[test]
+fn a_cast_null_in_a_range_bound_is_rejected() {
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE t (a int) PARTITION BY RANGE (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (NULL::int) TO (10);",
+    )])
+    .expect_err("a NULL range bound");
+    assert!(
+        err.to_string()
+            .starts_with("cannot specify NULL in range bound"),
+        "got: {err}"
+    );
+}
+
+#[test]
 fn partition_bound_overlaps_are_found_for_every_key_type() {
     // check_new_partition_bound compares bounds with the key's btree
     // comparison, whatever the type, after evaluating them: PG 19.0 rejects

@@ -402,7 +402,11 @@ pub(crate) fn same_bound(a: &Bound, b: &Bound) -> bool {
                 && x.iter().all(|v| {
                     y.iter().any(|w| match (v, w) {
                         (Some(v), Some(w)) => datum(v, w),
-                        (None, None) => true,
+                        // An expression the analyzer didn't compute may be
+                        // the NULL PostgreSQL stored.
+                        (None, None)
+                        | (Some(Datum::Opaque), None)
+                        | (None, Some(Datum::Opaque)) => true,
                         _ => false,
                     })
                 })
@@ -648,6 +652,11 @@ fn bound_value(
             err.raw(None).finalize_implicit().to_string(),
         ));
     }
+    // evaluate_expr folds a cast of NULL (`NULL::int`) to a NULL constant:
+    // the bound is NULL, as a bare `NULL` is.
+    if v.is_some_and(is_null_cast) {
+        return Ok(None);
+    }
     let datum = v.as_ref().map_or(Datum::Opaque, |v| {
         normalize(interp, v, key, Reading::migration(interp))
     });
@@ -681,6 +690,19 @@ fn bound_value(
         )));
     }
     Ok(Some(datum))
+}
+
+/// A `NULL` constant under one or more casts (`NULL::int`,
+/// `CAST(NULL AS text)::varchar`): every cast of NULL is NULL.
+fn is_null_cast(v: &ast::Node) -> bool {
+    match v {
+        ast::Node::TypeCast(tc) => match tc.arg.as_ref() {
+            Some(ast::Node::AConst(c)) => c.isnull,
+            Some(inner) => is_null_cast(inner),
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 // Built-in type OIDs beyond `pg_catalog::oid` (fixed by PG's `pg_type.dat`).
@@ -1241,7 +1263,11 @@ pub(crate) fn bound_facts(
         }),
         Bound::List(values) => {
             let key = spec.keys.first()?;
-            let has_null = values.iter().any(Option::is_none);
+            // A value the analyzer didn't compute may be NULL (`NULL::int +
+            // 0`, `abs(NULL::int)`): the key is then not known NOT NULL.
+            let has_null = values
+                .iter()
+                .any(|v| matches!(v, None | Some(Datum::Opaque)));
             let column = key
                 .name
                 .as_ref()
