@@ -1006,6 +1006,54 @@ fn insert_row_routing_uncertain_is_accepted() {
     );
 }
 
+/// A row's key is read in the application session, whose DateStyle and
+/// TimeZone the analyzer can't know: a date written in an order DateStyle
+/// decides, or a timestamptz without a zone, never proves that no
+/// partition takes the row. A spelling every session reads alike still
+/// does.
+#[test]
+fn insert_row_routing_depending_on_the_session_is_accepted() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE d (a date) PARTITION BY LIST (a);
+         CREATE TABLE d1 PARTITION OF d FOR VALUES IN ('2024-01-01');
+         CREATE TABLE tz (a timestamptz) PARTITION BY LIST (a);
+         CREATE TABLE tz1 PARTITION OF tz FOR VALUES IN ('2024-01-01 00:00:00+00');
+         CREATE TABLE ts (a timestamp) PARTITION BY LIST (a);
+         CREATE TABLE ts1 PARTITION OF ts FOR VALUES IN ('2024-01-01 00:00:00');",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO d VALUES ('01/02/2024')",
+        "INSERT INTO d VALUES ('01/01/2024')",
+        "INSERT INTO tz VALUES ('2024-01-01 00:00:00')",
+        "INSERT INTO tz VALUES ('2024-03-01 00:00:00')",
+        // timestamptz -> date and timestamptz -> timestamp read the zone.
+        "INSERT INTO d VALUES ('2024-03-01 00:00:00+00'::timestamptz)",
+        "INSERT INTO ts VALUES ('2024-03-01 00:00:00+00'::timestamptz)",
+        "INSERT INTO tz VALUES (DATE '2024-03-01')",
+        // Rows a partition takes.
+        "INSERT INTO d VALUES ('Jan 1 2024')",
+        "INSERT INTO d VALUES ('2024-01-01 12:00'::timestamp)",
+        "INSERT INTO tz VALUES ('2024-01-01 01:00:00+01')",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "INSERT INTO d VALUES ('2024-01-02')",
+        "INSERT INTO d VALUES ('Jan 2 2024')",
+        "INSERT INTO d VALUES ('2024-01-02 00:00'::timestamp)",
+        "INSERT INTO tz VALUES ('2024-01-01 00:00:00+01')",
+        "INSERT INTO ts VALUES (DATE '2024-01-02')",
+    ] {
+        assert_err_prefix!(
+            db.analyze(sql),
+            AnalyzeError::CheckViolation(_),
+            r#"no partition of relation"#
+        );
+    }
+}
+
 /// A VALUES with ORDER BY, LIMIT / OFFSET or its own WITH is analyzed as
 /// a SELECT (transformInsertStmt's isGeneralSelect), but the rows it
 /// yields are stored all the same: one no partition takes, or storing a

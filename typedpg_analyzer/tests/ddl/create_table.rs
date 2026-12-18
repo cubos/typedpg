@@ -2687,6 +2687,396 @@ fn partition_bound_dates_drop_the_time_of_day() {
     );
 }
 
+/// `stmt` fails after `setup` with an error starting with `msg`.
+#[track_caller]
+fn bound_rejected(setup: &str, stmt: &str, msg: &str) {
+    let err = try_apply(&[("0001.sql", setup), ("0002.sql", stmt)]).expect_err(stmt);
+    assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
+}
+
+/// `stmt` applies after `setup`.
+#[track_caller]
+fn bound_accepted(setup: &str, stmt: &str) {
+    try_apply(&[("0001.sql", setup), ("0002.sql", stmt)])
+        .unwrap_or_else(|e| panic!("{stmt}\n  got: {e}"));
+}
+
+#[test]
+fn partition_bound_casts_with_a_type_modifier_apply_it() {
+    // transformTypeCast reads a literal with typmod -1 and then applies the
+    // cast's modifier with explicit-cast semantics: `varchar(2)` truncates,
+    // `char(3)` pads; a `char(n)` value cast to text loses its trailing
+    // blanks (rtrim1); the key's own modifier comes last. PG 19.0 rejects
+    // each pair below as overlapping.
+    let overlap = |t: &str| format!("partition \"{t}2\" would overlap partition \"{t}1\"");
+    let setup = "CREATE TABLE a (k text) PARTITION BY LIST (k);
+                 CREATE TABLE a1 PARTITION OF a FOR VALUES IN ('abc'::varchar(2));
+                 CREATE TABLE b (k text) PARTITION BY LIST (k);
+                 CREATE TABLE b1 PARTITION OF b FOR VALUES IN ('a'::char(3));
+                 CREATE TABLE c (k char(3)) PARTITION BY LIST (k);
+                 CREATE TABLE c1 PARTITION OF c FOR VALUES IN ('a'::text);
+                 CREATE TABLE d (k interval day) PARTITION BY LIST (k);
+                 CREATE TABLE d1 PARTITION OF d FOR VALUES IN ('1 day 12:00:00');
+                 CREATE TABLE e (k text COLLATE \"C\") PARTITION BY LIST (k);
+                 CREATE TABLE e1 (k text COLLATE \"C\");
+                 ALTER TABLE e ATTACH PARTITION e1 FOR VALUES IN ('a'::char(3));
+                 CREATE TABLE e2 (k text COLLATE \"C\");
+                 CREATE TABLE f (k interval) PARTITION BY LIST (k);
+                 CREATE TABLE f1 PARTITION OF f FOR VALUES IN ('1 day 12:34:56'::interval hour to minute);";
+    for (stmt, t) in [
+        ("CREATE TABLE a2 PARTITION OF a FOR VALUES IN ('ab');", "a"),
+        ("CREATE TABLE b2 PARTITION OF b FOR VALUES IN ('a');", "b"),
+        ("CREATE TABLE c2 PARTITION OF c FOR VALUES IN ('a');", "c"),
+        (
+            "CREATE TABLE d2 PARTITION OF d FOR VALUES IN ('1 day');",
+            "d",
+        ),
+        (
+            "ALTER TABLE e ATTACH PARTITION e2 FOR VALUES IN ('a');",
+            "e",
+        ),
+        (
+            "CREATE TABLE f2 PARTITION OF f FOR VALUES IN ('1 day 12:34');",
+            "f",
+        ),
+    ] {
+        bound_rejected(setup, stmt, &overlap(t));
+    }
+    // What the modifier keeps apart stays apart.
+    for stmt in [
+        "CREATE TABLE a2 PARTITION OF a FOR VALUES IN ('abc');",
+        "CREATE TABLE a2 PARTITION OF a FOR VALUES IN ('abc'::varchar(3));",
+        "CREATE TABLE b2 PARTITION OF b FOR VALUES IN ('a ');",
+        "CREATE TABLE c2 PARTITION OF c FOR VALUES IN ('b'::char(1));",
+        "CREATE TABLE d2 PARTITION OF d FOR VALUES IN ('2 days');",
+        "ALTER TABLE e ATTACH PARTITION e2 FOR VALUES IN ('a '::varchar(2));",
+        "CREATE TABLE f2 PARTITION OF f FOR VALUES IN ('1 day 12:34:56');",
+    ] {
+        bound_accepted(setup, stmt);
+    }
+}
+
+#[test]
+fn partition_bound_dates_are_read_through_casts_and_in_any_style() {
+    // A bound is coerced to the key's date type (timestamp_date,
+    // date_timestamp, timestamptz_timestamp in the migration's TimeZone)
+    // and its text read in the migration's DateStyle: PG 19.0 rejects each.
+    let setup = "CREATE TABLE l (d date) PARTITION BY LIST (d);
+                 CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('2024-01-01');
+                 CREATE TABLE p (d date NOT NULL, v text) PARTITION BY RANGE (d);
+                 CREATE TABLE c1 (d date NOT NULL, v text);
+                 ALTER TABLE p ATTACH PARTITION c1
+                     FOR VALUES FROM ('2024-01-01 12:00'::timestamp) TO ('2024-02-01');
+                 CREATE TABLE c2 (d date NOT NULL, v text);
+                 CREATE TABLE ts (t timestamp) PARTITION BY LIST (t);
+                 CREATE TABLE ts1 PARTITION OF ts FOR VALUES IN ('2024-01-01 00:00:00');
+                 CREATE TABLE tr (t timestamp) PARTITION BY RANGE (t);
+                 CREATE TABLE tr1 PARTITION OF tr
+                     FOR VALUES FROM (DATE '2024-01-01') TO (DATE '2024-02-01');";
+    let overlap = |a: &str, b: &str| format!("partition \"{a}\" would overlap partition \"{b}\"");
+    for (stmt, msg) in [
+        (
+            "CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('2024-01-01 12:00:00'::timestamp);",
+            overlap("l2", "l1"),
+        ),
+        (
+            "CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('Jan 1 2024');",
+            overlap("l2", "l1"),
+        ),
+        (
+            "CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('2024-01-01 20:00-03'::timestamptz);",
+            overlap("l2", "l1"),
+        ),
+        (
+            "ALTER TABLE p ATTACH PARTITION c2 FOR VALUES FROM ('2024-01-15') TO ('2024-03-01');",
+            overlap("c2", "c1"),
+        ),
+        (
+            "CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN ('2024-01-01 00:00:00 +00'::timestamptz);",
+            overlap("ts2", "ts1"),
+        ),
+        (
+            "CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN (DATE '2024-01-01');",
+            overlap("ts2", "ts1"),
+        ),
+        (
+            "CREATE TABLE tr2 PARTITION OF tr FOR VALUES FROM ('2024-01-31 23:59') TO ('2024-03-01');",
+            overlap("tr2", "tr1"),
+        ),
+        (
+            "SET DateStyle = 'SQL, DMY';
+             CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('01/01/2024');",
+            overlap("l2", "l1"),
+        ),
+        (
+            "SET DateStyle = 'ISO, YMD';
+             CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('24/1/1');",
+            overlap("l2", "l1"),
+        ),
+    ] {
+        bound_rejected(setup, stmt, &msg);
+    }
+    for stmt in [
+        "CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('2024-01-02 00:00:00'::timestamp);",
+        "CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('Jan 2 2024');",
+        "ALTER TABLE p ATTACH PARTITION c2 FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');",
+        "CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN ('2024-01-01 12:00'::timestamp);",
+        "CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN ('2024-01-01 00:00:00 +01'::timestamptz);",
+        "CREATE TABLE tr2 PARTITION OF tr FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');",
+        // '02/01/2024' is February 1st under DMY, January 2nd under MDY.
+        "SET DateStyle = 'ISO, DMY';
+         CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('02/01/2024');",
+        "CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('01/02/2024');",
+        // Read in a zone whose offset changed over time: not known here.
+        "SET TIME ZONE 'America/New_York';
+         CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN ('2024-01-01 06:00:00 +00'::timestamptz);",
+    ] {
+        bound_accepted(setup, stmt);
+    }
+}
+
+#[test]
+fn a_timestamptz_bound_without_a_zone_is_read_in_the_migrations_time_zone() {
+    let setup = "CREATE TABLE t (a timestamptz) PARTITION BY LIST (a);";
+    for zone in [
+        "SET TIME ZONE INTERVAL '-05:00' HOUR TO MINUTE;",
+        "SET TIME ZONE -5;",
+        "SET timezone TO 'Etc/GMT+5';",
+    ] {
+        bound_rejected(
+            setup,
+            &format!(
+                "{zone}
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('2024-01-01 00:00:00');
+                 CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('2024-01-01 05:00:00+00');"
+            ),
+            "partition \"t2\" would overlap partition \"t1\"",
+        );
+        bound_accepted(
+            setup,
+            &format!(
+                "{zone}
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('2024-01-01 00:00:00');
+                 CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('2024-01-01 00:00:00+00');"
+            ),
+        );
+    }
+    // A zone with daylight saving time, in the session or in the text, is
+    // not known here: such a value is never taken to overlap another.
+    for stmt in [
+        "SET timezone TO 'America/New_York';
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('2024-01-01 00:00:00');
+         CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('2024-01-01 06:00:00+00');",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('2024-01-01 00:00:00 America/New_York');
+         CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('2024-01-01 06:00:00+00');",
+    ] {
+        bound_accepted(setup, stmt);
+    }
+}
+
+#[test]
+fn numeric_partition_bounds_compare_at_any_size_and_the_keys_precision() {
+    let empty = "empty range bound specified for partition \"t1\"";
+    for (key, bound) in [
+        ("numeric", "FROM (1e18) TO (1e18)"),
+        ("numeric", "FROM (1e18) TO (999999999999999999)"),
+        (
+            "numeric",
+            "FROM (0.0000000000000000001) TO (0.0000000000000000001)",
+        ),
+        (
+            "numeric",
+            "FROM (123456789012345678901234567890) TO (1.2e29)",
+        ),
+        ("numeric(5,2)", "FROM (1.5) TO (1.5)"),
+        ("numeric(5,2)", "FROM (1.501) TO (1.504)"),
+        ("numeric(5,2)", "FROM ('1.499'::numeric(4,3)) TO (1.5)"),
+    ] {
+        bound_rejected(
+            &format!("CREATE TABLE t (a {key}) PARTITION BY RANGE (a);"),
+            &format!("CREATE TABLE t1 PARTITION OF t FOR VALUES {bound};"),
+            empty,
+        );
+    }
+    for (key, bound) in [
+        ("numeric", "FROM (1e18) TO (1000000000000000001)"),
+        (
+            "numeric",
+            "FROM (0.0000000000000000001) TO (0.0000000000000000002)",
+        ),
+        ("numeric(5,2)", "FROM (1.5) TO (1.51)"),
+        ("numeric(5,2)", "FROM (1.504) TO (1.505)"),
+    ] {
+        bound_accepted(
+            &format!("CREATE TABLE t (a {key}) PARTITION BY RANGE (a);"),
+            &format!("CREATE TABLE t1 PARTITION OF t FOR VALUES {bound};"),
+        );
+    }
+}
+
+#[test]
+fn float_partition_bounds_read_hexadecimal_and_float4() {
+    let overlap = "partition \"t2\" would overlap partition \"t1\"";
+    for (key, v1, v2) in [
+        ("float8", "'0x10'", "16"),
+        ("float8", "'0x1.8p1'", "3"),
+        ("float4", "1.5::float4", "1.5"),
+        ("float4", "0.1::float8", "'0.1'"),
+        ("float8", "0.1::float4", "'0.100000001490116119384765625'"),
+    ] {
+        bound_rejected(
+            &format!(
+                "CREATE TABLE t (a {key}) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({v1});"
+            ),
+            &format!("CREATE TABLE t2 PARTITION OF t FOR VALUES IN ({v2});"),
+            overlap,
+        );
+    }
+    for (key, v1, v2) in [("float8", "'0x11'", "16"), ("float8", "0.1::float4", "0.1")] {
+        bound_accepted(
+            &format!(
+                "CREATE TABLE t (a {key}) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({v1});"
+            ),
+            &format!("CREATE TABLE t2 PARTITION OF t FOR VALUES IN ({v2});"),
+        );
+    }
+}
+
+#[test]
+fn infinite_interval_partition_bounds_compare() {
+    bound_rejected(
+        "CREATE TABLE t (a interval) PARTITION BY RANGE (a);",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('infinity') TO ('infinity');",
+        "empty range bound specified for partition \"t1\"",
+    );
+    bound_rejected(
+        "CREATE TABLE t (a interval) PARTITION BY RANGE (a);",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('infinity') TO ('1 day');",
+        "empty range bound specified for partition \"t1\"",
+    );
+    bound_rejected(
+        "CREATE TABLE t (a interval) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('infinity');",
+        "CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('infinity');",
+        "partition \"t2\" would overlap partition \"t1\"",
+    );
+    bound_accepted(
+        "CREATE TABLE t (a interval) PARTITION BY RANGE (a);",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('-infinity') TO ('infinity');",
+    );
+    bound_accepted(
+        "CREATE TABLE t (a interval) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('infinity');",
+        "CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('-infinity');",
+    );
+}
+
+#[test]
+fn a_cast_null_in_a_list_bound_is_the_null_partition() {
+    // transformPartitionBoundValue evaluates `NULL::int` to a NULL constant:
+    // PG stores the bound as `FOR VALUES IN (NULL)`, so the partition takes
+    // NULL and the key read through the parent is nullable.
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE TABLE t (a int) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (NULL::int);
+         INSERT INTO t VALUES (NULL);
+         CREATE TABLE s (a text) PARTITION BY LIST (a);
+         CREATE TABLE s1 PARTITION OF s FOR VALUES IN (NULL::text, 'x');",
+    )]);
+    assert_cols(
+        &db.analyze("SELECT a FROM t").unwrap(),
+        vec![cn("a", int4())],
+    );
+    assert_cols(
+        &db.analyze("SELECT a FROM t1").unwrap(),
+        vec![cn("a", int4())],
+    );
+    assert_cols(
+        &db.analyze("SELECT a FROM s1").unwrap(),
+        vec![cn("a", text())],
+    );
+    // It is the NULL partition: another one is an overlap.
+    for (stmt, msg) in [
+        (
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (NULL);",
+            "partition \"t2\" would overlap partition \"t1\"",
+        ),
+        (
+            "CREATE TABLE t2 PARTITION OF t FOR VALUES IN (CAST(NULL AS bigint));",
+            "partition \"t2\" would overlap partition \"t1\"",
+        ),
+        (
+            "CREATE TABLE s2 PARTITION OF s FOR VALUES IN (NULL);",
+            "partition \"s2\" would overlap partition \"s1\"",
+        ),
+    ] {
+        let err = try_apply(&[
+            (
+                "0001.sql",
+                "CREATE TABLE t (a int) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN (NULL::int);
+                 CREATE TABLE s (a text) PARTITION BY LIST (a);
+                 CREATE TABLE s1 PARTITION OF s FOR VALUES IN (NULL::text, 'x');",
+            ),
+            ("0002.sql", stmt),
+        ])
+        .expect_err(stmt);
+        assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
+    }
+    // A cast of NULL is still checked against the key type.
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE t (a int) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (NULL::date);",
+    )])
+    .expect_err("date is not cast to int");
+    assert!(
+        err.to_string()
+            .starts_with("specified value cannot be cast to type integer for column \"a\""),
+        "got: {err}"
+    );
+}
+
+/// Any other constant expression PostgreSQL evaluates to NULL makes the
+/// NULL partition too; the analyzer, which doesn't evaluate it, doesn't take
+/// the key for NOT NULL.
+#[test]
+fn a_list_bound_the_analyzer_does_not_evaluate_may_be_the_null_partition() {
+    for bound in ["NULL::int + 0", "abs(NULL::int)"] {
+        let db = build_db(&[(
+            "0001.sql",
+            &format!(
+                "CREATE TABLE t (a int) PARTITION BY LIST (a);
+                 CREATE TABLE t1 PARTITION OF t FOR VALUES IN ({bound});
+                 INSERT INTO t VALUES (NULL);"
+            ),
+        )]);
+        assert_cols(
+            &db.analyze("SELECT a FROM t").unwrap(),
+            vec![cn("a", int4())],
+        );
+    }
+}
+
+/// A cast NULL in a range bound is a NULL all the same.
+#[test]
+fn a_cast_null_in_a_range_bound_is_rejected() {
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE t (a int) PARTITION BY RANGE (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (NULL::int) TO (10);",
+    )])
+    .expect_err("a NULL range bound");
+    assert!(
+        err.to_string()
+            .starts_with("cannot specify NULL in range bound"),
+        "got: {err}"
+    );
+}
+
 #[test]
 fn partition_bound_overlaps_are_found_for_every_key_type() {
     // check_new_partition_bound compares bounds with the key's btree
