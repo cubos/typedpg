@@ -90,6 +90,9 @@ pub enum DdlError {
     DuplicateObject(String),
     ExtensionError(String),
     DependencyError(String),
+    /// A NULL where PG requires a value: SQLSTATE 22004
+    /// (`null_value_not_allowed`), as `EXECUTE` of a NULL string raises it.
+    NullValueNotAllowed(String),
     ViewAnalysis {
         view: String,
         source: Box<crate::error::AnalyzeError>,
@@ -181,7 +184,8 @@ impl std::fmt::Display for DdlError {
             | DdlError::TableNotFound(msg)
             | DdlError::DuplicateObject(msg)
             | DdlError::ExtensionError(msg)
-            | DdlError::DependencyError(msg) => write!(f, "{msg}"),
+            | DdlError::DependencyError(msg)
+            | DdlError::NullValueNotAllowed(msg) => write!(f, "{msg}"),
             DdlError::Internal(msg) => write!(f, "internal DDL interpreter error: {msg}"),
             // The statement's message comes first, verbatim; the
             // diagnostic carries the file name.
@@ -193,6 +197,18 @@ impl std::fmt::Display for DdlError {
                 // identifier as supplementary context.
                 write!(f, "{source} (while analyzing view '{view}')")
             }
+        }
+    }
+}
+
+impl DdlError {
+    /// The SQLSTATE PG raises this error with, for the variants that carry
+    /// one.
+    pub fn sqlstate(&self) -> Option<&'static str> {
+        match self {
+            DdlError::NullValueNotAllowed(_) => Some("22004"),
+            DdlError::Migration { source, .. } => source.sqlstate(),
+            _ => None,
         }
     }
 }

@@ -2117,3 +2117,400 @@ fn a_quoted_value_inside_a_literal_the_code_writes_fails_the_migration() {
         ANY_STRUCTURE,
     );
 }
+
+// ─── Decided only when PG would decide the same ───────────────────────────
+//
+// The analyzer coerces no value to a type and case-folds only ASCII: a
+// condition, a value or a catalog read that would depend on either is
+// unknown, and the block is uncertain.
+
+#[test]
+fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
+    // PG coerces '01' to int and 1.5 to numeric: both conditions hold and
+    // drop the table. The analyzer doesn't coerce: it can't tell.
+    for (p, decl, cond) in [
+        ("unc05_eq_int", "i int := 1", "i = '01'"),
+        ("unc05_ne_int", "i int := 1", "i <> '01'"),
+        ("unc05_eq_num", "n numeric := 1.50", "n = 1.5"),
+        ("unc05_eq_bool", "b bool := true", "b = 'yes'"),
+        ("unc05_distinct", "i int := 1", "i IS DISTINCT FROM '01'"),
+        ("unc05_eq_sign", "i int := 1", "i = '+1'"),
+        ("unc05_eq_space", "i int := 1", "i = ' 1'"),
+        ("unc05_lt_space", "i int := 1", "i < ' 2'"),
+        // Typed values of different types: PG has no `int = text`.
+        ("unc05_int_text", "i int := 1; t text := '1'", "i = t"),
+        ("unc05_int_text_ne", "i int := 1; t text := '2'", "i <> t"),
+        (
+            "unc05_int_text_distinct",
+            "i int := 1; t text",
+            "i IS DISTINCT FROM t",
+        ),
+        ("unc05_lt_zero", "i int := 1", "i < '02'"),
+        // Ordered as text (or `name`), not as integers: '9' < '10' is
+        // false, and PG keeps the table.
+        ("unc05_lt_varchar", "v varchar(5) := '9'", "v < '10'"),
+        ("unc05_lt_name", "n name := '9'", "n < '10'"),
+        ("unc05_lt_cast", "x int", "'9'::name < '10'"),
+        ("unc05_lt_concat", "x int", "('' || '9') < '10'"),
+    ] {
+        fails_structurally(
+            &[(
+                "0001.sql",
+                &format!(
+                    "CREATE TABLE {p} (a int);
+                     DO $$ DECLARE {decl}; BEGIN
+                       IF {cond} THEN EXECUTE 'DROP TABLE {p}'; END IF;
+                     END $$;"
+                ),
+            )],
+            "this DO block",
+            ANY_STRUCTURE,
+        );
+    }
+}
+
+#[test]
+fn comparisons_without_coercion_stay_decided() {
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE TABLE unc05_same (a int);
+         CREATE TABLE unc05_other (a int);
+         CREATE TABLE unc05_text (a int);
+         CREATE TABLE unc05_textne (a int);
+         CREATE TABLE unc05_varchar (a int);
+         CREATE TABLE unc05_same_lit (a int);
+         CREATE TABLE unc05_other_lit (a int);
+         CREATE TABLE unc05_lt (a int);
+         CREATE TABLE unc05_lt_lit (a int);
+         DO $$ DECLARE i int := 1; t text := 'a'; v varchar(5) := 'a'; n int := 9; BEGIN
+           IF v = 'b' THEN EXECUTE 'DROP TABLE unc05_varchar'; END IF;
+           -- A string literal of the integer's own form: '1' is 1, '2' is 2.
+           IF i = '1' THEN EXECUTE 'DROP TABLE unc05_same_lit'; END IF;
+           IF i = '2' THEN EXECUTE 'DROP TABLE unc05_other_lit'; END IF;
+           IF n < 10 THEN EXECUTE 'DROP TABLE unc05_lt'; END IF;
+           IF n > '10' THEN EXECUTE 'DROP TABLE unc05_lt_lit'; END IF;
+           IF i = 1 THEN EXECUTE 'DROP TABLE unc05_same'; END IF;
+           IF i = 2 THEN EXECUTE 'DROP TABLE unc05_other'; END IF;
+           IF t = 'b' THEN EXECUTE 'DROP TABLE unc05_text'; END IF;
+           IF t <> 'b' THEN EXECUTE 'DROP TABLE unc05_textne'; END IF;
+         END $$;",
+    )]);
+    assert!(db.resolve_table(None, "unc05_same").is_none());
+    assert!(db.resolve_table(None, "unc05_other").is_some());
+    assert!(db.resolve_table(None, "unc05_text").is_some());
+    assert!(db.resolve_table(None, "unc05_textne").is_none());
+    assert!(db.resolve_table(None, "unc05_varchar").is_some());
+    assert!(db.resolve_table(None, "unc05_same_lit").is_none());
+    assert!(db.resolve_table(None, "unc05_other_lit").is_some());
+    assert!(db.resolve_table(None, "unc05_lt").is_none());
+    assert!(db.resolve_table(None, "unc05_lt_lit").is_some());
+}
+
+#[test]
+fn a_variable_whose_value_would_need_a_coercion_is_unknown() {
+    // PG stores '01' in an int as 1 and creates lz_1: the analyzer can't
+    // tell which table the block creates.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "DO $$ DECLARE i int := '01'; BEGIN
+               EXECUTE format('CREATE TABLE unc05_lz_%s (a int)', i);
+             END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "DO $$ DECLARE i int; BEGIN
+               i := '02';
+               EXECUTE format('CREATE TABLE unc05_lz_%s (a int)', i);
+             END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+    // Text too long for a varchar(n): PG fails (22001), not followed.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "DO $$ DECLARE t varchar(2) := 'unc05_long'; BEGIN
+               EXECUTE 'CREATE TABLE ' || t || ' (a int)';
+             END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+    // A value already in the type's form is held as it is.
+    let db = build_db(&[(
+        "0001.sql",
+        "DO $$ DECLARE i int := 1; BEGIN
+           EXECUTE format('CREATE TABLE unc05_lz_%s (a int)', i);
+         END $$;
+         DO $$ DECLARE t varchar(63) := 'unc05_vc'; BEGIN
+           EXECUTE 'CREATE TABLE ' || t || ' (a int)';
+         END $$;
+         DO $$ DECLARE t name := 'unc05_nm'; BEGIN
+           EXECUTE 'CREATE TABLE ' || t || ' (a int)';
+         END $$;",
+    )]);
+    for sql in [
+        "SELECT a FROM unc05_lz_1",
+        "SELECT a FROM unc05_vc",
+        "SELECT a FROM unc05_nm",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+#[test]
+fn case_mapping_of_non_ascii_text_is_unknown_not_null() {
+    for sql in [
+        r#"CREATE TABLE "unc05_äbc" (a int);
+           DO $$ BEGIN EXECUTE 'DROP TABLE ' || lower('"UNC05_ÄBC"'); END $$;"#,
+        "CREATE TABLE unc05_victim (a int);
+         DO $$ BEGIN
+           IF lower('Ä') IS NULL THEN EXECUTE 'DROP TABLE unc05_victim'; END IF;
+         END $$;",
+    ] {
+        fails_structurally(&[("0001.sql", sql)], "this DO block", ANY_STRUCTURE);
+    }
+    // ASCII text is still followed.
+    let db = build_db(&[(
+        "0001.sql",
+        r#"CREATE TABLE "unc05_abc" (a int);
+           CREATE TABLE unc05_kept (a int);
+           DO $$ BEGIN
+             EXECUTE 'DROP TABLE ' || lower('"UNC05_ABC"');
+             IF lower('A') IS NULL THEN EXECUTE 'DROP TABLE unc05_kept'; END IF;
+           END $$;"#,
+    )]);
+    assert!(db.resolve_table(None, "unc05_abc").is_none());
+    assert!(db.resolve_table(None, "unc05_kept").is_some());
+}
+
+#[test]
+fn execute_of_a_null_string_fails() {
+    for sql in [
+        "DO $$ BEGIN EXECUTE NULL; END $$;",
+        "DO $$ DECLARE s text; BEGIN EXECUTE s; END $$;",
+    ] {
+        let err = try_apply(&[("0001.sql", sql)]).unwrap_err();
+        assert!(
+            matches!(err, DdlError::NullValueNotAllowed(_)),
+            "{sql}: {err:?}"
+        );
+        assert_eq!(err.sqlstate(), Some("22004"));
+        assert!(
+            err.to_string()
+                .starts_with("query string argument of EXECUTE is null"),
+            "{err}"
+        );
+    }
+    // A string that may be NULL: the block is uncertain.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "DO $$ BEGIN
+               EXECUTE CASE WHEN now() IS NULL THEN NULL
+                            ELSE 'CREATE TABLE unc05_maybe_null (a int)' END;
+             END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+}
+
+#[test]
+fn a_handler_around_a_body_that_may_fail_on_data_is_uncertain() {
+    // PG: the INSERT violates the key and the handler creates the table;
+    // 1 / n divides by zero. The analyzer doesn't follow rows or
+    // arithmetic: the handler may run.
+    for (setup, body, condition) in [
+        (
+            "CREATE TABLE unc05_pk (id int PRIMARY KEY); INSERT INTO unc05_pk VALUES (1);",
+            "INSERT INTO unc05_pk VALUES (1);",
+            "unique_violation",
+        ),
+        (
+            "",
+            "DECLARE n int := 0; x int; BEGIN x := 1 / n; END;",
+            "division_by_zero",
+        ),
+        // The division is a declaration's DEFAULT, run on block entry.
+        (
+            "",
+            "DECLARE n int := 0; x int := 1 / n; BEGIN NULL; END;",
+            "division_by_zero",
+        ),
+    ] {
+        fails_structurally(
+            &[(
+                "0001.sql",
+                &format!(
+                    "{setup}
+                     DO $$ BEGIN
+                       BEGIN {body}
+                       EXCEPTION WHEN {condition} THEN
+                         EXECUTE 'CREATE TABLE unc05_handler_ran (a int)';
+                       END;
+                     END $$;"
+                ),
+            )],
+            "this DO block",
+            ANY_STRUCTURE,
+        );
+    }
+    // Neither the body nor the handler changes what typedpg reads.
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE TABLE unc05_rows (id int PRIMARY KEY);
+         DO $$ BEGIN
+           BEGIN INSERT INTO unc05_rows VALUES (1);
+           EXCEPTION WHEN unique_violation THEN RAISE NOTICE 'already there';
+           END;
+         END $$;
+         CREATE TABLE unc05_after (a int);",
+    )]);
+    db.analyze("SELECT id FROM unc05_rows").unwrap();
+    db.analyze("SELECT a FROM unc05_after").unwrap();
+}
+
+#[test]
+fn a_user_relation_shadowing_a_catalog_view_leaves_the_block_uncertain() {
+    let if_missing = |view: &str, column: &str, name: &str, then: &str| {
+        format!(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT FROM {view} WHERE {column} = '{name}') THEN {then} END IF;
+             END $$;"
+        )
+    };
+    // `public` before `pg_catalog`: `pg_roles` is the user's empty table,
+    // and PG runs the CREATE ROLE.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            &format!(
+                "SET search_path = public, pg_catalog;
+                 CREATE ROLE unc05_shadow;
+                 CREATE TABLE pg_roles (rolname text);
+                 {}",
+                if_missing(
+                    "pg_roles",
+                    "rolname",
+                    "unc05_shadow",
+                    "CREATE ROLE unc05_shadow;"
+                )
+            ),
+        )],
+        "this DO block",
+        ROLES,
+    );
+    // A temporary table comes before `pg_catalog` in any path.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            &format!(
+                "CREATE ROLE unc05_shadow_tmp;
+                 CREATE TEMP TABLE pg_roles (rolname text);
+                 {}",
+                if_missing(
+                    "pg_roles",
+                    "rolname",
+                    "unc05_shadow_tmp",
+                    "CREATE ROLE unc05_shadow_tmp;"
+                )
+            ),
+        )],
+        "this DO block",
+        ROLES,
+    );
+    for (view, column, then, what) in [
+        (
+            "pg_authid",
+            "rolname",
+            "CREATE ROLE unc05_shadow_authid;",
+            ROLES,
+        ),
+        (
+            "pg_user",
+            "usename",
+            "CREATE ROLE unc05_shadow_user;",
+            ROLES,
+        ),
+    ] {
+        fails_structurally(
+            &[(
+                "0001.sql",
+                &format!(
+                    "SET search_path = public, pg_catalog;
+                     CREATE TABLE {view} ({column} name);
+                     {}",
+                    if_missing(view, column, "unc05_absent", then)
+                ),
+            )],
+            "this DO block",
+            what,
+        );
+    }
+    for (view, column, columns) in [
+        ("pg_extension", "extname", "extname name"),
+        ("pg_publication", "pubname", "pubname name"),
+        (
+            "pg_publication_tables",
+            "pubname",
+            "pubname name, schemaname name, tablename name",
+        ),
+    ] {
+        fails_structurally(
+            &[(
+                "0001.sql",
+                &format!(
+                    "SET search_path = public, pg_catalog;
+                     CREATE TABLE {view} ({columns});
+                     {}",
+                    if_missing(
+                        view,
+                        column,
+                        "unc05_absent",
+                        "EXECUTE 'CREATE TABLE unc05_shadowed (a int)';"
+                    )
+                ),
+            )],
+            "this DO block",
+            ANY_STRUCTURE,
+        );
+    }
+}
+
+#[test]
+fn role_creation_idioms_stay_decided_exactly() {
+    // The default search path: `pg_roles` is the catalog's.
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE ROLE unc05_present;
+         DO $$ BEGIN
+           IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'unc05_present') THEN
+             CREATE ROLE unc05_present;
+           END IF;
+           IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'unc05_absent_role') THEN
+             CREATE ROLE unc05_absent_role;
+           END IF;
+         END $$;
+         DO $$ BEGIN CREATE ROLE unc05_handled;
+         EXCEPTION WHEN duplicate_object THEN
+           EXECUTE 'CREATE TABLE unc05_dup_first (a int)';
+         END $$;
+         DO $$ BEGIN CREATE ROLE unc05_handled;
+         EXCEPTION WHEN duplicate_object THEN
+           EXECUTE 'CREATE TABLE unc05_dup_second (a int)';
+         END $$;",
+    )]);
+    assert!(db.role_exists("unc05_present"));
+    assert!(db.role_exists("unc05_absent_role"));
+    assert!(db.role_exists("unc05_handled"));
+    // The handler ran only once the role existed.
+    assert!(db.resolve_table(None, "unc05_dup_first").is_none());
+    db.analyze("SELECT a FROM unc05_dup_second").unwrap();
+}
