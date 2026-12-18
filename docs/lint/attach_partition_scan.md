@@ -69,11 +69,33 @@ constraint:
 - A `CHECK` passes on `NULL`, so it doesn't prove `IS NOT NULL`: the key
   needs `NOT NULL`, or the `CHECK` must say `id IS NOT NULL` itself.
 - Implied: `CHECK (id >= 1000 AND id < 2000)`, `CHECK (id BETWEEN 1000 AND
-  1999)`, `CHECK (id IN (1000, 1001))`, a narrower range. Not implied:
-  `CHECK (id > 0)`, a `NOT VALID` check, `CHECK (id::numeric >= 1000 …)`.
-- Comparisons (`<`, `<=`, `=`, `>=`, `>`), `IN`, `= ANY (ARRAY[…])` and
-  `BETWEEN`, combined with `AND` / `OR`, count; anything else proves
+  1999)`, `CHECK (id IN (1000, 1001))`, a narrower range,
+  `CHECK (NOT (id < 1000 OR id >= 2000))`, `CHECK (id::integer >= 1000 AND
+  id::integer < 2000)` on an `integer` column, `CHECK (t.id >= 1000 …)` on
+  table `t`, `CHECK (id >= +1000 AND id < 500 * 4)`. Not implied:
+  `CHECK (id > 0)`, a `NOT VALID` check, `CHECK (id::numeric >= 1000 …)` or
+  `CHECK (id::bigint >= 1000 …)` on an `integer` column, a cast to a domain
+  (`id::d_int`, even where PostgreSQL proves it: a domain without
+  constraints), `CHECK (id >= 1000.0 + 0 …)` on an `integer` column.
+- Comparisons (`<`, `<=`, `=`, `<>`, `>=`, `>`), `IN`, `= ANY (ARRAY[…])`
+  and `BETWEEN`, combined with `AND` / `OR` / `NOT`, count; anything else
+  proves nothing. `NOT` is pushed down as PostgreSQL does (`NOT (id < 1000)`
+  is `id >= 1000`, `NOT (a OR b)` is `NOT a AND NOT b`, `NOT (id IS NULL)` is
+  `id IS NOT NULL`). The column may be cast to its own type (with its own
+  type modifier) and qualified with its table's name. Arithmetic on integer
+  constants (`+1000`, `1000 + 0`, `500 * 4`) counts as the value it
+  computes, under the same type rules as a literal; arithmetic on
+  `numeric` constants (`+1000.0`, `999.5 + 0.5`) is not folded and proves
   nothing.
+- A list of more than 100 values (`IN (…)` or `= ANY (ARRAY[…])`) is proven
+  only by a `CHECK` with the identical list: the same values in the same
+  order, of the key's type, without duplicates or `NULL` — and never for a
+  domain key, a key with a type modifier (`numeric(10,2)`), a `varchar` or
+  `char(n)` key or a non-default collation, where PostgreSQL's two arrays
+  differ and it scans. The bound's own
+  duplicates are dropped and its `NULL` tested apart, as PostgreSQL does, so
+  `FOR VALUES IN (1, 1, 2, …, 101, NULL)` is proven by
+  `CHECK (id IN (1, 2, …, 101))`.
 - Constants of another type are compared between integer types, `date`
   against `timestamp`, and an integer on a `numeric` or `float8` column.
   Not against `timestamptz` (it depends on the time zone), and not a
