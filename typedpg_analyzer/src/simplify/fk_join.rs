@@ -701,7 +701,8 @@ fn left_join_matches_at_most_one(
 /// Whether `child` has a foreign key into `parent` over exactly the
 /// `(child column, parent column)` pairs `wanted` that PG enforces at every
 /// statement: enforced, validated, NOT DEFERRABLE, not temporal — and so is
-/// each clone of it on a partition, on either side.
+/// each clone of it on a partition, on either side. A key `child` holds as
+/// a partition, cloned from its parent's, counts too.
 fn enforced_key(
     catalog: &PgCatalog,
     child: PgClassOid,
@@ -724,14 +725,35 @@ fn enforced_key(
                 .get(&con.oid)
                 .is_some_and(|d| !d.deferrable())
     };
+    // The key itself, or the clone PG keeps of it on a partition of the
+    // referencing table (at any depth): every constraint it was cloned from
+    // references the same table, and is as strict. A clone onto a partition
+    // of the referenced table is not one: the rows of `child` it doesn't
+    // find there point at other partitions, so a join with that partition
+    // loses them.
+    let referencing_side = |con: &crate::pg_catalog::PgConstraint| {
+        let mut seen = vec![con.oid];
+        let mut current = con.oid;
+        while let Some(up) = catalog.fk_details.get(&current).and_then(|d| d.parent) {
+            if seen.contains(&up) {
+                return false;
+            }
+            seen.push(up);
+            let Some(ancestor) = catalog.pg_constraint.get(&up) else {
+                return false;
+            };
+            if ancestor.confrelid != Some(parent) || !strict(ancestor) {
+                return false;
+            }
+            current = up;
+        }
+        catalog.fk_details.contains_key(&current)
+    };
     catalog.pg_constraint.values().any(|con| {
         con.contype == ConType::ForeignKey
             && con.conrelid == child
             && con.confrelid == Some(parent)
-            && catalog
-                .fk_details
-                .get(&con.oid)
-                .is_some_and(|d| d.parent.is_none())
+            && referencing_side(con)
             && strict(con)
             && con.conkey.len() == wanted.len()
             && con

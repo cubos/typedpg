@@ -65,6 +65,8 @@ which values the outer query sees.
   `WHERE id = $id LIMIT 1` (see [`redundant_limit`](redundant_limit.md)).
   For `DISTINCT ON`, the rows before it count: `DISTINCT ON (user_id) …
   WHERE user_id = $u` returns one row, but an arbitrary one of the user's.
+- A query reading `ONLY` a partitioned table (its parent has no rows of
+  its own): `SELECT v FROM ONLY events LIMIT 1`.
 - An `EXISTS` subquery: `EXISTS (SELECT 1 FROM posts WHERE … LIMIT 1)`.
 - Batching in an `UPDATE` / `DELETE`:
   `DELETE FROM posts WHERE id IN (SELECT id FROM posts WHERE … LIMIT 1000)`.

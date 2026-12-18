@@ -8,7 +8,8 @@
 //! for every row (constants, or columns the analysis fixes), a subquery
 //! of `EXISTS` (existence doesn't care which rows), an `IN` / `= ANY` /
 //! `ALL` in the `WHERE` of an `UPDATE` or `DELETE` (the batching idiom), a
-//! `LIMIT 0`, or a locking clause with `SKIP LOCKED` (the queue pattern
+//! `LIMIT 0`, a query reading `ONLY` a partitioned table (no row to pick
+//! from: its parent has no storage), or a locking clause with `SKIP LOCKED` (the queue pattern
 //! wants any unlocked row).
 
 use std::collections::HashSet;
@@ -42,7 +43,7 @@ pub(super) fn findings(ctx: &Ctx<'_>) -> Vec<RawFinding> {
         if constant_target(ctx, select) || invariant_target(ctx, select) {
             continue;
         }
-        if picks_from_at_most_one_row(ctx, select) {
+        if picks_from_at_most_one_row(ctx, select) || reads_no_rows(ctx, select) {
             continue;
         }
         // DISTINCT ON may still pick from several rows when it returns one;
@@ -93,6 +94,31 @@ pub(super) fn picks_from_at_most_one_row(ctx: &Ctx<'_>, select: &SelectStmt) -> 
     let mut rows = select.clone();
     rows.distinct_clause.clear();
     select_at_most_one_row(ctx.catalog, ctx.view, &rows)
+}
+
+/// Whether `select` surely reads no row: a `FROM` item every row of it
+/// comes from — a plain item, a side of an inner join, the preserved side of
+/// an outer one — is `ONLY` a partitioned table, whose parent has no
+/// storage.
+fn reads_no_rows(ctx: &Ctx<'_>, select: &SelectStmt) -> bool {
+    fn empty(ctx: &Ctx<'_>, item: Option<&Node>) -> bool {
+        match item {
+            Some(Node::RangeVar(relation)) => super::only_partitioned(ctx, relation),
+            Some(Node::JoinExpr(join)) => match join.jointype {
+                ast::JoinType::JoinInner => {
+                    empty(ctx, join.larg.as_ref()) || empty(ctx, join.rarg.as_ref())
+                }
+                ast::JoinType::JoinLeft => empty(ctx, join.larg.as_ref()),
+                ast::JoinType::JoinRight => empty(ctx, join.rarg.as_ref()),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    select
+        .from_clause
+        .iter()
+        .any(|item| empty(ctx, item.as_ref()))
 }
 
 /// The selects whose arbitrary row choice doesn't matter: the subquery of
@@ -1352,5 +1378,26 @@ mod tests {
         let db = catalog();
         let sql = "-- typedpg-lint: allow(limit_without_order)\nSELECT id FROM users LIMIT 10";
         assert!(lint(&db, sql).is_empty());
+    }
+
+    /// `ONLY` a partitioned table reads its parent, which has no rows: no
+    /// choice to make. Without `ONLY` it reads every partition.
+    #[test]
+    fn only_a_partitioned_parent_has_no_rows_to_pick() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE TABLE m (id int NOT NULL, v text, PRIMARY KEY (id)) PARTITION BY LIST (id);
+             CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1);
+             CREATE TABLE m2 PARTITION OF m FOR VALUES IN (2);
+             CREATE TABLE m3 PARTITION OF m FOR VALUES IN (3, 4);",
+        )
+        .unwrap();
+        let findings = lint(&db, "SELECT v FROM ONLY m LIMIT 1");
+        assert!(findings.is_empty(), "{findings:?}");
+        for sql in ["SELECT v FROM m LIMIT 1", "SELECT v FROM ONLY m3 LIMIT 1"] {
+            let findings = lint(&db, sql);
+            assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+            assert_eq!(findings[0].rule, Rule::LimitWithoutOrder, "{sql}");
+        }
     }
 }

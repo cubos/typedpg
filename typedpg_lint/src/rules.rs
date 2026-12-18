@@ -910,6 +910,21 @@ pub(super) fn relation_end(ctx: &Ctx<'_>, relation: &RangeVar) -> Option<usize> 
     Some(first.end)
 }
 
+/// Whether `relation` is `ONLY` a partitioned table, as the analyzer
+/// resolved it: its parent has no storage, so the reference reads and
+/// writes no row at all.
+pub(super) fn only_partitioned(ctx: &Ctx<'_>, relation: &RangeVar) -> bool {
+    !relation.inh
+        && matches!(
+            ctx.view.relation_of(relation),
+            Some(typedpg_analyzer::RelationRef::Relation(oid))
+                if ctx
+                    .catalog
+                    .class_row(oid)
+                    .is_some_and(|class| class.relkind == typedpg_analyzer::RelKind::Partitioned)
+        )
+}
+
 /// The table as the message names it, as SQL writes it: `users`,
 /// `public.users`, `"My Users"`.
 pub(crate) fn table_name(relation: &RangeVar) -> String {
