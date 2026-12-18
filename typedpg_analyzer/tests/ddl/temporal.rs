@@ -211,6 +211,95 @@ fn period_foreign_keys_reference_temporal_keys() {
     }
 }
 
+/// The non-PERIOD columns of a temporal key compare through btree_gist's
+/// opclass of the referenced type: a referencing column implicitly cast to
+/// it is accepted (there are no cross-type GiST members), on CREATE as on
+/// ALTER COLUMN TYPE; the PERIOD column needs the same range type.
+#[test]
+fn temporal_foreign_keys_accept_implicitly_cast_key_columns() {
+    let parent = |pk: &str| {
+        format!(
+            "CREATE EXTENSION IF NOT EXISTS btree_gist;
+             CREATE TABLE tp (id {pk}, valid_at tstzrange, UNIQUE (id, valid_at WITHOUT OVERLAPS));"
+        )
+    };
+    let child = |fk: &str, period: &str| {
+        format!(
+            "CREATE TABLE tf (p_id {fk}, valid_at {period},
+                FOREIGN KEY (p_id, PERIOD valid_at) REFERENCES tp (id, PERIOD valid_at));"
+        )
+    };
+    for (fk, pk) in [
+        ("int4", "int8"),
+        ("int2", "int8"),
+        ("timestamp", "timestamptz"),
+        ("date", "timestamptz"),
+        ("float4", "float8"),
+        ("int4", "float8"),
+    ] {
+        build_db(&[
+            ("0001.sql", &parent(pk)),
+            ("0002.sql", &child(fk, "tstzrange")),
+        ]);
+        // ALTER COLUMN TYPE of an existing key column.
+        build_db(&[
+            ("0001.sql", &parent(pk)),
+            ("0002.sql", &child(pk, "tstzrange")),
+            (
+                "0003.sql",
+                &format!("ALTER TABLE tf ALTER COLUMN p_id TYPE {fk};"),
+            ),
+        ]);
+    }
+    build_db(&[
+        ("0001.sql", &parent("int8")),
+        (
+            "0002.sql",
+            &format!("CREATE DOMAIN tsd AS tstzrange; {}", child("int8", "tsd")),
+        ),
+    ]);
+    let incompatible = |columns: (&str, &str), fk: &str, pk: &str| {
+        format!(
+            "foreign key constraint \"tf_p_id_valid_at_fkey\" cannot be implemented (Key \
+             columns \"{}\" of the referencing table and \"{}\" of the referenced table are \
+             of incompatible types: {fk} and {pk}.)",
+            columns.0, columns.1
+        )
+    };
+    for (fk, pk, fk_shown, pk_shown) in [
+        ("int8", "int4", "bigint", "integer"),
+        (
+            "timestamptz",
+            "timestamp",
+            "timestamp with time zone",
+            "timestamp without time zone",
+        ),
+        ("text", "int8", "text", "bigint"),
+    ] {
+        assert_err(
+            &parent(pk),
+            &child(fk, "tstzrange"),
+            &incompatible(("p_id", "id"), fk_shown, pk_shown),
+        );
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(&parent(pk)).unwrap();
+        db.apply_sql(&child(pk, "tstzrange")).unwrap();
+        let msg = db
+            .apply_sql(&format!("ALTER TABLE tf ALTER COLUMN p_id TYPE {fk};"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.starts_with(&incompatible(("p_id", "id"), fk_shown, pk_shown)),
+            "{fk} -> {pk}: {msg}"
+        );
+    }
+    assert_err(
+        &parent("int8"),
+        &child("int4", "tsrange"),
+        &incompatible(("valid_at", "valid_at"), "tsrange", "tstzrange"),
+    );
+}
+
 #[test]
 fn on_conflict_does_not_infer_a_temporal_key() {
     // infer_arbiter_indexes: a WITHOUT OVERLAPS key is an exclusion
