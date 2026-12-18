@@ -72,6 +72,12 @@ and the partitions of a partitioned table are checked the same way: a
 partitioned table whose partitions each have such a check is not
 reported.
 
+A plain `ADD PRIMARY KEY` on an inheritance parent (unless `ONLY`), and
+`ALTER CONSTRAINT … INHERIT` on a `NO INHERIT` not-null constraint, make the
+column `NOT NULL` on every inheriting table: one finding per command names
+each child or grandchild that is scanned, those whose column is not already
+`NOT NULL` or proven by such a check. Prepare the `NOT NULL` on them first.
+
 The help names every column of the statement that needs the check.
 
 ## Not reported
