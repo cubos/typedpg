@@ -3200,6 +3200,11 @@ fn oid_and_xid8_bounds_read_octal_and_hexadecimal() {
         ("oid", "'0x10'", "'16'"),
         ("xid8", "'0x10'", "'16'"),
         ("xid8", "' 010'", "'8'"),
+        // A sign is read too, a negative value wrapping around.
+        ("oid", "'-1'", "'4294967295'"),
+        ("oid", "'+5'", "5"),
+        ("xid8", "'-1'", "'18446744073709551615'"),
+        ("xid8", "'+5'", "'5'"),
     ] {
         let err = try_apply(&[(
             "0001.sql",
