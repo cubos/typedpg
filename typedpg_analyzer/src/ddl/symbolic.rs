@@ -1293,7 +1293,24 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
             // implemented): the same text is the same value; different
             // texts are different values when both are integers in
             // canonical form, or both are text.
+            // Sides PG compares without a coercion the analyzer would have
+            // to follow: two texts, two integers, or a string literal
+            // facing a value (it takes that value's type). Two typed
+            // values of different or unknown types (`int = text` has no
+            // operator) are not decided.
+            let comparable = matches!(
+                kinds,
+                (
+                    Operand::Text | Operand::String,
+                    Operand::Text | Operand::String
+                ) | (Operand::Integer, Operand::Integer | Operand::String)
+                    | (Operand::String, Operand::Integer | Operand::Other)
+                    | (Operand::Other, Operand::String)
+            );
             let equal = |l: &str, r: &str| -> Option<bool> {
+                if !comparable {
+                    return None;
+                }
                 let canonical = |t: &str| {
                     !t.is_empty()
                         && t.bytes().all(|b| b.is_ascii_digit())
@@ -1308,6 +1325,9 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
                 }
             };
             let distinct = || -> Option<bool> {
+                if !comparable {
+                    return None;
+                }
                 match (left, right) {
                     (Some(l), Some(r)) => equal(l, r).map(|eq| !eq),
                     _ => Some(left != right),
