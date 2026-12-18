@@ -792,3 +792,39 @@ fn merge_checks_neither_update_of_nor_when() {
         "p",
     );
 }
+
+#[test]
+fn a_before_row_trigger_that_does_not_fire_changes_no_checked_value() {
+    // The CHECK is checked on the row as written when no trigger fires
+    // for it: a WHEN that is false, or a trigger on another partition.
+    let db = db("
+        CREATE FUNCTION one() RETURNS trigger LANGUAGE plpgsql
+            AS $$ BEGIN NEW.v := 1; RETURN NEW; END $$;
+        CREATE TABLE t (v int CHECK (v > 0));
+        CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (false)
+            EXECUTE FUNCTION one();
+        CREATE TABLE cp (id int, v int CHECK (v > 0)) PARTITION BY LIST (id);
+        CREATE TABLE cp1 PARTITION OF cp FOR VALUES IN (1);
+        CREATE TABLE cp2 PARTITION OF cp FOR VALUES IN (2);
+        CREATE TRIGGER tr BEFORE INSERT ON cp1 FOR EACH ROW EXECUTE FUNCTION one();");
+    for (sql, message) in [
+        (
+            "INSERT INTO t VALUES (-1)",
+            "new row for relation \"t\" violates check constraint \"t_v_check\"",
+        ),
+        (
+            "INSERT INTO cp VALUES (2, -1)",
+            "new row for relation \"cp2\" violates check constraint \"cp_v_check\"",
+        ),
+    ] {
+        let err = rejected(&db, sql);
+        assert!(err.starts_with(message), "{sql}: {err}");
+    }
+    // Routed to cp1, whose trigger fires, or to a partition unknown.
+    for sql in [
+        "INSERT INTO cp VALUES (1, -1)",
+        "INSERT INTO cp VALUES ($1, -1)",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
