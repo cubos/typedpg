@@ -8295,6 +8295,83 @@ mod tests {
                 false,
                 false,
             ),
+            // A bound cast to another type is coerced to the key's before
+            // the proof: '2024-01-01 12:00'::timestamp is the date
+            // 2024-01-01, DATE '2024-01-01' the timestamp at its
+            // midnight, 'a'::char(3) the text 'a'.
+            (
+                "d date NOT NULL",
+                "RANGE (d)",
+                "CHECK (d >= DATE '2024-01-01' AND d < DATE '2024-02-01')",
+                "FOR VALUES FROM ('2024-01-01 12:00'::timestamp) TO ('2024-02-01')",
+                false,
+                false,
+            ),
+            (
+                "d date NOT NULL",
+                "RANGE (d)",
+                "CHECK (d >= DATE '2023-12-31' AND d < DATE '2024-02-01')",
+                "FOR VALUES FROM ('2024-01-01 12:00'::timestamp) TO ('2024-02-01')",
+                true,
+                true,
+            ),
+            (
+                "t timestamp NOT NULL",
+                "RANGE (t)",
+                "CHECK (t >= '2024-01-01' AND t < '2024-02-01')",
+                "FOR VALUES FROM (DATE '2024-01-01') TO (DATE '2024-02-01')",
+                false,
+                false,
+            ),
+            (
+                "t timestamp NOT NULL",
+                "RANGE (t)",
+                "CHECK (t >= '2023-12-31 23:59:59' AND t < '2024-02-01')",
+                "FOR VALUES FROM (DATE '2024-01-01') TO (DATE '2024-02-01')",
+                true,
+                true,
+            ),
+            (
+                "s text COLLATE \"C\" NOT NULL",
+                "RANGE (s)",
+                "CHECK (s >= 'A' AND s < 'm')",
+                "FOR VALUES FROM ('a'::char(3)) TO ('m')",
+                true,
+                true,
+            ),
+            // Not 'a  ': the blanks char(3) pads with go with the cast to text.
+            (
+                "s text COLLATE \"C\" NOT NULL",
+                "RANGE (s)",
+                "CHECK (s >= 'a ' AND s < 'm')",
+                "FOR VALUES FROM ('a'::char(3)) TO ('m')",
+                false,
+                false,
+            ),
+            (
+                "s text COLLATE \"C\" NOT NULL",
+                "RANGE (s)",
+                "CHECK (s >= 'a' AND s < 'm')",
+                "FOR VALUES FROM ('a'::char(3)) TO ('m')",
+                false,
+                false,
+            ),
+            (
+                "s text COLLATE \"C\" NOT NULL",
+                "LIST (s)",
+                "CHECK (s = 'ab')",
+                "FOR VALUES IN ('abc'::varchar(2))",
+                false,
+                false,
+            ),
+            (
+                "s text COLLATE \"C\" NOT NULL",
+                "LIST (s)",
+                "CHECK (s = 'abc')",
+                "FOR VALUES IN ('abc'::varchar(2))",
+                true,
+                true,
+            ),
         ] {
             let before = format!("ALTER TABLE measurements_new ADD CONSTRAINT bound {check};");
             let reported = !attach_scans(key, columns, &before, bound).is_empty();
@@ -8371,6 +8448,73 @@ mod tests {
             )
             .len(),
             1
+        );
+    }
+
+    /// A `timestamptz` bound on a `timestamp` key is converted in the
+    /// session's TimeZone: under a zone whose offset changed over time the
+    /// analyzer can't tell, so it never proves the attach skips its scan —
+    /// nor rejects the bound. Read as UTC, 23:30 the day before would be
+    /// proven within the CHECK; in Berlin it is 00:30, past the CHECK's
+    /// lower end, and PostgreSQL 19.0 scans.
+    #[test]
+    fn attach_partition_scan_reports_a_bound_read_in_an_unknown_zone() {
+        let findings = lint(
+            &[
+                (
+                    "001_base.sql",
+                    "CREATE TABLE m (t timestamp NOT NULL) PARTITION BY RANGE (t);
+                     CREATE TABLE m1 (t timestamp NOT NULL,
+                         CHECK (t >= '2024-01-01' AND t < '2024-02-01'));",
+                    MigrationLint::All,
+                ),
+                (
+                    "002_attach.sql",
+                    "SET TIME ZONE 'Europe/Berlin';
+                     ALTER TABLE m ATTACH PARTITION m1
+                         FOR VALUES FROM ('2023-12-31 23:30+00'::timestamptz) TO ('2024-02-01');",
+                    MigrationLint::All,
+                ),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        assert_eq!(
+            only(&findings, Rule::AttachPartitionScan).len(),
+            1,
+            "{findings:?}"
+        );
+    }
+
+    /// A CHECK on a timestamptz key written without a zone, in a migration
+    /// whose zone is unknown, is stored as written; the same text in a
+    /// bound read at UTC−5 is five hours later, and PostgreSQL 19.0 scans.
+    #[test]
+    fn attach_partition_scan_never_proves_by_the_text_of_a_check_read_in_another_zone() {
+        let findings = lint(
+            &[
+                (
+                    "001_base.sql",
+                    "CREATE TABLE m (t timestamptz NOT NULL) PARTITION BY RANGE (t);
+                     CREATE TABLE m1 (t timestamptz NOT NULL,
+                         CHECK (t >= '2024-01-01 00:00' AND t < '2024-02-01 00:00'));",
+                    MigrationLint::All,
+                ),
+                (
+                    "002_attach.sql",
+                    "SET TIME ZONE INTERVAL '-05:00' HOUR TO MINUTE;
+                     ALTER TABLE m ATTACH PARTITION m1
+                         FOR VALUES FROM ('2024-01-01 00:00') TO ('2024-02-01 00:00');",
+                    MigrationLint::All,
+                ),
+            ],
+            true,
+            &LintOptions::default(),
+        );
+        assert_eq!(
+            only(&findings, Rule::AttachPartitionScan).len(),
+            1,
+            "{findings:?}"
         );
     }
 

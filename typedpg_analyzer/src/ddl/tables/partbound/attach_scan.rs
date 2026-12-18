@@ -61,16 +61,20 @@ pub(crate) fn attach_scans(
     };
     // A list's duplicates are dropped from the bound: its texts only line
     // up with the values without them.
-    let raws: Vec<Option<String>> = match &bound {
-        Bound::List(values) if values.len() == spec.listdatums.len() => spec
+    let raws: Vec<Option<String>> = match (&bound, pspec.keys.first()) {
+        (Bound::List(values), Some(key)) if values.len() == spec.listdatums.len() => spec
             .listdatums
             .iter()
-            .map(|v| literal_text(v.as_ref()))
+            .map(|v| bound_text(interp, v.as_ref(), key))
             .collect(),
         _ => Vec::new(),
     };
     let raw_range = |values: &[Option<ast::Node>]| -> Vec<Option<String>> {
-        values.iter().map(|v| literal_text(v.as_ref())).collect()
+        values
+            .iter()
+            .zip(&pspec.keys)
+            .map(|(v, key)| bound_text(interp, v.as_ref(), key))
+            .collect()
     };
     let raws = Raws {
         list: raws,
@@ -794,11 +798,40 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
         typmod: None,
         ..key.clone()
     };
+    // A datetime literal stored as written because the settings it was
+    // read under are unknown (the server's default TimeZone, mostly): once
+    // this migration has set its own, neither its reading nor the same
+    // text in the bound is known to be the CHECK's value.
+    let unsettled = crate::ddl::const_output::depends_on_settings(interp, base)
+        && interp.timezone.get() != crate::tz::TzSetting::Default
+        && matches!(literal.val.as_ref(), Some(ast::AConstValue::String(s))
+            if interp.unsettled_datetime_literals.contains(&s.sval));
+    if unsettled {
+        return Some(Val {
+            datum: Datum::Opaque,
+            raw: None,
+            days: base == oid::DATE,
+        });
+    }
     Some(Val {
-        datum: normalize(interp, v, &unmodified, interp.timezone_utc.get()),
+        datum: normalize(interp, v, &unmodified, super::Reading::migration(interp)),
         raw: Some(raw),
         days: base == oid::DATE,
     })
+}
+
+/// A bound value's literal text, where the key's input function reads it
+/// as written: an untyped literal, or one cast to the key's own type
+/// without a type modifier (a cast to another type, or with a modifier,
+/// may change the value: `'abc'::varchar(2)` is `ab`).
+fn bound_text(interp: &PgCatalog, node: Option<&ast::Node>, key: &PartKey) -> Option<String> {
+    if let Some(ast::Node::TypeCast(tc)) = node {
+        let target = crate::nonnull::cast_target(tc, interp).map(|t| interp.unwrap_domain(t))?;
+        if target != interp.unwrap_domain(key.type_oid) {
+            return None;
+        }
+    }
+    literal_text(node)
 }
 
 /// A literal's text (`'2024-01-01'`, `1000`, `'x'::text`'s `x`), the cast

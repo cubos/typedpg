@@ -14,7 +14,12 @@ use super::*;
 use typedpg_pg_query::ast::{self, PartitionBoundSpec};
 
 mod attach_scan;
+mod float;
+mod numeric;
+mod read;
 pub(crate) use attach_scan::attach_scans;
+pub(crate) use numeric::NumericKey;
+use read::Reading;
 
 /// A partitioned table's strategy and key (`pg_partitioned_table`).
 #[derive(Clone, Debug)]
@@ -220,105 +225,6 @@ pub(crate) enum Datum {
     Text(String),
     /// Anything else: equal to nothing, ordered against nothing.
     Opaque,
-}
-
-/// A `numeric` value in numeric_cmp's order: NaN above +Infinity, and
-/// equal whatever the display scale (`1.0` = `1.00`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NumericKey {
-    NegInfinity,
-    /// `m × 10^-scale`, without trailing zeros; small enough for two to
-    /// be aligned exactly (see [`NumericKey::parse`]).
-    Finite {
-        m: i128,
-        scale: u32,
-    },
-    Infinity,
-    NaN,
-}
-
-impl NumericKey {
-    /// The value of a `numeric` constant's text (`numeric_in`), when the
-    /// analyzer can compare it exactly: up to 18 significant digits and
-    /// 18 decimal places.
-    fn parse(raw: &str) -> Option<NumericKey> {
-        let t = raw.trim_matches(|c: char| c.is_ascii_whitespace());
-        let (negative, unsigned) = match t.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, t.strip_prefix('+').unwrap_or(t)),
-        };
-        match unsigned.to_ascii_lowercase().as_str() {
-            "nan" if unsigned.len() == t.len() => return Some(NumericKey::NaN),
-            "inf" | "infinity" if negative => return Some(NumericKey::NegInfinity),
-            "inf" | "infinity" => return Some(NumericKey::Infinity),
-            _ => {}
-        }
-        let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-            Some((m, e)) => (m, e.parse::<i64>().ok()?),
-            None => (unsigned, 0),
-        };
-        let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        if int_part.is_empty() && frac_part.is_empty() {
-            return None;
-        }
-        let mut m: i128 = 0;
-        for c in int_part.chars().chain(frac_part.chars()) {
-            m = m
-                .checked_mul(10)?
-                .checked_add(i128::from(c.to_digit(10)?))?;
-        }
-        let mut scale = i64::try_from(frac_part.len()).ok()? - exponent;
-        while scale < 0 {
-            m = m.checked_mul(10)?;
-            scale += 1;
-        }
-        while scale > 0 && m % 10 == 0 {
-            m /= 10;
-            scale -= 1;
-        }
-        if m.unsigned_abs() >= 10u128.pow(18) || scale > 18 {
-            return None;
-        }
-        Some(NumericKey::Finite {
-            m: if negative { -m } else { m },
-            scale: u32::try_from(scale).ok()?,
-        })
-    }
-
-    fn of(value: &crate::fold::Value) -> Option<NumericKey> {
-        match value {
-            crate::fold::Value::Int(i, _) => NumericKey::parse(&i.to_string()),
-            crate::fold::Value::Numeric(raw) => NumericKey::parse(raw),
-        }
-    }
-
-    fn rank(self) -> u8 {
-        match self {
-            NumericKey::NegInfinity => 0,
-            NumericKey::Finite { .. } => 1,
-            NumericKey::Infinity => 2,
-            NumericKey::NaN => 3,
-        }
-    }
-}
-
-impl Ord for NumericKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (NumericKey::Finite { m: a, scale: sa }, NumericKey::Finite { m: b, scale: sb }) => {
-                // Both below 10^18 at 18 places at most: aligned, below 10^36.
-                let scale = (*sa).max(*sb);
-                (a * 10i128.pow(scale - sa)).cmp(&(b * 10i128.pow(scale - sb)))
-            }
-            _ => self.rank().cmp(&other.rank()),
-        }
-    }
-}
-
-impl PartialOrd for NumericKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 /// `x` as an unsigned key in float8_cmp's order (see [`Datum::Float`]).
@@ -743,7 +649,7 @@ fn bound_value(
         ));
     }
     let datum = v.as_ref().map_or(Datum::Opaque, |v| {
-        normalize(interp, v, key, interp.timezone_utc.get())
+        normalize(interp, v, key, Reading::migration(interp))
     });
     // The value coerced to a `varchar(n)` / `char(n)` key: too long is an
     // error unless the excess is blanks, which go.
@@ -784,14 +690,14 @@ const UUID: PgTypeOid = PgTypeOid::from_raw(2950);
 /// The comparable form of a bound constant (or of a row's value, read as
 /// the key's type): the value evaluate_expr gives the expression coerced
 /// to the key's type, where the analyzer computes it exactly.
-/// `session_utc`: the session reading the value has TimeZone UTC — the
-/// migration's, creating a bound (`PgCatalog::timezone_utc`); never an
-/// application's, whose zone the analyzer can't know.
+/// `reading`: the settings of the session reading the value — the
+/// migration's, creating a bound; an application's, whose settings the
+/// analyzer can't know, reading a row ([`Reading::UNKNOWN`]).
 fn normalize(
     interp: &PgCatalog,
     v: &typedpg_pg_query::ast::Node,
     part_key: &PartKey,
-    session_utc: bool,
+    reading: Reading,
 ) -> Datum {
     use crate::pg_catalog::oid;
     if !part_key.builtin_order {
@@ -805,32 +711,34 @@ fn normalize(
         oid::BOOL => bool_value(interp, v, key).map(|b| Datum::Int(i128::from(b))),
         // date_in drops the time of day; timestamp(p) rounds the
         // fraction (AdjustTimestampForTypmod); timestamptz_in reads a
-        // value without a zone in the session's TimeZone, known only
-        // while it is UTC (`session_utc`). What
-        // `now` / `today` read depends on when the migration runs: never
-        // known.
-        oid::DATE => key_literal(interp, v, key)
-            .and_then(|s| crate::datetime_input::datetime_value(s, None, false))
-            .map(Datum::Int),
-        oid::TIMESTAMP | oid::TIMESTAMPTZ => key_literal(interp, v, key)
-            .and_then(|s| {
-                crate::datetime_input::datetime_value(s, Some(key == oid::TIMESTAMPTZ), session_utc)
+        // value without a zone in the session's TimeZone, and DateStyle
+        // orders a date's numeric fields: known for the migration's
+        // session, never for an application's. A cast between the date
+        // types converts (through the TimeZone, to or from timestamptz).
+        // What `now` / `today` read depends on when it runs: never known.
+        oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ => {
+            date_value(interp, v, key, reading).map(|t| {
+                Datum::Int(read::round_to(
+                    read::DateKind::of(key).unwrap_or(read::DateKind::Date),
+                    t,
+                    part_key.typmod,
+                ))
             })
-            .map(|t| match part_key.typmod {
-                Some(p) => crate::datetime_input::round_timestamp(t, p),
-                None => t,
-            })
-            .map(Datum::Int),
-        // interval_cmp_value: a month is 30 days, a day 24 hours. A typmod
-        // truncates the value (AdjustIntervalForTypmod).
-        INTERVAL if part_key.typmod.is_none() => key_literal(interp, v, key)
-            .and_then(crate::datetime_input::finite_interval)
-            .map(|(months, days, time)| {
-                Datum::Int(
-                    i128::from(time)
-                        + (i128::from(months) * 30 + i128::from(days)) * 86_400_000_000,
-                )
-            }),
+        }
+        // interval_cmp_value: a month is 30 days, a day 24 hours —
+        // ±infinity being the extreme fields, it orders past every finite
+        // value. A typmod truncates the value (AdjustIntervalForTypmod).
+        INTERVAL => read::interval_const(interp, v, part_key.typmod, reading).map(|value| {
+            use crate::datetime_input::IntervalValue;
+            let (months, days, time) = match value {
+                IntervalValue::Finite(m, d, t) => (m, d, t),
+                IntervalValue::Infinity => (i32::MAX, i32::MAX, i64::MAX),
+                IntervalValue::NegInfinity => (i32::MIN, i32::MIN, i64::MIN),
+            };
+            Datum::Int(
+                i128::from(time) + (i128::from(months) * 30 + i128::from(days)) * 86_400_000_000,
+            )
+        }),
         UUID => key_literal(interp, v, key)
             .and_then(uuid_value)
             .map(Datum::Int),
@@ -892,50 +800,122 @@ fn integer_value(interp: &PgCatalog, v: &ast::Node) -> Option<i128> {
     }
 }
 
-/// A `numeric` key's value, under the key's type modifier.
-fn numeric_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<NumericKey> {
-    let value = match v {
-        ast::Node::AConst(c) if matches!(c.val, Some(ast::AConstValue::String(_))) => {
-            let Some(ast::AConstValue::String(s)) = &c.val else {
-                return None;
-            };
-            crate::literal_input::validate_numeric(&s.sval).ok()?;
-            crate::fold::Value::Numeric(s.sval.clone())
-        }
-        _ => crate::fold::fold(Some(v), interp)?.ok()?,
-    };
-    let value = crate::fold::convert(&value, key.type_oid, key.typmod, interp)?.ok()?;
-    NumericKey::of(&value)
+/// A date-type key's value (days, or microseconds — UTC for
+/// `timestamptz`): an untyped literal read as the key's type, or a
+/// constant of a date type ([`read::date_const`]) converted to it.
+fn date_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid, reading: Reading) -> Option<i128> {
+    let kind = read::DateKind::of(key)?;
+    if let ast::Node::AConst(c) = v
+        && !c.isnull
+        && let Some(ast::AConstValue::String(s)) = &c.val
+    {
+        return read::date_literal(&s.sval, kind, reading);
+    }
+    let (from, value) = read::date_const(interp, v, reading)?;
+    read::convert_date(from, kind, value, reading)
 }
 
-/// A `float4` / `float8` key's value: an untyped literal read by float4in /
-/// float8in, or an integer or `numeric` constant converted (int4_float8,
-/// numeric_float8 — which reads the numeric's text).
-fn float_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<u64> {
-    let single = key == crate::pg_catalog::oid::FLOAT4;
-    let read = |s: &str| -> Option<f64> {
-        let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
-        if single {
-            s.parse::<f32>().ok().map(f64::from)
-        } else {
-            s.parse::<f64>().ok()
-        }
-    };
-    let x = match key_literal(interp, v, key) {
-        Some(s) => read(s)?,
-        None => match crate::fold::fold(Some(v), interp)?.ok()? {
-            crate::fold::Value::Int(i, _) => {
-                let i = i64::try_from(i).ok()?;
-                if single {
-                    f64::from(i as f32)
-                } else {
-                    i as f64
-                }
+/// A `numeric` constant: a literal, a cast to `numeric` (under its type
+/// modifier), or an integer / `numeric` expression folded.
+fn numeric_const(interp: &PgCatalog, v: &ast::Node) -> Option<NumericKey> {
+    use crate::pg_catalog::oid;
+    match v {
+        ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
+            ast::AConstValue::String(s) => {
+                crate::literal_input::validate_numeric(&s.sval).ok()?;
+                NumericKey::parse(&s.sval)
             }
-            crate::fold::Value::Numeric(raw) => read(&raw)?,
+            ast::AConstValue::Integer(i) => Some(NumericKey::int(i.ival.into())),
+            ast::AConstValue::Float(f) => NumericKey::parse(&f.fval),
+            _ => None,
         },
+        ast::Node::TypeCast(tc)
+            if crate::nonnull::cast_target_typmod(tc, interp)
+                .is_some_and(|(t, _)| t == oid::NUMERIC) =>
+        {
+            let (_, typmod) = crate::nonnull::cast_target_typmod(tc, interp)?;
+            numeric_typmod(interp, numeric_const(interp, tc.arg.as_ref()?)?, typmod)
+        }
+        _ => NumericKey::of(&crate::fold::fold(Some(v), interp)?.ok()?),
+    }
+}
+
+/// `value` under a `numeric` type modifier (`apply_typmod`): `None` when it
+/// doesn't fit.
+fn numeric_typmod(
+    interp: &PgCatalog,
+    value: NumericKey,
+    typmod: Option<i32>,
+) -> Option<NumericKey> {
+    match crate::typmod::decode(interp, crate::pg_catalog::oid::NUMERIC, typmod) {
+        crate::typmod::DecodedTypmod::Numeric { precision, scale } => {
+            value.with_typmod(precision, scale)
+        }
+        _ => Some(value),
+    }
+}
+
+/// A `numeric` key's value, under the key's type modifier.
+fn numeric_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<NumericKey> {
+    numeric_typmod(interp, numeric_const(interp, v)?, key.typmod)
+}
+
+/// A float constant, as `float8` or `float4` (`single`) — an untyped literal
+/// read as `untyped`'s type (float8in / float4in, hexadecimal included),
+/// a cast to `float4` / `float8` (float84 rounds to single precision; an
+/// overflow is an error), or an integer or `numeric` converted
+/// (int4_float8, numeric_float8 — which reads the numeric's text).
+fn float_const(interp: &PgCatalog, v: &ast::Node, single: bool) -> Option<f64> {
+    use crate::pg_catalog::oid;
+    let narrow = |x: f64| -> Option<f64> {
+        if !single {
+            return Some(x);
+        }
+        let y = x as f32;
+        (y.is_finite() || !x.is_finite()).then_some(f64::from(y))
     };
-    Some(float_key(x))
+    let from_text = |t: &str| float::float_in(t, single);
+    // int4_float8 / int8_float8 / int4_float4 / …: one rounding.
+    let from_int = |i: i128| -> Option<f64> {
+        let i = i64::try_from(i).ok()?;
+        Some(if single {
+            f64::from(i as f32)
+        } else {
+            i as f64
+        })
+    };
+    match v {
+        ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
+            ast::AConstValue::String(s) => from_text(&s.sval),
+            ast::AConstValue::Integer(i) => from_int(i.ival.into()),
+            ast::AConstValue::Float(f) => match crate::literal_input::parse_pg_integer(&f.fval) {
+                Some(i) => from_int(i),
+                None => from_text(&f.fval),
+            },
+            _ => None,
+        },
+        ast::Node::TypeCast(tc) => {
+            let (target, _) = crate::nonnull::cast_target_typmod(tc, interp)?;
+            if ![oid::FLOAT4, oid::FLOAT8].contains(&target) {
+                // An integer / numeric cast, folded.
+                return match crate::fold::fold(Some(v), interp)?.ok()? {
+                    crate::fold::Value::Int(i, _) => from_int(i),
+                    crate::fold::Value::Numeric(raw) => from_text(&raw),
+                };
+            }
+            let x = float_const(interp, tc.arg.as_ref()?, target == oid::FLOAT4)?;
+            narrow(x)
+        }
+        _ => match crate::fold::fold(Some(v), interp)?.ok()? {
+            crate::fold::Value::Int(i, _) => from_int(i),
+            crate::fold::Value::Numeric(raw) => from_text(&raw),
+        },
+    }
+}
+
+/// A `float4` / `float8` key's value ([`float_const`] as the key's type).
+fn float_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<u64> {
+    float_const(interp, v, key == crate::pg_catalog::oid::FLOAT4).map(float_key)
 }
 
 /// A boolean key's value: TRUE / FALSE, or a string boolin reads.
@@ -984,10 +964,10 @@ fn enum_value(interp: &PgCatalog, key: PgTypeOid, label: &str) -> Option<i128> {
         .then(|| i128::from(float_key(f64::from(order))))
 }
 
-/// A string key's value: an untyped literal, or one cast to a type that
-/// keeps it as the key's (the key's own type, text / varchar for a text
-/// or varchar key — not through a type modifier, nor through `bpchar`,
-/// whose trailing blanks a text key loses) — fitted to the key's typmod.
+/// A string key's value: a string constant ([`read::string_const`]) of the
+/// key's type or one that converts to it as it is (text / varchar for a
+/// text or varchar key, a `char(n)` value losing its trailing blanks on
+/// the way) — fitted to the key's typmod.
 fn string_value(
     interp: &PgCatalog,
     v: &ast::Node,
@@ -995,40 +975,29 @@ fn string_value(
     key: PgTypeOid,
 ) -> Option<Datum> {
     use crate::pg_catalog::oid;
-    let keeps_value = |tc: &typedpg_pg_query::ast::TypeCast| {
-        let Some(t) = crate::nonnull::cast_target(tc, interp).map(|t| interp.unwrap_domain(t))
-        else {
-            return false;
-        };
-        let texts = [oid::TEXT, oid::VARCHAR];
-        t == key || (texts.contains(&key) && texts.contains(&t))
-    };
-    let literal = match v {
-        ast::Node::AConst(c) => c.val.as_ref(),
-        ast::Node::TypeCast(tc) if keeps_value(tc) => match tc.arg.as_ref() {
-            Some(ast::Node::AConst(c)) => c.val.as_ref(),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(ast::AConstValue::String(s)) = literal else {
-        return None;
+    let (from, s) = read::string_const(interp, v, key)?;
+    let texts = [oid::TEXT, oid::VARCHAR];
+    let s = match from {
+        None => s,
+        Some(f) if f == key => s,
+        Some(oid::BPCHAR) if texts.contains(&key) => s.trim_end_matches(' ').to_owned(),
+        Some(f) if texts.contains(&f) && (texts.contains(&key) || key == oid::BPCHAR) => s,
+        _ => return None,
     };
     // The key's typmod: a `varchar(n)` / `char(n)` value loses the blanks
     // past its `n`th character (more is an error, see `bound_value`); a
     // `char(n)` value compares without its trailing blanks.
-    let s = &s.sval;
     let n = match crate::typmod::decode(interp, key, part_key.typmod) {
         crate::typmod::DecodedTypmod::Length(n) => usize::try_from(n).ok(),
         _ => None,
     };
     let fit: String = match n {
         Some(n)
-            if crate::typmod::char_length_violation(interp, key, part_key.typmod, s).is_none() =>
+            if crate::typmod::char_length_violation(interp, key, part_key.typmod, &s).is_none() =>
         {
             s.chars().take(n).collect()
         }
-        _ => s.to_owned(),
+        _ => s,
     };
     let fit = if key == oid::BPCHAR {
         fit.trim_end_matches(' ').to_owned()
@@ -1378,8 +1347,9 @@ fn route_row_opt<'a>(
             None => None,
             // A domain's CHECK may reject the value as the row is built.
             Some(_) if interp.domain_has_checks(key.type_oid) => return None,
-            // A row's value is read in the application session's TimeZone.
-            Some(v) => match normalize(interp, v, key, false) {
+            // A row's value is read under the application session's
+            // DateStyle and TimeZone.
+            Some(v) => match normalize(interp, v, key, Reading::UNKNOWN) {
                 Datum::Opaque => return None,
                 // Out of the key type's range: PG fails on that first
                 // (`integer out of range`).
