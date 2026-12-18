@@ -987,7 +987,9 @@ fn a_membership_granted_to_any_role_fails_the_migration() {
 fn privileges_moved_from_the_catalog_fail_the_migration() {
     // The shape of a migration moving a group's privileges to another one,
     // read from the catalog (`aclexplode`): the grant and revoke the loops
-    // may run fail the DO block.
+    // may run fail the DO block. The privilege and the object are pasted
+    // in unquoted (`%s`): the text they hold may run anything, not only a
+    // grant.
     fails_structurally(
         &[
             (
@@ -1023,7 +1025,7 @@ fn privileges_moved_from_the_catalog_fail_the_migration() {
             ),
         ],
         "this DO block",
-        PRIVILEGES,
+        ANY_STRUCTURE,
     );
 }
 
@@ -1084,9 +1086,11 @@ fn triggers_toggled_over_unknown_tables_fail_the_migration() {
 fn a_loop_copying_privileges_or_adding_members_fails_the_migration() {
     // The two #329 loops: neither a later table or role nor a later
     // certain REVOKE matters — each loop's statement fails at its own
-    // DO block, before anything afterwards is read.
+    // DO block, before anything afterwards is read. Copying privileges
+    // pastes the privilege and the object in unquoted (`%s`): that text
+    // may run anything, not only a grant.
     for (loop_, what) in [
-        (copy_grants("unclp"), PRIVILEGES),
+        (copy_grants("unclp"), ANY_STRUCTURE),
         (add_members("unclp"), MEMBERSHIPS),
     ] {
         let setup = before_the_loops("unclp");
@@ -1109,7 +1113,7 @@ fn a_loop_copying_privileges_or_adding_members_fails_the_migration() {
             ("0003.sql", revoke),
         ],
         "this DO block",
-        PRIVILEGES,
+        ANY_STRUCTURE,
     );
 }
 
@@ -1222,7 +1226,9 @@ fn a_loop_creating_roles_fails_the_migration() {
 
 #[test]
 fn a_role_quoted_around_an_unknown_part_fails_the_migration() {
-    // `'GRANT … TO "' || r.name || '"'`: the grantee may be any role.
+    // `'GRANT … TO "' || r.name || '"'`: quotes the code writes itself
+    // around a pasted name don't make it one name — it may hold a `"` and
+    // run anything after it.
     fails_structurally(
         &[(
             "0001.sql",
@@ -1239,7 +1245,7 @@ fn a_role_quoted_around_an_unknown_part_fails_the_migration() {
              END $$;",
         )],
         "this DO block",
-        PRIVILEGES,
+        ANY_STRUCTURE,
     );
 }
 
@@ -1390,7 +1396,8 @@ fn a_trigger_a_write_fires_that_may_grant_fails_the_migration() {
 #[test]
 fn an_event_trigger_that_may_grant_fails_the_migration() {
     // The event trigger grants on each table created while it exists: the
-    // CREATE TABLE firing it fails.
+    // CREATE TABLE firing it fails. The object's identity is pasted in
+    // unquoted (`%s`): that text may run anything, not only a grant.
     let p = "uncevt";
     let sql = format!(
         "CREATE ROLE {p}_app;
@@ -1409,7 +1416,7 @@ fn an_event_trigger_that_may_grant_fails_the_migration() {
     fails_structurally(
         &[("0001.sql", &sql)],
         "the code this statement runs",
-        PRIVILEGES,
+        ANY_STRUCTURE,
     );
 }
 
@@ -1595,7 +1602,9 @@ fn an_update_of_a_column_only_the_code_names_fails_the_migration() {
 fn an_event_trigger_enabling_row_security_fails_the_migration() {
     // Common in Supabase projects: every new table gets row-level
     // security. Row security is what role checks read, so the CREATE
-    // TABLE firing the event trigger fails.
+    // TABLE firing the event trigger fails. The object's identity is
+    // pasted in unquoted (`%s`): that text may run anything, not only an
+    // ALTER TABLE.
     fails_structurally(
         &[(
             "0001.sql",
@@ -1611,14 +1620,14 @@ fn an_event_trigger_enabling_row_security_fails_the_migration() {
              CREATE TABLE uncb25_t (id int);",
         )],
         "the code this statement runs",
-        ROW_SECURITY,
+        ANY_STRUCTURE,
     );
 }
 
 #[test]
 fn an_update_of_rows_in_a_loop_stays_accepted() {
     // Rows, not the catalog: a loop updating rows (plain and through
-    // EXECUTE) changes nothing typedpg reads.
+    // EXECUTE, the id quoted as a value) changes nothing typedpg reads.
     let db = build_db(&[(
         "0001.sql",
         "CREATE TABLE uncrows_t (id int, x int);
@@ -1628,11 +1637,35 @@ fn an_update_of_rows_in_a_loop_stays_accepted() {
          BEGIN
            FOR r IN SELECT id FROM uncrows_t LOOP
              UPDATE uncrows_t SET x = x + 1 WHERE id = r.id;
-             EXECUTE format('UPDATE uncrows_t SET x = x + 1 WHERE id = %s', r.id);
+             EXECUTE format('UPDATE uncrows_t SET x = x + 1 WHERE id = %L', r.id);
+             EXECUTE 'UPDATE uncrows_t SET x = x + 1 WHERE id = ' || quote_literal(r.id);
            END LOOP;
          END $$;",
     )]);
     db.analyze("SELECT id, x FROM uncrows_t").unwrap();
+}
+
+#[test]
+fn an_update_of_rows_with_the_id_pasted_unquoted_fails_the_migration() {
+    // Accepted before: the id pasted in unquoted (`%s`) is text the
+    // analyzer doesn't know, which may end the UPDATE and run anything.
+    // Quoting it (`%L`) keeps it accepted (above).
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "CREATE TABLE uncrowr_t (id int, x int);
+             INSERT INTO uncrowr_t VALUES (1, 0);
+             DO $$
+             DECLARE r record;
+             BEGIN
+               FOR r IN SELECT id FROM uncrowr_t LOOP
+                 EXECUTE format('UPDATE uncrowr_t SET x = x + 1 WHERE id = %s', r.id);
+               END LOOP;
+             END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
 }
 
 #[test]
@@ -1958,4 +1991,129 @@ fn what_code_out_of_sight_may_do_fails_the_migration() {
             ("0002_loop.sql", &over_rows(body)),
         ]);
     }
+}
+
+// ─── Unknown text pasted into EXECUTE ──────────────────────────────────────
+
+#[test]
+fn an_unknown_value_pasted_into_a_quoted_literal_fails_the_migration() {
+    // The data closes the literal and the statement: PostgreSQL runs
+    // `INSERT INTO names VALUES ('x'); DROP TABLE victim; --')`.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "CREATE TABLE victim (a int);
+             CREATE TABLE names (n text);
+             INSERT INTO names VALUES ('x''); DROP TABLE victim; --');
+             DO $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM names LOOP \
+             EXECUTE 'INSERT INTO names VALUES (''' || r.n || ''')'; END LOOP; END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+}
+
+#[test]
+fn an_unknown_value_pasted_where_a_value_goes_fails_the_migration() {
+    // No quotes at all: `INSERT INTO names VALUES (1); DROP TABLE victim; --)`.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "CREATE TABLE victim (a int);
+             CREATE TABLE names (n text);
+             INSERT INTO names VALUES ('1); DROP TABLE victim; --');
+             DO $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM names LOOP \
+             EXECUTE 'INSERT INTO names VALUES (' || r.n || ')'; END LOOP; END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+}
+
+#[test]
+fn an_unknown_value_pasted_where_a_name_would_not_parse_fails_for_any_reason() {
+    // The issue's counter-case: refused before because the placeholder
+    // name didn't parse there; now because the pasted text may run
+    // anything — the same error either way.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "CREATE TABLE names (n text);
+             INSERT INTO names VALUES ('(''a'')');
+             DO $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM names LOOP \
+             EXECUTE format('INSERT INTO names VALUES %s', r.n); END LOOP; END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
+}
+
+#[test]
+fn a_name_pasted_unquoted_in_a_loop_over_rows_fails_the_migration() {
+    // A name may hold a `;` and another statement too.
+    for execute in [
+        "EXECUTE 'TRUNCATE ' || r.name;",
+        "EXECUTE format('TRUNCATE %s', r.name);",
+    ] {
+        fails_structurally(
+            &[(
+                "0001.sql",
+                &format!(
+                    "CREATE TABLE uncraw_t (id int);
+                     CREATE TABLE uncraw_names (name text);
+                     INSERT INTO uncraw_names VALUES ('uncraw_t');
+                     DO $$ DECLARE r record; BEGIN
+                       FOR r IN SELECT name FROM uncraw_names LOOP {execute} END LOOP;
+                     END $$;"
+                ),
+            )],
+            "this DO block",
+            ANY_STRUCTURE,
+        );
+    }
+}
+
+#[test]
+fn unknown_values_the_code_quotes_itself_stay_accepted() {
+    // Quoted by the code — `quote_ident`, `quote_literal`, `%I`, `%L`, even
+    // around a concatenation — an unknown value is one name or one value.
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE TABLE uncq_t (id int);
+         CREATE TABLE uncq_names (name text, s text, id int);
+         INSERT INTO uncq_names VALUES ('uncq_t', 'uncq', 1);
+         CREATE MATERIALIZED VIEW uncq_mv AS SELECT id FROM uncq_t;
+         DO $$ DECLARE r record; BEGIN
+           FOR r IN SELECT * FROM uncq_names LOOP
+             EXECUTE 'INSERT INTO ' || quote_ident(r.name) || ' VALUES (1)';
+             EXECUTE format('INSERT INTO %I VALUES (2)', r.name);
+             EXECUTE 'REFRESH MATERIALIZED VIEW ' || quote_ident(r.s || '_mv');
+             EXECUTE format('REFRESH MATERIALIZED VIEW %I', r.s || '_mv');
+             EXECUTE 'UPDATE uncq_t SET id = id + 1 WHERE id = ' || quote_literal(r.id);
+             EXECUTE format('UPDATE uncq_t SET id = id + 1 WHERE id = %L', r.id);
+           END LOOP;
+         END $$;",
+    )]);
+    db.analyze("SELECT id FROM uncq_t").unwrap();
+    db.analyze("SELECT id FROM uncq_mv").unwrap();
+}
+
+#[test]
+fn a_quoted_value_inside_a_literal_the_code_writes_fails_the_migration() {
+    // `quote_ident` leaves a `'` as it is: inside quotes the code writes
+    // itself, its text may close the literal — PostgreSQL runs
+    // `INSERT INTO names VALUES ('"x'); DROP TABLE victim; --"')`.
+    fails_structurally(
+        &[(
+            "0001.sql",
+            "CREATE TABLE victim (a int);
+             CREATE TABLE names (n text);
+             INSERT INTO names VALUES ('x''); DROP TABLE victim; --');
+             DO $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM names LOOP \
+             EXECUTE 'INSERT INTO names VALUES (''' || quote_ident(r.n) || ''')'; \
+             END LOOP; END $$;",
+        )],
+        "this DO block",
+        ANY_STRUCTURE,
+    );
 }

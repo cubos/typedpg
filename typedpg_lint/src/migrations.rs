@@ -8940,11 +8940,19 @@ $$;
 
     const PRIVILEGES: &str = "it may grant or revoke privileges";
 
+    /// What [`groups_fail`] expects of code that may run anything: text
+    /// pasted unquoted into an `EXECUTE`.
+    const ANY_STRUCTURE: &str = "it may create, alter or drop tables, types, routines, \
+                                 triggers or other objects, or run statements of a kind \
+                                 typedpg can't tell";
+
     #[test]
     fn a_do_block_that_may_grant_privileges_fails_the_lint() {
         // The first block of issue #329 copies privileges in a loop over
-        // the catalog: the statement fails, naming what it may do.
-        groups_fail(GROUPS, MigrationLint::All, "this DO block", PRIVILEGES);
+        // the catalog: the statement fails, naming what it may do. It
+        // pastes the privilege and the object in unquoted (`%s`): that
+        // text may run anything, not only a grant.
+        groups_fail(GROUPS, MigrationLint::All, "this DO block", ANY_STRUCTURE);
     }
 
     #[test]
@@ -8997,7 +9005,7 @@ $$;
             "-- typedpg-lint: allow(create_index_blocking)\nDO $$",
             1,
         );
-        groups_fail(&sql, MigrationLint::All, "this DO block", PRIVILEGES);
+        groups_fail(&sql, MigrationLint::All, "this DO block", ANY_STRUCTURE);
     }
 
     #[test]
@@ -9006,7 +9014,7 @@ $$;
         // skipped files are still applied to build the schema: code whose
         // effect can't be followed fails there too.
         for mode in [MigrationLint::SchemaOnly, MigrationLint::None] {
-            groups_fail(GROUPS, mode, "this DO block", PRIVILEGES);
+            groups_fail(GROUPS, mode, "this DO block", ANY_STRUCTURE);
         }
     }
 
@@ -9179,7 +9187,9 @@ $$;
         // DELETE trigger an INSERT doesn't fire: nothing reaches what
         // typedpg reads, and the migration lints. An event trigger
         // enabling row-level security on every new table changes what
-        // role checks read: the statement creating the table fails.
+        // role checks read: the statement creating the table fails. It
+        // pastes the object's identity in unquoted (`%s`): that text may
+        // run anything, not only an ALTER TABLE.
         const BENIGN: &str = "CREATE MATERIALIZED VIEW counts AS SELECT count(*) FROM machines;
              CREATE TABLE staging (id int);
              CREATE FUNCTION refresh() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -9219,7 +9229,7 @@ $$;
             &sql,
             MigrationLint::All,
             "the code this statement runs",
-            "it may turn row-level security on or off",
+            ANY_STRUCTURE,
         );
     }
 

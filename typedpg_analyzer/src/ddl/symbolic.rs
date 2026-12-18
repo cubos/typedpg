@@ -48,8 +48,12 @@ pub(crate) enum Piece {
 /// An unknown part of a string.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Hole {
-    /// Anything.
+    /// Anything: raw text the code pastes in, which may close a literal or
+    /// a statement and add any other.
     Any,
+    /// Any text the code quoted itself (`quote_ident`, `quote_literal`,
+    /// `quote_nullable`, `format`'s `%I` and `%L`): one name or one value.
+    Quoted,
     /// One of these texts.
     OneOf(Vec<String>),
     /// A routine's definition (`pg_get_functiondef`), possibly with some of
@@ -113,8 +117,22 @@ impl Val {
         }
     }
 
+    /// The value quoted by `quote`, a quoting function (`quote_ident`,
+    /// `quote_literal`, `quote_nullable`, `format`'s `%I` and `%L`): its
+    /// quoted texts when they are known, else one quoted unknown part —
+    /// whatever it holds, quoting makes it one name or one value.
+    fn quoted(&self, quote: impl Fn(Option<&str>) -> Option<String>) -> Val {
+        match self.map_text(quote) {
+            Val::Text(pieces) if pieces == [Piece::Hole(Hole::Any)] => {
+                Val::Text(vec![Piece::Hole(Hole::Quoted)])
+            }
+            known => known,
+        }
+    }
+
     /// The value with `f` applied to each possible text (an unknown part
-    /// stays unknown): `quote_ident`, `quote_literal`.
+    /// stays unknown): `lower`, and the quoting functions (see
+    /// [`Val::quoted`]).
     fn map_text(&self, f: impl Fn(Option<&str>) -> Option<String>) -> Val {
         match self {
             Val::OneOf(values) => Val::OneOf(values.iter().map(|v| f(v.as_deref())).collect()),
@@ -615,10 +633,10 @@ fn eval_call(scope: &dyn Scope, call: &ast::FuncCall) -> Val {
             Some(interp) => Val::known(super::util::creation_schema(interp).ok()),
             None => Val::any(),
         },
-        (Some("quote_ident"), [arg]) => arg.map_text(|v| v.map(typedpg_core::quote_identifier)),
-        (Some("quote_literal"), [arg]) => arg.map_text(|v| v.map(quote_literal)),
+        (Some("quote_ident"), [arg]) => arg.quoted(|v| v.map(typedpg_core::quote_identifier)),
+        (Some("quote_literal"), [arg]) => arg.quoted(|v| v.map(quote_literal)),
         (Some("quote_nullable"), [arg]) => {
-            arg.map_text(|v| Some(v.map_or_else(|| "NULL".to_owned(), quote_literal)))
+            arg.quoted(|v| Some(v.map_or_else(|| "NULL".to_owned(), quote_literal)))
         }
         (Some("replace"), [text, from, to]) => {
             match (text.as_known(), from.as_known(), to.as_known()) {
@@ -837,8 +855,8 @@ fn eval_format(format: &str, args: &[Val]) -> Val {
         let value = match spec {
             's' => arg.clone(),
             // A NULL `%I` fails; one that runs had a value.
-            'I' => arg.map_text(|v| v.map(typedpg_core::quote_identifier)),
-            'L' => arg.map_text(|v| Some(v.map_or_else(|| "NULL".to_owned(), quote_literal))),
+            'I' => arg.quoted(|v| v.map(typedpg_core::quote_identifier)),
+            'L' => arg.quoted(|v| Some(v.map_or_else(|| "NULL".to_owned(), quote_literal))),
             _ => return Val::any(),
         };
         pieces.extend(value.pieces());
@@ -1335,12 +1353,12 @@ fn flatten_and<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
 const HOLE: &str = "typedpg_unknown_";
 
 /// A name standing for a part of a computed string the analyzer doesn't
-/// know (see [`classify_dynamic`]): any name.
+/// know, quoted by the code (see [`classify_dynamic`]): any name.
 pub(crate) const UNKNOWN_PART: &str = HOLE;
 
 /// Whether `name` holds a part of a computed string the analyzer doesn't
-/// know — the whole name, or a part of a quoted one (`"q_" || r.s`): it
-/// may be any name.
+/// know, quoted by the code (`quote_ident(r.s || '_mv')`): it may be any
+/// name.
 pub(crate) fn is_unknown_part(name: &str) -> bool {
     name.contains(HOLE)
 }
@@ -1367,12 +1385,16 @@ impl<'a> Runner<'a> {
 }
 
 /// What `EXECUTE` of string `val` may change: the string's statements, its
-/// unknown parts standing for one name each (every alternative of a part
-/// that is one of a few texts), classified by [`classify_sql`]. A string
-/// whose statements can't be told — a fully unknown one, one that doesn't
-/// parse with its parts filled in — may change anything; a routine's
-/// definition redefines that routine. `superuser`: whether the role
-/// running it, and the catalog its calls are found in: see [`Runner`].
+/// unknown parts the code quoted itself standing for one name each (every
+/// alternative of a part that is one of a few texts), classified by
+/// [`classify_sql`]. A string whose statements can't be told — a fully
+/// unknown one, one with an unknown part pasted in unquoted (it may close
+/// a literal or the statement and add any other: `' || r.n || '`) or a
+/// quoted one that doesn't stand alone (see [`holes_stand_alone`]), one
+/// that doesn't parse with its parts filled in — may change anything; a
+/// routine's definition redefines that routine. `superuser`: whether the
+/// role running it, and the catalog its calls are found in: see
+/// [`Runner`].
 pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Uncertain) {
     let pieces = match val {
         Val::OneOf(values) => values
@@ -1403,11 +1425,12 @@ pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Un
                         .flat_map(|a| texts.iter().map(move |t| format!("{a}{t}")))
                         .collect();
                 }
-                Piece::Hole(Hole::FunctionDef) => {
+                // Raw text, or more alternatives than are followed.
+                Piece::Hole(Hole::FunctionDef | Hole::Any | Hole::OneOf(_)) => {
                     uncertain.catalog = true;
                     return;
                 }
-                Piece::Hole(_) => {
+                Piece::Hole(Hole::Quoted) => {
                     holes += 1;
                     alternatives
                         .iter_mut()
@@ -1416,9 +1439,36 @@ pub(crate) fn classify_dynamic(val: &Val, runner: Runner<'_>, uncertain: &mut Un
             }
         }
         for sql in alternatives {
+            if holes > 0 && !holes_stand_alone(&sql) {
+                uncertain.catalog = true;
+                return;
+            }
             classify_sql(&sql, runner, uncertain);
         }
     }
+}
+
+/// Whether every quoted unknown part of `sql` (see [`classify_dynamic`])
+/// is a name of its own: a bare identifier token, not inside a literal,
+/// a quoted name or a comment the code writes around it. Quoting makes the
+/// part one token only where it stands alone: `quote_ident` leaves a `'`
+/// as it is, so in `'(''' || quote_ident(r.n) || ''')'` it may close the
+/// literal and run anything after it.
+fn holes_stand_alone(sql: &str) -> bool {
+    let Ok(scanned) = typedpg_pg_query::scan(sql) else {
+        return false;
+    };
+    let bare = scanned
+        .tokens
+        .iter()
+        .filter(|t| t.token == ast::Token::Ident)
+        .filter_map(|t| sql.get(usize::try_from(t.start).ok()?..usize::try_from(t.end).ok()?))
+        .filter(|text| {
+            text.strip_prefix(HOLE)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count();
+    bare == sql.matches(HOLE).count()
 }
 
 /// Whether the role statements run as now is certainly a superuser: a
@@ -1749,6 +1799,26 @@ mod tests {
     #[test]
     fn unknown_parts_stay_holes_between_known_text() {
         let scope = Vars(vec![]);
+        // Quoted by the code: one name each.
+        let val = eval(&scope, "format('GRANT SELECT ON %I TO %I', o, 'app')");
+        assert_eq!(
+            val,
+            Val::Text(vec![
+                Piece::Lit("GRANT SELECT ON ".into()),
+                Piece::Hole(Hole::Quoted),
+                Piece::Lit(" TO app".into()),
+            ])
+        );
+        let mut found = Uncertain::default();
+        classify_dynamic(&val, BOOTSTRAP, &mut found);
+        assert!(found.privileges, "{found:?}");
+        assert!(!found.catalog);
+        // Quoting a concatenation still makes it one name.
+        assert_eq!(
+            eval(&scope, "quote_ident(s || '_mv')"),
+            Val::Text(vec![Piece::Hole(Hole::Quoted)])
+        );
+        // Pasted in raw: the text may close the statement and run anything.
         let val = eval(&scope, "format('GRANT %s ON %s TO %I', p, o, 'app')");
         assert_eq!(
             val,
@@ -1762,8 +1832,7 @@ mod tests {
         );
         let mut found = Uncertain::default();
         classify_dynamic(&val, BOOTSTRAP, &mut found);
-        assert!(found.privileges, "{found:?}");
-        assert!(!found.catalog);
+        assert!(found.catalog, "{found:?}");
     }
 
     #[test]
