@@ -2736,3 +2736,32 @@ fn foreign_key_to_an_invalid_partitioned_key_is_rejected() {
             .unwrap_or_else(|e| panic!("{fk}: {e}"));
     }
 }
+
+/// `ALTER TABLE parent ADD CONSTRAINT` merging a CHECK into a child's
+/// same-named one (MergeWithExistingConstraint, PostgreSQL 19): a
+/// partition's becomes non-local and inherited once; a plain inheritance
+/// child's stays local, inherited once more.
+#[test]
+fn check_merged_by_parent_add_constraint() {
+    use typedpg_analyzer::ConType;
+    let db = build_db(&[(
+        "0001.sql",
+        "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY LIST (id);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1);
+         ALTER TABLE t1 ADD CONSTRAINT ck_v CHECK (v IS NOT NULL);
+         ALTER TABLE t ADD CONSTRAINT ck_v CHECK (v IS NOT NULL);
+         CREATE TABLE h (id int, v text);
+         CREATE TABLE c () INHERITS (h);
+         ALTER TABLE c ADD CONSTRAINT ck_v CHECK (v IS NOT NULL);
+         ALTER TABLE h ADD CONSTRAINT ck_v CHECK (v IS NOT NULL);",
+    )]);
+    let check = |table: &str| {
+        db.constraints_of_table(table)
+            .into_iter()
+            .filter(|c| c.contype == ConType::Check)
+            .map(|c| (c.conname, c.conislocal, c.coninhcount))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(check("t1"), vec![("ck_v".to_owned(), false, 1)]);
+    assert_eq!(check("c"), vec![("ck_v".to_owned(), true, 1)]);
+}
