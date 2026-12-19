@@ -1879,7 +1879,8 @@ fn apply_alter_subtype(
         }
         // EnableDisableTrigger recurses into a partitioned table's
         // partitions (unless ONLY), whose triggers enforce its foreign
-        // keys for their rows.
+        // keys for their rows; the triggers it changes there are the
+        // clones of its row triggers.
         AlterTableType::AtDisableTrigAll | AlterTableType::AtEnableTrigAll => {
             let partitioned = interp
                 .pg_class
@@ -1893,44 +1894,33 @@ fn apply_alter_subtype(
             for rel in targets {
                 if subtype == AlterTableType::AtDisableTrigAll {
                     interp.ri_triggers_ever_disabled.insert(rel);
-                    crate::ddl::triggers::set_all_triggers_state(
-                        interp,
-                        rel,
-                        crate::ddl::triggers::TriggerState::Disabled,
-                    );
-                } else {
-                    crate::ddl::triggers::set_all_triggers_state(
-                        interp,
-                        rel,
-                        crate::ddl::triggers::TriggerState::Origin,
-                    );
                 }
             }
+            crate::ddl::triggers::set_all_triggers_state(
+                interp,
+                relid,
+                if subtype == AlterTableType::AtDisableTrigAll {
+                    crate::ddl::triggers::TriggerState::Disabled
+                } else {
+                    crate::ddl::triggers::TriggerState::Origin
+                },
+                rec.recurse,
+            );
             Ok(())
         }
         // ENABLE / DISABLE TRIGGER USER: the ones the migrations created
         // (every trigger the analyzer models).
         AlterTableType::AtDisableTrigUser | AlterTableType::AtEnableTrigUser => {
-            let partitioned = interp
-                .pg_class
-                .get(&relid)
-                .is_some_and(|c| c.relkind == RelKind::Partitioned);
-            let targets = if rec.recurse && partitioned {
-                inherit::all_inheritors(interp, relid)
-            } else {
-                vec![relid]
-            };
-            for rel in targets {
-                crate::ddl::triggers::set_all_triggers_state(
-                    interp,
-                    rel,
-                    if subtype == AlterTableType::AtDisableTrigUser {
-                        crate::ddl::triggers::TriggerState::Disabled
-                    } else {
-                        crate::ddl::triggers::TriggerState::Origin
-                    },
-                );
-            }
+            crate::ddl::triggers::set_all_triggers_state(
+                interp,
+                relid,
+                if subtype == AlterTableType::AtDisableTrigUser {
+                    crate::ddl::triggers::TriggerState::Disabled
+                } else {
+                    crate::ddl::triggers::TriggerState::Origin
+                },
+                rec.recurse,
+            );
             Ok(())
         }
         AlterTableType::AtEnableTrig

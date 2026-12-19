@@ -307,6 +307,7 @@ impl WriteTarget {
     pub(crate) fn insert_keeps(&self, snapshot: &PgCatalog) -> bool {
         let before_insert = |t: &crate::ddl::triggers::Trigger| {
             t.row
+                && t.state.fires()
                 && t.timing & crate::ddl::triggers::TRIGGER_TYPE_BEFORE != 0
                 && t.events & crate::ddl::triggers::TRIGGER_TYPE_INSERT != 0
         };
@@ -385,30 +386,225 @@ impl WriteTarget {
     }
 }
 
+/// What a statement says of the row it writes, for which BEFORE ROW
+/// triggers fire for it (`TriggerEnabled`, ExecFindPartition). Every
+/// field left to its default is unknown, and lets every trigger fire.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Firing<'a> {
+    /// INSERT: the table (not partitioned) the row lands in — the
+    /// partition it is routed to, or the target itself. Only its own
+    /// triggers fire for the row.
+    pub(crate) lands_in: Option<PgClassOid>,
+    /// UPDATE: the columns its SET list assigns. A row moves to another
+    /// partition (firing a BEFORE ROW INSERT trigger there) only when one
+    /// of them is a partition key column.
+    pub(crate) set_columns: Option<&'a [String]>,
+    /// A plain UPDATE (not MERGE, nor ON CONFLICT DO UPDATE): an `UPDATE
+    /// OF` trigger fires only when [`Self::set_columns`] names one of its
+    /// columns.
+    pub(crate) update_of: bool,
+    /// The value the row stores in a column, as a WHEN condition reads
+    /// NEW: `Some(None)` NULL, `Some(Some(v))` the constant `v`, `None`
+    /// unknown.
+    pub(crate) new_value: NewValue<'a>,
+}
+
+/// What a row stores in a column, as a trigger's WHEN reads NEW (see
+/// [`Firing::new_value`]); `None` when nothing is known.
+pub(crate) type NewValue<'a> = Option<&'a dyn Fn(&str) -> Option<Option<Literal>>>;
+
 /// Whether a BEFORE ROW trigger may rewrite a row `event` writes into
-/// table `relid` before ExecConstraints checks it: one for the event on
-/// the table or on a partition / inheritance child the row lands in — and,
-/// for an UPDATE, a BEFORE ROW INSERT one on a partition a row moves to.
+/// table `relid` before ExecConstraints checks it (see
+/// [`before_row_trigger_fires`], with nothing known of the statement).
 pub(crate) fn before_row_trigger_rewrites(
     snapshot: &PgCatalog,
     relid: PgClassOid,
     event: DmlEvent,
 ) -> bool {
+    before_row_trigger_fires(snapshot, relid, event, Firing::default())
+}
+
+/// Whether a BEFORE ROW trigger may rewrite a row `event` writes into
+/// table `relid` before ExecConstraints checks it: one that fires in an
+/// ordinary session (`tgenabled` `O` or `A`), for the event, on the
+/// relation the row reaches — the table, or the partition / inheritance
+/// child it lands in (an INSERT's, when `firing` knows it, else any) and,
+/// for an UPDATE that may move rows, a BEFORE ROW INSERT one on a
+/// partition a row may move to — whose `UPDATE OF` columns (when `firing`
+/// checks them) include an assigned one, and whose WHEN condition isn't
+/// surely not TRUE for the row.
+pub(crate) fn before_row_trigger_fires(
+    snapshot: &PgCatalog,
+    relid: PgClassOid,
+    event: DmlEvent,
+    firing: Firing<'_>,
+) -> bool {
+    use crate::ddl::triggers::{TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSERT, TRIGGER_TYPE_UPDATE};
     let fires = |r: PgClassOid, events: i32| {
         snapshot.triggers.get(&r).is_some_and(|ts| {
             ts.iter().any(|t| {
                 t.row
-                    && t.timing & crate::ddl::triggers::TRIGGER_TYPE_BEFORE != 0
+                    && t.state.fires()
+                    && t.timing & TRIGGER_TYPE_BEFORE != 0
                     && t.events & events != 0
+                    && fires_for_update(snapshot, r, t, events, firing)
+                    && !when_surely_not_true(snapshot, r, t, firing)
             })
         })
     };
+    if let Some(leaf) = firing.lands_in
+        && event == DmlEvent::Insert
+    {
+        return fires(leaf, TRIGGER_TYPE_INSERT);
+    }
     let children = descendants(snapshot, relid);
     let child_events = match event {
-        DmlEvent::Update => event.trigger_bit() | DmlEvent::Insert.trigger_bit(),
+        DmlEvent::Update
+            if firing
+                .set_columns
+                .is_none_or(|set| may_move_rows(snapshot, relid, &children, set)) =>
+        {
+            TRIGGER_TYPE_UPDATE | TRIGGER_TYPE_INSERT
+        }
         _ => event.trigger_bit(),
     };
     fires(relid, event.trigger_bit()) || children.into_iter().any(|c| fires(c, child_events))
+}
+
+/// Whether trigger `t` of `relid` fires for the UPDATE `firing` describes,
+/// as far as its `UPDATE OF` columns tell: always when `events` (what it
+/// is asked about) includes INSERT — a row moved — or `firing` doesn't
+/// check them; else when one of its columns is assigned, or is a
+/// generated column (recomputed from assigned ones).
+fn fires_for_update(
+    snapshot: &PgCatalog,
+    relid: PgClassOid,
+    t: &crate::ddl::triggers::Trigger,
+    events: i32,
+    firing: Firing<'_>,
+) -> bool {
+    use crate::ddl::triggers::{TRIGGER_TYPE_INSERT, TRIGGER_TYPE_UPDATE};
+    let Some(set) = firing.set_columns else {
+        return true;
+    };
+    if !firing.update_of
+        || t.columns.is_empty()
+        || events & TRIGGER_TYPE_INSERT != 0 && t.events & TRIGGER_TYPE_INSERT != 0
+        || events & TRIGGER_TYPE_UPDATE == 0
+    {
+        return true;
+    }
+    t.columns.iter().any(|c| {
+        set.contains(c)
+            || snapshot
+                .attribute_by_name(relid, c)
+                .is_none_or(|a| a.attgenerated.is_some())
+    })
+}
+
+/// Whether an UPDATE of `relid` assigning `set` may move a row to another
+/// partition: `relid` or one of its partitioned descendants `children`
+/// has a partition key reading an assigned column (an expression key,
+/// any column).
+fn may_move_rows(
+    snapshot: &PgCatalog,
+    relid: PgClassOid,
+    children: &[PgClassOid],
+    set: &[String],
+) -> bool {
+    std::iter::once(&relid).chain(children).any(|r| {
+        snapshot.partition_keys.get(r).is_some_and(|keys| {
+            keys.iter().any(|&attnum| {
+                attnum == 0
+                    || snapshot
+                        .attributes_of(*r)
+                        .iter()
+                        .find(|a| a.attnum == attnum)
+                        .is_none_or(|a| set.contains(&a.attname))
+            })
+        })
+    })
+}
+
+/// Whether trigger `t`'s WHEN condition, over relation `relid`, is surely
+/// not TRUE (FALSE or NULL: `TriggerEnabled` runs it with ExecQual) for
+/// the row `firing` knows the NEW values of. A condition reading OLD, a
+/// whole row, or what the CHECK evaluator can't read refutes nothing.
+fn when_surely_not_true(
+    snapshot: &PgCatalog,
+    relid: PgClassOid,
+    t: &crate::ddl::triggers::Trigger,
+    firing: Firing<'_>,
+) -> bool {
+    use crate::nonnull::ValPred;
+    use crate::nonnull::checks::{Knowledge, RelationChecks};
+    let Some(when) = &t.when else {
+        return false;
+    };
+    let Some(expr) = when_over_new_row(snapshot, relid, when) else {
+        return false;
+    };
+    let unknown = |_: &str| None;
+    let value: &dyn Fn(&str) -> Option<Option<Literal>> = firing.new_value.unwrap_or(&unknown);
+    let Some(trust) = crate::privileges::suspended(|| {
+        crate::ddl::volatile::trusted_over_relation(snapshot, relid, Some(&expr))
+    }) else {
+        return false;
+    };
+    let non_null = |c: &str| matches!(value(c), Some(Some(_)));
+    let null = |c: &str| matches!(value(c), Some(None));
+    let equals = |c: &str| value(c).flatten();
+    let no_preds = |_: &str| Vec::<ValPred>::new();
+    let k = Knowledge {
+        non_null: &non_null,
+        null: &null,
+        equals: &equals,
+        preds: &no_preds,
+    };
+    RelationChecks::surely_not_true(snapshot, relid, Some(&expr), &trust, &k)
+}
+
+/// A WHEN condition with its `NEW.col` references read as the row's
+/// columns, as a CHECK's are. `None` when it references anything else
+/// (OLD, a whole row, `(NEW).col`).
+fn when_over_new_row(
+    snapshot: &PgCatalog,
+    relid: PgClassOid,
+    when: &ast::Node,
+) -> Option<ast::Node> {
+    let attrs = snapshot.attributes_of(relid);
+    let mut tree = ast::ParseResult {
+        version: 0,
+        stmts: vec![ast::RawStmt {
+            stmt: Some(when.clone()),
+            stmt_location: 0,
+            stmt_len: 0,
+        }],
+    };
+    let mut readable = true;
+    tree.for_each_node_mut(|n, _| {
+        let typedpg_pg_query::NodeMut::ColumnRef(cr) = n else {
+            return;
+        };
+        let names: Vec<Option<&str>> = cr
+            .fields
+            .iter()
+            .map(|f| match f {
+                Some(ast::Node::String(s)) => Some(s.sval.as_str()),
+                _ => None,
+            })
+            .collect();
+        match names.as_slice() {
+            [Some("new"), Some(col)] if attrs.iter().any(|a| a.attnum > 0 && a.attname == *col) => {
+                cr.fields.remove(0);
+            }
+            _ => readable = false,
+        }
+    });
+    if !readable {
+        return None;
+    }
+    tree.stmts.pop().and_then(|s| s.stmt)
 }
 
 /// The inheritance children / partitions of `relid`, recursively.
