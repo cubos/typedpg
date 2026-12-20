@@ -3235,6 +3235,37 @@ fn array_bounds_of_an_extension_element_type_are_not_ordered() {
     )]);
 }
 
+/// An array column's typmod is its elements': PostgreSQL coerces each
+/// element of a bound to it (numeric(5,2)[] rounds to 2 digits, time(0)[]
+/// to the second) before comparing.
+#[test]
+fn array_bound_elements_take_the_keys_type_modifier() {
+    build_db(&[(
+        "0001.sql",
+        "CREATE TABLE a (k numeric(5,2)[]) PARTITION BY RANGE (k);
+         CREATE TABLE a1 PARTITION OF a FOR VALUES FROM (ARRAY[0.5]) TO (ARRAY[1.004]);
+         CREATE TABLE a2 PARTITION OF a FOR VALUES FROM (ARRAY[1.001]) TO (ARRAY[2]);
+         CREATE TABLE f (k time(0)[]) PARTITION BY RANGE (k);
+         CREATE TABLE f1 PARTITION OF f
+             FOR VALUES FROM (ARRAY['09:00'::time]) TO (ARRAY['10:00:00.2'::time]);
+         CREATE TABLE f2 PARTITION OF f
+             FOR VALUES FROM (ARRAY['10:00:00.1'::time]) TO (ARRAY['11:00'::time]);",
+    )]);
+    // Rounded alike, two spellings are one value.
+    let err = try_apply(&[(
+        "0001.sql",
+        "CREATE TABLE c (k numeric(5,2)[]) PARTITION BY LIST (k);
+         CREATE TABLE c1 PARTITION OF c FOR VALUES IN (ARRAY[1.001]);
+         CREATE TABLE c2 PARTITION OF c FOR VALUES IN (ARRAY[1.004]);",
+    )])
+    .expect_err("ARRAY[1.001] and ARRAY[1.004] are both {1.00}");
+    assert!(
+        err.to_string()
+            .starts_with("partition \"c2\" would overlap partition \"c1\""),
+        "got: {err}"
+    );
+}
+
 #[test]
 fn text_range_bounds_under_any_collation_may_be_equal() {
     // Equal strings are equal under every built-in collation (each is

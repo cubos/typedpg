@@ -1093,12 +1093,16 @@ fn insert_row_routing_reads_oid_spellings_and_never_orders_extension_arrays() {
          CREATE TABLE o (a oid) PARTITION BY LIST (a);
          CREATE TABLE o8 PARTITION OF o FOR VALUES IN (8);
          CREATE TABLE c (a citext[]) PARTITION BY LIST (a);
-         CREATE TABLE c1 PARTITION OF c FOR VALUES IN (ARRAY['a']);",
+         CREATE TABLE c1 PARTITION OF c FOR VALUES IN (ARRAY['a']);
+         CREATE TABLE r (k numeric(5,2)[]) PARTITION BY LIST (k);
+         CREATE TABLE r1 PARTITION OF r FOR VALUES IN (ARRAY[1.001]);",
     )
     .unwrap();
     for sql in [
         "INSERT INTO o VALUES ('010')",
         "INSERT INTO c VALUES (ARRAY['A'])",
+        // Each element is rounded to the column's numeric(5,2): {1.00}.
+        "INSERT INTO r VALUES (ARRAY[1.004])",
     ] {
         db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }

@@ -317,7 +317,9 @@ pub(super) fn array_value(
         opclass,
         builtin_order: true,
         strict_attnums: Vec::new(),
-        typmod: None,
+        // An array column's typmod is its elements': the bound is coerced
+        // to it element by element (numeric(5,2)[] rounds each to 2 digits).
+        typmod: part_key.typmod,
     };
     let mut out = Vec::new();
     for e in elements {
