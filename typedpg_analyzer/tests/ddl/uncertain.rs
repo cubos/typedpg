@@ -2137,6 +2137,17 @@ fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
         ("unc05_eq_sign", "i int := 1", "i = '+1'"),
         ("unc05_eq_space", "i int := 1", "i = ' 1'"),
         ("unc05_lt_space", "i int := 1", "i < ' 2'"),
+        // A literal takes the other side's type, and "char" or name
+        // convert it with loss: '13'::"char" is '1', name truncates at
+        // 63 bytes.
+        ("unc05_char_eq", "x int", "'12'::\"char\" = '13'"),
+        ("unc05_char_ne", "x int", "'12'::\"char\" <> '13'"),
+        (
+            "unc05_name_long",
+            "x int",
+            // 70 digits, differing after the 63rd byte.
+            "'1111111111111111111111111111111111111111111111111111111111111111111111'::name = '1111111111111111111111111111111111111111111111111111111111111111111112'",
+        ),
         // Typed values of different types: PG has no `int = text`.
         ("unc05_int_text", "i int := 1; t text := '1'", "i = t"),
         ("unc05_int_text_ne", "i int := 1; t text := '2'", "i <> t"),

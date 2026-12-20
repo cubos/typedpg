@@ -1336,7 +1336,14 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
                 };
                 if l == r {
                     Some(true)
-                } else if (canonical(l) && canonical(r)) || texts {
+                } else if texts
+                    || (matches!(
+                        kinds,
+                        (Operand::Integer, Operand::Integer | Operand::String)
+                            | (Operand::String, Operand::Integer)
+                    ) && canonical(l)
+                        && canonical(r))
+                {
                     Some(false)
                 } else {
                     None
