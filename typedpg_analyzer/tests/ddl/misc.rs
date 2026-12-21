@@ -3948,8 +3948,7 @@ fn the_oracle_compares_the_commit_ending_a_migration() {
 fn migrations_the_runner_wraps_in_a_transaction() {
     // With `use_transaction`, the runner runs each migration inside a
     // transaction block of its own: savepoints work, and statements that
-    // can't run in a block need `-- no-transaction`. (The sanity mirror
-    // sends migrations unwrapped.)
+    // can't run in a block need `-- no-transaction`.
     let wrapped = |sql: &str| {
         let mut db = PgCatalog::new().unwrap();
         db.skip_pg_sanity();
@@ -3974,6 +3973,135 @@ fn migrations_the_runner_wraps_in_a_transaction() {
             .starts_with("CREATE INDEX CONCURRENTLY cannot run inside a transaction block"),
         "got: {err}"
     );
+}
+
+#[test]
+fn the_mirror_runs_each_migration_as_the_runner_does() {
+    // The pg_sanity mirror sends a migration the way the analyzer took it
+    // (`set_migrations_use_transaction`): inside the runner's `BEGIN`, or
+    // one statement at a time. Run under `pg_sanity`, every `apply_sql`
+    // here is compared with PostgreSQL's outcome.
+    let runner = |use_transaction: bool, migrations: &[&str]| {
+        let mut db = PgCatalog::new().unwrap();
+        db.set_migrations_use_transaction(use_transaction);
+        let (last, setup) = migrations.split_last().unwrap();
+        for sql in setup {
+            db.apply_sql(sql).unwrap();
+        }
+        let result = db.apply_sql(last);
+        (db, result)
+    };
+    let p = "CREATE TABLE p (a int) PARTITION BY RANGE (a);
+             CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (2);";
+    let m = "CREATE TABLE m (id int NOT NULL, v text, PRIMARY KEY (id)) PARTITION BY LIST (id);
+             CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1);
+             CREATE TABLE mdef PARTITION OF m DEFAULT;";
+    // 1a: the runner's transaction refuses them (25001), before the
+    // statement's own error (a default partition, a partitioned table).
+    for (setup, sql, msg) in [
+        (
+            p,
+            "ALTER TABLE p DETACH PARTITION c CONCURRENTLY;",
+            "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block",
+        ),
+        (
+            m,
+            "ALTER TABLE m DETACH PARTITION m1 CONCURRENTLY;",
+            "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block",
+        ),
+        (
+            m,
+            "CREATE INDEX CONCURRENTLY ON m (v);",
+            "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
+        ),
+    ] {
+        let (_, result) = runner(true, &[setup, sql]);
+        let err = result.expect_err(sql);
+        assert!(err.to_string().starts_with(msg), "{sql}\n  got: {err}");
+    }
+    // 1b: `-- no-transaction` still runs them.
+    runner(
+        true,
+        &[
+            p,
+            "-- no-transaction\nALTER TABLE p DETACH PARTITION c CONCURRENTLY;",
+        ],
+    )
+    .1
+    .unwrap();
+    runner(
+        true,
+        &[
+            "CREATE TABLE n (id int PRIMARY KEY, v text);",
+            "-- no-transaction\nCREATE INDEX CONCURRENTLY ON n (v);",
+        ],
+    )
+    .1
+    .unwrap();
+    // 1c: one statement at a time, by the marker or with the runner's
+    // transaction off.
+    for (use_transaction, sql) in [
+        (
+            true,
+            "-- no-transaction\nCREATE TABLE a (id int);\nCREATE INDEX CONCURRENTLY ON a (id);",
+        ),
+        (
+            false,
+            "CREATE TABLE a (id int);\nCREATE INDEX CONCURRENTLY ON a (id);",
+        ),
+    ] {
+        runner(use_transaction, &[sql]).1.unwrap();
+    }
+    // 1d: a wrapped migration commits.
+    let (db, result) = runner(
+        true,
+        &["CREATE TABLE ok (id int PRIMARY KEY);\nINSERT INTO ok VALUES (1);"],
+    );
+    result.unwrap();
+    db.analyze("SELECT id FROM ok").unwrap();
+    // 1e: one that fails leaves nothing behind, on both sides.
+    let (mut db, result) = runner(
+        true,
+        &["CREATE TABLE half (id int PRIMARY KEY);\nCREATE TABLE half (id int);"],
+    );
+    let err = result.expect_err("duplicate table");
+    assert!(
+        err.to_string()
+            .starts_with("relation \"half\" already exists"),
+        "got: {err}"
+    );
+    db.apply_sql("CREATE TABLE half (id int);").unwrap();
+}
+
+#[cfg(feature = "pg_sanity")]
+#[test]
+fn the_mirror_commits_the_runners_transaction() {
+    // 1d: the row a wrapped migration inserts is in the mirror after it —
+    // inserting it again breaks the primary key there, which the analyzer
+    // (blind to rows) does not see.
+    let mut db = PgCatalog::new().unwrap();
+    db.set_migrations_use_transaction(true);
+    db.apply_sql("CREATE TABLE ok (id int PRIMARY KEY);\nINSERT INTO ok VALUES (1);")
+        .unwrap();
+    let (result, divergence) = db.apply_sql_checked("INSERT INTO ok VALUES (1);");
+    result.unwrap();
+    let divergence = divergence.expect("the row was committed in the mirror");
+    assert_eq!(
+        divergence.kind,
+        typedpg_analyzer::DivergenceKind::ApplyPgRejected
+    );
+    assert!(
+        divergence.message.contains("duplicate key value"),
+        "{divergence}"
+    );
+    // A block an unwrapped migration leaves open fails on both sides.
+    db.set_migrations_use_transaction(false);
+    let (result, divergence) = db.apply_sql_checked("BEGIN; CREATE TABLE u (a int);");
+    result.expect_err("the block is left open");
+    assert!(divergence.is_none(), "{divergence:?}");
+    let (result, divergence) = db.apply_sql_checked("CREATE TABLE u (a int);");
+    result.unwrap();
+    assert!(divergence.is_none(), "{divergence:?}");
 }
 
 #[test]

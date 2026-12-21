@@ -521,3 +521,72 @@ fn having_a_row_makes_aggregates_not_null() {
         &[("m", true)],
     );
 }
+
+#[test]
+fn a_partitions_validated_copy_of_a_not_valid_constraint_counts() {
+    // A partition's copy of its parent's NOT VALID constraint, validated
+    // there — by VALIDATE on the partition, or given to a new, empty
+    // partition — binds the partition's rows: the pg_sanity `not-valid`
+    // scenario keeps that copy when it drops the parent's.
+    for migrations in [
+        &[
+            "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY LIST (id);
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1);",
+            "ALTER TABLE t ADD CONSTRAINT t_v_nn NOT NULL v NOT VALID;",
+            "ALTER TABLE t1 VALIDATE CONSTRAINT t_v_nn;",
+        ][..],
+        &[
+            "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY LIST (id);
+             ALTER TABLE t ADD CONSTRAINT ck_v CHECK (v IS NOT NULL) NOT VALID;
+             CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1);",
+        ][..],
+    ] {
+        let mut db = PgCatalog::new().unwrap();
+        for sql in migrations {
+            db.apply_sql(sql).unwrap();
+        }
+        assert_nullable(&db, "SELECT v FROM t1", &[("v", false)]);
+    }
+}
+
+/// `sql`'s analysis with every column claimed NOT NULL, checked by the
+/// oracle: the divergence it finds.
+#[cfg(feature = "pg_sanity")]
+fn tampered_not_null(db: &PgCatalog, sql: &str) -> String {
+    let mut analysis = db.analyze(sql).unwrap();
+    for column in &mut analysis.columns {
+        column.nullable = false;
+    }
+    db.pg_sanity_check_analysis(sql, &analysis)
+        .unwrap_or_else(|| panic!("{sql}: the oracle trusted a NOT VALID constraint"))
+        .message
+}
+
+#[cfg(feature = "pg_sanity")]
+#[test]
+fn the_not_valid_scenario_still_breaks_unvalidated_constraints() {
+    // A partition whose copy was not validated (its sibling's was), and a
+    // plain table: the scenario still stores the NULL the analyzer must
+    // not rule out.
+    let mut db = PgCatalog::new().unwrap();
+    for sql in [
+        "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY LIST (id);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1);
+         CREATE TABLE t2 PARTITION OF t FOR VALUES IN (2);",
+        "ALTER TABLE t ADD CONSTRAINT t_v_nn NOT NULL v NOT VALID;",
+        "ALTER TABLE t2 VALIDATE CONSTRAINT t_v_nn;",
+        // No primary key: the scenario repeats the keys already seeded.
+        "CREATE TABLE u (id int, v text, w text);
+         ALTER TABLE u ADD CONSTRAINT u_v_nn NOT NULL v NOT VALID;
+         ALTER TABLE u ADD CONSTRAINT ck_w CHECK (w IS NOT NULL) NOT VALID;",
+    ] {
+        db.apply_sql(sql).unwrap();
+    }
+    for sql in ["SELECT v FROM t1", "SELECT v FROM u", "SELECT w FROM u"] {
+        let message = tampered_not_null(&db, sql);
+        assert!(
+            message.contains("nullability unsound") && message.contains("scenario `not-valid`"),
+            "{sql}\n{message}"
+        );
+    }
+}

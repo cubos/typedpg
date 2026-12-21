@@ -43,7 +43,12 @@
 //! oracles take that error as expected.)
 //!
 //! What is deliberately not held against a rule: a `SET TABLESPACE`
-//! reported as a copy (tablespaces are not tracked), an `ATTACH PARTITION`
+//! reported as a copy (tablespaces are not tracked), a `DETACH PARTITION`
+//! scan of the referencing table claimed while the detached partition is
+//! empty (`RI_PartitionRemove_Check` scans it only for the partition's
+//! rows, and seeding one would change what later statements do, as an
+//! `ADD COLUMN … NOT NULL`; rows the migration itself inserted count), an
+//! `ATTACH PARTITION`
 //! scan claimed under a locale collation (the lint can't order its strings),
 //! a lock claim after a `set_config('lock_timeout', …)` the lint doesn't
 //! evaluate, an `ADD COLUMN … NOT NULL` without a default (it fails on a
@@ -185,6 +190,8 @@ struct Observation {
     indexed: HashSet<u32>,
     /// Tables scanned.
     scanned: HashSet<u32>,
+    /// A `DETACH PARTITION` whose partition held no row when it ran.
+    detached_empty: bool,
     before: Snapshot,
     after: Snapshot,
 }
@@ -925,7 +932,7 @@ fn replay<'a>(
                 out.push(statement);
                 continue;
             }
-            match observe(scratch, &statement.text, in_transaction) {
+            match observe(scratch, node, &statement.text, in_transaction) {
                 Ok(observation) => {
                     statement.observation = Some(observation);
                     out.push(statement);
@@ -947,6 +954,7 @@ fn replay<'a>(
 /// Run one statement, observing it.
 fn observe(
     scratch: &mut Scratch,
+    node: &N,
     text: &str,
     in_transaction: bool,
 ) -> Result<Observation, postgres::Error> {
@@ -955,6 +963,11 @@ fn observe(
     if wrapped {
         scratch.client().batch_execute("BEGIN")?;
     }
+    // Before the snapshot, so its own scan is not the statement's.
+    let detached_empty = match detached_partition(node) {
+        Some(partition) => partition_is_empty(scratch, &partition)?,
+        None => false,
+    };
     let before = scratch.snapshot()?;
     let held_before = scratch.locks()?;
     scratch.take_notices();
@@ -1030,8 +1043,54 @@ fn observe(
         rewritten,
         indexed,
         scanned,
+        detached_empty,
         before,
         after,
+    })
+}
+
+/// Whether the partition a `DETACH PARTITION` detaches holds no row, read
+/// in a savepoint rolled back after: the lock it takes goes with it (the
+/// migration takes none), and a read that fails — a foreign partition whose
+/// server can't answer, an `IF EXISTS` naming no table — says nothing
+/// (`false`: the claim is still checked) and leaves the replay going.
+fn partition_is_empty(scratch: &mut Scratch, partition: &str) -> Result<bool, postgres::Error> {
+    scratch
+        .client()
+        .batch_execute("SAVEPOINT typedpg_oracle_probe")?;
+    let empty = scratch
+        .client()
+        .query_one(&format!("SELECT NOT EXISTS (SELECT FROM {partition})"), &[])
+        .map(|row| row.get::<_, bool>(0))
+        .unwrap_or(false);
+    scratch.client().batch_execute(
+        "ROLLBACK TO SAVEPOINT typedpg_oracle_probe; RELEASE SAVEPOINT typedpg_oracle_probe",
+    )?;
+    Ok(empty)
+}
+
+/// The partition a `DETACH PARTITION` (not `CONCURRENTLY`, which runs
+/// unobserved, nor `FINALIZE`) detaches, as SQL.
+fn detached_partition(node: &N) -> Option<String> {
+    use typedpg_pg_query::ast::AlterTableType;
+    let N::AlterTableStmt(alter) = node else {
+        return None;
+    };
+    alter.cmds.iter().find_map(|command| {
+        let Some(N::AlterTableCmd(command)) = command.as_ref() else {
+            return None;
+        };
+        let (AlterTableType::AtDetachPartition, Some(N::PartitionCmd(partition))) =
+            (command.subtype, command.def.as_ref())
+        else {
+            return None;
+        };
+        let name = partition.name.as_ref()?;
+        Some(if name.schemaname.is_empty() {
+            typedpg_core::quote_identifier(&name.relname)
+        } else {
+            QualifiedName::new(&name.schemaname, &name.relname).to_string()
+        })
     })
 }
 
@@ -1168,6 +1227,11 @@ fn claim(rule: Rule, message: &str, o: &Observation) -> Option<Result<(), String
             )?,
             ACCESS_EXCLUSIVE,
         ),
+        // PostgreSQL checks the referencing rows only for the detached
+        // partition's rows (RI_PartitionRemove_Check).
+        Rule::AddConstraintScan if o.detached_empty && message.starts_with("DETACH PARTITION ") => {
+            None
+        }
         Rule::AddConstraintScan => scanned(between(message, "validates every row of ", " under ")?),
         // The inheriting tables an ADD PRIMARY KEY or ALTER CONSTRAINT …
         // INHERIT scans are listed, each one claimed.
