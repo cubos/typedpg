@@ -132,9 +132,9 @@ pub use ddl::DdlError;
 pub use ddl::extensions::{ExtensionInfo, extension_registry};
 pub use error::AnalyzeError;
 pub use pg_catalog::{
-    CoalesceFact, ColumnRefBinding, LintForeignKey, LocatedError, MigrationObserver,
-    MigrationStatement, NullifiedJoin, PgCatalog, QueryView, RelationRef, SublinkNullability,
-    UserObjectCounts, ValueLimit,
+    CoalesceFact, ColumnRefBinding, LintForeignKey, LintForeignKeyOptions, LocatedError,
+    MigrationObserver, MigrationStatement, NullifiedJoin, PgCatalog, QueryView, RelationRef,
+    SublinkNullability, UserObjectCounts, ValueLimit,
 };
 pub use privileges::{BodyDiagnostics, BodyFailure, BodyReach, FiredTrigger, RowSecurityChecks};
 pub use refine::{IntRange, Refinement, Widenings};
