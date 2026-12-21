@@ -10,9 +10,13 @@
 //! the privilege or the object. A known array constant (an `ARRAY[...]`
 //! of known values, in a variable, concatenated with `||`, subscripted
 //! or sliced) is kept element by element, so a loop over it is followed
-//! iteration by iteration. Nothing here evaluates a query: a condition
-//! reading the catalog is decided only for the few catalog views whose rows
-//! the analyzer's catalog holds directly (roles, publications).
+//! iteration by iteration. No value is coerced to a type: a variable holds
+//! a value only in its declared type's own form, and a comparison is
+//! decided only when it doesn't depend on a coercion — anything else is
+//! unknown, and the code around it uncertain. Nothing here evaluates a
+//! query: a condition reading the catalog is decided only for the few
+//! catalog views whose rows the analyzer's catalog holds directly (roles,
+//! publications), when the name it reads is the view's.
 
 use typedpg_pg_query::ast::{self, Node};
 
@@ -173,10 +177,109 @@ fn one_of_piece(mut texts: Vec<String>) -> Vec<Piece> {
     }
 }
 
+/// A declared type, as far as the values it holds go: the few built-in
+/// types whose values are kept and compared without coercion (see
+/// [`VarType::hold`], [`truth`]); anything else is `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scalar {
+    Int2,
+    Int4,
+    Int8,
+    /// `text`, or an unconstrained `varchar`: a value is its own text.
+    Text,
+    /// `varchar(n)`: a text of at most `n` characters is held unchanged.
+    Varchar(i32),
+    /// `name`: a text shorter than `NAMEDATALEN` bytes is held unchanged.
+    Name,
+    Bool,
+    Other,
+}
+
+/// A variable's declared type: a [`Scalar`] or an array of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VarType {
+    pub(crate) scalar: Scalar,
+    pub(crate) array: bool,
+}
+
+impl VarType {
+    /// The type of OID `oid` (`pg_type.dat`), with modifier `typmod`.
+    pub(crate) fn of(oid: u32, typmod: i32) -> VarType {
+        let (scalar, array) = match oid {
+            21 => (Scalar::Int2, false),
+            23 => (Scalar::Int4, false),
+            20 => (Scalar::Int8, false),
+            25 => (Scalar::Text, false),
+            1043 if typmod < 0 => (Scalar::Text, false),
+            // VARHDRSZ.
+            1043 => (Scalar::Varchar(typmod - 4), false),
+            19 => (Scalar::Name, false),
+            16 => (Scalar::Bool, false),
+            1005 => (Scalar::Int2, true),
+            1007 => (Scalar::Int4, true),
+            1016 => (Scalar::Int8, true),
+            1009 => (Scalar::Text, true),
+            1015 if typmod < 0 => (Scalar::Text, true),
+            1000 => (Scalar::Bool, true),
+            _ => (Scalar::Other, false),
+        };
+        VarType { scalar, array }
+    }
+
+    /// `value` as a variable of this type holds it: unchanged when it is
+    /// already in the type's own form (any text in a text variable, a
+    /// canonical integer in range in an integer one, `t` / `f` in a
+    /// boolean one, NULL in any), unknown when it would need a coercion —
+    /// which the analyzer doesn't implement (`'01'` into an `int` is `1`).
+    pub(crate) fn hold(self, value: Val) -> Val {
+        fn scalar_ok(scalar: Scalar, text: &str) -> bool {
+            let canonical = |min: i64, max: i64| {
+                text.parse::<i64>()
+                    .is_ok_and(|n| n.to_string() == text && (min..=max).contains(&n))
+            };
+            match scalar {
+                Scalar::Text => true,
+                Scalar::Int2 => canonical(i16::MIN.into(), i16::MAX.into()),
+                Scalar::Int4 => canonical(i32::MIN.into(), i32::MAX.into()),
+                Scalar::Int8 => canonical(i64::MIN, i64::MAX),
+                Scalar::Varchar(n) => usize::try_from(n).is_ok_and(|n| text.chars().count() <= n),
+                Scalar::Name => text.len() < 64,
+                Scalar::Bool => matches!(text, "t" | "f"),
+                Scalar::Other => false,
+            }
+        }
+        fn ok(scalar: Scalar, array: bool, value: &Val) -> bool {
+            match value {
+                Val::OneOf(values) => values
+                    .iter()
+                    .all(|v| v.as_deref().is_none_or(|t| !array && scalar_ok(scalar, t))),
+                Val::Text(_) => !array && scalar == Scalar::Text,
+                // A nested array is a dimension of the same array.
+                Val::Array(elements) => {
+                    array
+                        && elements
+                            .iter()
+                            .all(|e| ok(scalar, matches!(e, Val::Array(_)), e))
+                }
+            }
+        }
+        if (self.scalar == Scalar::Text && !self.array) || ok(self.scalar, self.array, &value) {
+            value
+        } else {
+            Val::any()
+        }
+    }
+}
+
 /// What an expression can read: the block's variables and records' fields.
 pub(crate) trait Scope {
     /// The value of variable `name`; `None` when no variable has that name.
     fn variable(&self, name: &str) -> Option<Val>;
+    /// The declared type of variable `name`, when it is a scalar variable
+    /// in scope.
+    fn variable_type(&self, _name: &str) -> Option<VarType> {
+        None
+    }
     /// The value of field `field` of record `record`; `None` when no
     /// record has that name.
     fn field(&self, record: &str, field: &str) -> Option<Val>;
@@ -658,11 +761,24 @@ fn eval_call(scope: &dyn Scope, call: &ast::FuncCall) -> Val {
             Some(None) => Val::known(None),
             None => Val::any(),
         },
-        // Case mapping is the collation's: followed for ASCII only.
-        (Some("lower"), [arg]) => arg.map_text(|v| {
-            v.map(|t| t.is_ascii().then(|| t.to_ascii_lowercase()))
-                .unwrap_or(None)
-        }),
+        // Case mapping is the collation's: followed for ASCII only, any
+        // other text's is unknown.
+        (Some("lower"), [arg]) => {
+            let ascii = match arg {
+                Val::OneOf(values) => values.iter().flatten().all(|t| t.is_ascii()),
+                Val::Text(pieces) => pieces.iter().all(|p| match p {
+                    Piece::Lit(t) => t.is_ascii(),
+                    Piece::Hole(Hole::OneOf(texts)) => texts.iter().all(|t| t.is_ascii()),
+                    Piece::Hole(_) => true,
+                }),
+                Val::Array(_) => true,
+            };
+            if ascii {
+                arg.map_text(|v| v.map(str::to_ascii_lowercase))
+            } else {
+                Val::any()
+            }
+        }
         (Some("length" | "char_length" | "character_length"), [arg]) => match arg.as_known() {
             Some(Some(text)) => Val::known(Some(text.chars().count().to_string())),
             Some(None) => Val::known(None),
@@ -1156,27 +1272,104 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
         }
         Node::AExpr(e) => {
             let op = function_name(&e.name)?;
-            let left = eval_node(scope, e.lexpr.as_ref()?);
-            let right = eval_node(scope, e.rexpr.as_ref()?);
+            let (lexpr, rexpr) = (e.lexpr.as_ref()?, e.rexpr.as_ref()?);
+            let left = eval_node(scope, lexpr);
+            let right = eval_node(scope, rexpr);
             let (Some(left), Some(right)) = (left.as_known(), right.as_known()) else {
                 return None;
             };
+            let kinds = (operand(scope, lexpr), operand(scope, rexpr));
+            // Both sides text: compared as text, by the collation —
+            // equality only.
+            let texts = matches!(
+                kinds,
+                (
+                    Operand::Text | Operand::String,
+                    Operand::Text | Operand::String
+                )
+            );
+            // Ordered as integers only when both sides are: an integer
+            // operand, or a string literal facing one (coerced to its
+            // type). Text, `name`, a concatenation… order by their own
+            // type (`'9' < '10'` is false as text).
             let integers = || -> Option<(i64, i64)> {
-                Some((
-                    left.as_deref()?.trim().parse().ok()?,
-                    right.as_deref()?.trim().parse().ok()?,
-                ))
+                if !matches!(
+                    kinds,
+                    (Operand::Integer, Operand::Integer | Operand::String)
+                        | (Operand::String, Operand::Integer)
+                ) {
+                    return None;
+                }
+                // Only a literal already in the integer's own form: `' 2'`
+                // or `'02'` is 2 only through the type's input function.
+                let canonical =
+                    |text: &str| text.parse::<i64>().ok().filter(|n| n.to_string() == text);
+                Some((canonical(left.as_deref()?)?, canonical(right.as_deref()?)?))
+            };
+            // Whether two non-NULL values are equal, when that doesn't
+            // depend on coercing one to the other's type (no coercion is
+            // implemented): the same text is the same value; different
+            // texts are different values when both are integers in
+            // canonical form, or both are text.
+            // Sides PG compares without a coercion the analyzer would have
+            // to follow: two texts, two integers, or a string literal
+            // facing a value (it takes that value's type). Two typed
+            // values of different or unknown types (`int = text` has no
+            // operator) are not decided.
+            let comparable = matches!(
+                kinds,
+                (
+                    Operand::Text | Operand::String,
+                    Operand::Text | Operand::String
+                ) | (Operand::Integer, Operand::Integer | Operand::String)
+                    | (Operand::String, Operand::Integer | Operand::Other)
+                    | (Operand::Other, Operand::String)
+            );
+            let equal = |l: &str, r: &str| -> Option<bool> {
+                if !comparable {
+                    return None;
+                }
+                let canonical = |t: &str| {
+                    !t.is_empty()
+                        && t.bytes().all(|b| b.is_ascii_digit())
+                        && (t == "0" || !t.starts_with('0'))
+                };
+                if l == r {
+                    Some(true)
+                } else if texts
+                    || (matches!(
+                        kinds,
+                        (Operand::Integer, Operand::Integer | Operand::String)
+                            | (Operand::String, Operand::Integer)
+                    ) && canonical(l)
+                        && canonical(r))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            let distinct = || -> Option<bool> {
+                if !comparable {
+                    return None;
+                }
+                match (left, right) {
+                    (Some(l), Some(r)) => equal(l, r).map(|eq| !eq),
+                    _ => Some(left != right),
+                }
             };
             match (e.kind, op) {
-                (ast::AExprKind::AexprOp, "=") => Some(left.as_ref()? == right.as_ref()?),
-                (ast::AExprKind::AexprOp, "<>" | "!=") => Some(left.as_ref()? != right.as_ref()?),
+                (ast::AExprKind::AexprOp, "=") => equal(left.as_ref()?, right.as_ref()?),
+                (ast::AExprKind::AexprOp, "<>" | "!=") => {
+                    equal(left.as_ref()?, right.as_ref()?).map(|eq| !eq)
+                }
                 // Integers only: anything else compares by its type.
                 (ast::AExprKind::AexprOp, "<") => integers().map(|(l, r)| l < r),
                 (ast::AExprKind::AexprOp, "<=") => integers().map(|(l, r)| l <= r),
                 (ast::AExprKind::AexprOp, ">") => integers().map(|(l, r)| l > r),
                 (ast::AExprKind::AexprOp, ">=") => integers().map(|(l, r)| l >= r),
-                (ast::AExprKind::AexprDistinct, _) => Some(left != right),
-                (ast::AExprKind::AexprNotDistinct, _) => Some(left == right),
+                (ast::AExprKind::AexprDistinct, _) => distinct(),
+                (ast::AExprKind::AexprNotDistinct, _) => distinct().map(|d| !d),
                 _ => None,
             }
         }
@@ -1185,6 +1378,86 @@ fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
             "f" | "false" => Some(false),
             _ => None,
         },
+    }
+}
+
+/// What a comparison's operand is, as far as its type goes.
+#[derive(Clone, Copy)]
+enum Operand {
+    /// Of a text type: a text or `varchar` variable, a text function's
+    /// result.
+    Text,
+    /// Of an integer type: an integer constant or variable, a length.
+    Integer,
+    /// A string literal: of the other side's type (`unknown` until then).
+    String,
+    /// Anything else.
+    Other,
+}
+
+/// The functions whose result is `text` (of those [`eval_call`] follows).
+const TEXT_FUNCTIONS: &[&str] = &[
+    "lower",
+    "upper",
+    "quote_ident",
+    "quote_literal",
+    "quote_nullable",
+    "replace",
+    "format",
+    "concat",
+    "concat_ws",
+    "current_setting",
+    "pg_get_functiondef",
+];
+
+fn operand(scope: &dyn Scope, node: &Node) -> Operand {
+    match node {
+        Node::AConst(c) => match c.val {
+            Some(ast::AConstValue::String(_)) => Operand::String,
+            Some(ast::AConstValue::Integer(_)) => Operand::Integer,
+            _ => Operand::Other,
+        },
+        // `name` is not text here: it orders differently (by bytes).
+        Node::ColumnRef(c) => match c.fields.as_slice() {
+            [field] => match string_of(field.as_ref()).and_then(|n| scope.variable_type(n)) {
+                Some(VarType {
+                    scalar: Scalar::Text | Scalar::Varchar(_),
+                    array: false,
+                }) => Operand::Text,
+                Some(VarType {
+                    scalar: Scalar::Int2 | Scalar::Int4 | Scalar::Int8,
+                    array: false,
+                }) => Operand::Integer,
+                _ => Operand::Other,
+            },
+            _ => Operand::Other,
+        },
+        // `text` or `varchar`: `name` and `char` compare differently.
+        Node::TypeCast(cast)
+            if cast.type_name.as_deref().is_some_and(|t| {
+                is_text_type(t)
+                    && matches!(
+                        t.names.last().and_then(|n| string_of(n.as_ref())),
+                        Some("text" | "varchar")
+                    )
+            }) =>
+        {
+            Operand::Text
+        }
+        Node::FuncCall(call)
+            if function_name(&call.funcname).is_some_and(|f| TEXT_FUNCTIONS.contains(&f)) =>
+        {
+            Operand::Text
+        }
+        Node::FuncCall(call)
+            if matches!(
+                function_name(&call.funcname),
+                Some("length" | "char_length" | "character_length")
+            ) =>
+        {
+            Operand::Integer
+        }
+        _ => Operand::Other,
     }
 }
 
@@ -1215,6 +1488,19 @@ fn catalog_exists(scope: &dyn Scope, interp: &PgCatalog, select: &ast::SelectStm
         return None;
     };
     if !rv.catalogname.is_empty() || !matches!(rv.schemaname.as_str(), "" | "pg_catalog") {
+        return None;
+    }
+    // An unqualified name is the catalog view only when the search path
+    // finds it first: a user relation of that name earlier in the path
+    // (`public, pg_catalog`), or a temporary one, is read instead — and a
+    // temporary table created out of sight may be one.
+    if rv.schemaname.is_empty()
+        && (uncertain.temporary_tables.contains(&rv.relname)
+            || interp
+                .resolve_table(None, &rv.relname)
+                .map(|c| c.relnamespace)
+                != interp.namespace_oid("pg_catalog"))
+    {
         return None;
     }
     let alias = rv.alias.as_ref().map(|a| a.aliasname.as_str());

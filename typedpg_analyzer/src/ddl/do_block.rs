@@ -80,6 +80,9 @@ struct Variable {
     /// The declared type, as a type name the analyzer resolves (`None` for
     /// records and rows).
     type_name: Option<String>,
+    /// The declared type, as far as the values it holds go (`None` for
+    /// records and rows).
+    var_type: Option<symbolic::VarType>,
     /// The DEFAULT expression (`default_val`).
     default: Option<String>,
     /// The current value (see [`Val`]); NULL to start with.
@@ -92,6 +95,23 @@ struct Variable {
     /// A record's fields' values, by name, when it holds a row the
     /// analyzer follows.
     record: Option<BTreeMap<String, Val>>,
+}
+
+impl Variable {
+    /// `value` as this variable holds it (see [`symbolic::VarType::hold`]):
+    /// unknown when it would need a coercion to the declared type.
+    fn hold(&self, value: Val) -> Val {
+        match self.var_type {
+            Some(var_type) => var_type.hold(value),
+            None if self.is_record => value,
+            None => Val::any(),
+        }
+    }
+
+    /// Set the value to `value`, as the variable holds it.
+    fn set(&mut self, value: Val) {
+        self.value = self.hold(value);
+    }
 }
 
 /// How running a statement list ended.
@@ -121,6 +141,10 @@ struct Run {
     /// Something ran whose outcome the analyzer doesn't know, and may have
     /// raised an error an enclosing block's handler caught.
     may_raise: bool,
+    /// Running the body of a block with exception handlers: a statement
+    /// that may fail on data the analyzer doesn't hold (a unique
+    /// violation, a division by zero) sets [`Self::may_raise`].
+    guarded: bool,
     /// The varnos in scope, innermost last: the blocks' declarations and
     /// the loops' targets entered.
     scope: Vec<i32>,
@@ -351,6 +375,7 @@ fn run_do_block(
         atomic,
         arguments: false,
         may_raise: false,
+        guarded: false,
         scope: Vec::new(),
         returned: None,
         superuser: None,
@@ -363,19 +388,25 @@ fn run_do_block(
     })
 }
 
+/// Whether value `value` is certainly known — an expression the analyzer
+/// computed it from could not have failed.
+fn is_certain(value: &Val) -> bool {
+    match value {
+        Val::Array(elements) => elements.iter().all(is_certain),
+        other => other.as_known().is_some(),
+    }
+}
+
 /// The function's datums, by varno.
 fn variables(function: &plpgsql::Function) -> Vec<Variable> {
     function
         .datums
         .iter()
         .map(|datum| {
-            let (type_name, default, fields, is_record) = match datum {
-                Datum::Var(v) | Datum::Promise(v) => (
-                    v.datatype.as_ref().map(type_name),
-                    v.default_val.as_ref(),
-                    None,
-                    false,
-                ),
+            let (datatype, default, fields, is_record) = match datum {
+                Datum::Var(v) | Datum::Promise(v) => {
+                    (v.datatype.as_ref(), v.default_val.as_ref(), None, false)
+                }
                 Datum::Row(r) => (
                     None,
                     r.default_val.as_ref(),
@@ -394,7 +425,8 @@ fn variables(function: &plpgsql::Function) -> Vec<Variable> {
             };
             Variable {
                 name: datum.refname().unwrap_or_default().to_owned(),
-                type_name,
+                type_name: datatype.map(type_name),
+                var_type: datatype.map(|t| symbolic::VarType::of(t.typoid, t.atttypmod)),
                 default: default.map(|e| e.query.clone()),
                 // A variable starts out NULL; its DEFAULT is evaluated at
                 // block entry.
@@ -623,6 +655,13 @@ impl symbolic::Scope for Run {
         })
     }
 
+    fn variable_type(&self, name: &str) -> Option<symbolic::VarType> {
+        match self.lookup(name, false)? {
+            Ok(v) if !v.is_record => v.var_type,
+            _ => None,
+        }
+    }
+
     fn field(&self, record: &str, field: &str) -> Option<Val> {
         Some(match self.lookup(record, true)? {
             Ok(v) => v
@@ -643,6 +682,10 @@ struct Live<'a>(&'a Run, &'a PgCatalog);
 impl symbolic::Scope for Live<'_> {
     fn variable(&self, name: &str) -> Option<Val> {
         self.0.variable(name)
+    }
+
+    fn variable_type(&self, name: &str) -> Option<symbolic::VarType> {
+        self.0.variable_type(name)
     }
 
     fn field(&self, record: &str, field: &str) -> Option<Val> {
@@ -836,7 +879,7 @@ impl Run {
         match (binding, row_fields) {
             (Binding::Value(value), _) => {
                 if let Some(v) = self.variable_mut(varno) {
-                    v.value = value.clone();
+                    v.set(value.clone());
                     v.record = None;
                 }
             }
@@ -847,7 +890,7 @@ impl Run {
                         .get(i)
                         .map_or_else(Val::any, |(_, value)| value.clone());
                     if let Some(v) = self.variable_mut(field) {
-                        v.value = value;
+                        v.set(value);
                     }
                 }
             }
@@ -938,8 +981,42 @@ impl Run {
         }
     }
 
-    /// Run one statement.
+    /// Run one statement. In the body of a block with exception handlers,
+    /// one that may fail on the rows it reads or writes — any SQL or
+    /// `EXECUTE`d statement but the `CREATE ROLE` whose duplicate
+    /// [`Self::guarded_block`] decides, a `PERFORM`, a `CALL`, a `RAISE`
+    /// of a value the analyzer doesn't know — may have raised the error a
+    /// handler catches.
     fn statement(&mut self, interp: &mut PgCatalog, stmt: &Stmt) -> Result<Flow, DdlError> {
+        let flow = self.follow(interp, stmt)?;
+        if self.guarded {
+            let may_fail = match stmt {
+                Stmt::Execsql(s) => !expr_query(s.sqlstmt.as_ref()).is_some_and(|query| {
+                    typedpg_pg_query::parse(query).is_ok_and(|parsed| {
+                        matches!(
+                            parsed.tree.stmts.as_slice(),
+                            [raw] if matches!(raw.stmt, Some(ast::Node::CreateRoleStmt(_)))
+                        )
+                    })
+                }),
+                Stmt::Dynexecute(_) | Stmt::Perform(_) | Stmt::Call(_) => true,
+                Stmt::Raise(s) => s
+                    .params
+                    .iter()
+                    .map(|p| p.query.as_str())
+                    .chain(s.options.iter().filter_map(|o| expr_query(o.expr.as_ref())))
+                    .any(|q| !is_certain(&symbolic::eval(&Live(self, interp), q))),
+                _ => false,
+            };
+            if may_fail {
+                self.may_raise = true;
+            }
+        }
+        Ok(flow)
+    }
+
+    /// [`Self::statement`], run.
+    fn follow(&mut self, interp: &mut PgCatalog, stmt: &Stmt) -> Result<Flow, DdlError> {
         // The routines its own expressions call run (a SQL statement's
         // are recorded as it is applied, a CALL's as it runs).
         if !matches!(
@@ -991,8 +1068,16 @@ impl Run {
                 }
                 let value =
                     expr_query(s.query.as_ref()).map(|q| symbolic::eval(&Live(self, interp), q));
-                let Some(Some(sql)) = value.as_ref().and_then(Val::as_known).cloned() else {
-                    return self.unknown(interp, stmt);
+                let sql = match value.as_ref().and_then(Val::as_known).cloned() {
+                    Some(Some(sql)) => sql,
+                    // exec_stmt_dynexecute.
+                    Some(None) => {
+                        return Err(DdlError::NullValueNotAllowed(
+                            "query string argument of EXECUTE is null".into(),
+                        ));
+                    }
+                    // A string that may be NULL fails on that one.
+                    None => return self.unknown(interp, stmt),
                 };
                 if !runs_in_a_function(interp, &sql) {
                     return self.unknown(interp, stmt);
@@ -1356,11 +1441,13 @@ impl Run {
         let start = interp.snapshot();
         let entry = self.clone();
         let raised_before = std::mem::replace(&mut self.may_raise, false);
+        let guarded_before = std::mem::replace(&mut self.guarded, true);
         let result = {
             let _subtransaction = enter_subtransaction();
             self.initialize(interp, block)
                 .and_then(|()| self.statements(interp, &block.body))
         };
+        self.guarded = guarded_before;
         let may_raise = std::mem::replace(&mut self.may_raise, raised_before);
         match result {
             Ok(flow) if !may_raise && !matches!(flow, Flow::Unknown) => Ok(flow),
@@ -1481,9 +1568,16 @@ impl Run {
                     symbolic::eval(&Live(self, interp), default)
                 }
             };
+            let guarded = self.guarded;
             if let Some(v) = self.variable_mut(varno) {
-                v.value = value;
+                v.set(value);
                 v.record = None;
+                // Computing a DEFAULT the analyzer doesn't know may fail,
+                // inside the handlers' subtransaction.
+                let certain = is_certain(&v.value);
+                if guarded && !certain {
+                    self.may_raise = true;
+                }
             }
         }
         Ok(())
@@ -1514,9 +1608,15 @@ impl Run {
             check_constant(interp, rhs, type_name)?;
         }
         let value = symbolic::eval(&Live(self, interp), rhs);
+        let guarded = self.guarded;
         if let Some(v) = self.variable_mut(s.varno) {
-            v.value = value;
+            v.set(value);
             v.record = None;
+            // Computing a value the analyzer doesn't know may fail.
+            let certain = is_certain(&v.value);
+            if guarded && !certain {
+                self.may_raise = true;
+            }
         }
         Ok(Flow::Done)
     }
@@ -1568,7 +1668,7 @@ impl Run {
                     .map(|rhs| symbolic::eval(self, rhs));
                 match (value, self.variable_mut(s.varno)) {
                     (Some(value), Some(v)) => {
-                        v.value = value;
+                        v.set(value);
                         v.record = None;
                     }
                     _ => self.forget_targets(Some(s.varno)),
@@ -1740,7 +1840,7 @@ impl Run {
                 .and_then(|v| v.default.clone())
                 .map_or(Val::known(None), |d| symbolic::eval(self, &d));
             if let Some(v) = self.variable_mut(varno) {
-                v.value = value;
+                v.set(value);
                 v.record = None;
             }
         }
@@ -2109,6 +2209,7 @@ fn run_plpgsql_routine(
         atomic,
         arguments: true,
         may_raise: false,
+        guarded: false,
         scope: Vec::new(),
         returned: None,
         superuser: None,
@@ -2118,7 +2219,7 @@ fn run_plpgsql_routine(
             .ok()
             .and_then(|i| run.variables.get_mut(i))
         {
-            v.value = args.get(i).cloned().unwrap_or_else(Val::any);
+            v.set(args.get(i).cloned().unwrap_or_else(Val::any));
         }
     }
     let flow = run.block(interp, action)?;
@@ -2288,6 +2389,7 @@ pub(crate) fn plpgsql_effects(
         atomic: true,
         arguments: true,
         may_raise: false,
+        guarded: false,
         scope: Vec::new(),
         returned: None,
         superuser: Some(superuser),
@@ -2382,6 +2484,7 @@ pub(crate) fn trigger_body_outcome(
             atomic: true,
             arguments: true,
             may_raise: false,
+            guarded: false,
             scope: Vec::new(),
             returned: None,
             superuser: None,
