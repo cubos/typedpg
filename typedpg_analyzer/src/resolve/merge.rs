@@ -606,7 +606,7 @@ fn merge_when_update(
         table_relname,
         ctx,
         params,
-        true,
+        super::assign::NullCheck::MergeUpdate,
     )?;
     Ok(match set_list {
         std::borrow::Cow::Borrowed(_) => None,
@@ -748,8 +748,14 @@ fn merge_when_insert(
             if is_sql_null_literal(val.as_ref())
                 && !discards(tc)
                 && let Some(err) = match &lands_in {
-                    Some(lands_in) => super::dml::insert_null_error(tc, snapshot, lands_in),
-                    None => null_assignment_error(tc, snapshot, table_relname, "insert"),
+                    Some(lands_in) => super::dml::insert_null_error(tc, snapshot, lands_in, None),
+                    None => null_assignment_error(
+                        tc,
+                        snapshot,
+                        table_relname,
+                        "insert",
+                        super::written_row::Firing::default(),
+                    ),
                 }
             {
                 return Err(err);

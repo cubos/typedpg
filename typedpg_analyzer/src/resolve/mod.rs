@@ -1807,13 +1807,15 @@ pub(crate) fn execution_search_path_restricted() -> bool {
 ///
 /// A domain rejecting NULL (NOT NULL, or a CHECK a NULL fails) fails as
 /// the row is built; the column's own NOT NULL only in ExecConstraints,
-/// after the BEFORE ROW triggers — one of which may replace the NULL, so
-/// the column's is not reported then.
+/// after the BEFORE ROW triggers — one of which, firing for the row as
+/// `firing` describes it, may replace the NULL, so the column's is not
+/// reported then.
 fn null_assignment_error(
     tc: &crate::pg_catalog::PgAttribute,
     snapshot: &PgCatalog,
     table_relname: &str,
     op: &'static str,
+    firing: written_row::Firing<'_>,
 ) -> Option<AnalyzeError> {
     if !executes() {
         return None;
@@ -1840,7 +1842,10 @@ fn null_assignment_error(
         .pg_class
         .get(&tc.attrelid)
         .is_some_and(|c| c.relkind == crate::pg_catalog::RelKind::View);
-    if tc.attnotnull && !on_view && !before_row_trigger_rewrites(snapshot, tc.attrelid, event) {
+    if tc.attnotnull
+        && !on_view
+        && !written_row::before_row_trigger_fires(snapshot, tc.attrelid, event, firing)
+    {
         let verb = match op {
             "insert" => "insert NULL into",
             _ => "assign NULL to",
