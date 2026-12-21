@@ -3235,6 +3235,23 @@ fn array_bounds_of_an_extension_element_type_are_not_ordered() {
     )]);
 }
 
+/// cash_in reads the session's lc_monetary, which the analyzer doesn't
+/// know: `'1.00'` is 1 under C but 100 under pt_BR. Only a whole number reads
+/// alike under every one, so `'1'` and `'1.00'` are not known to be equal.
+/// PostgreSQL under C rejects this pair: a known limitation, kept out of the
+/// mirror.
+#[test]
+fn money_spellings_that_depend_on_lc_monetary_are_not_known_equal() {
+    let mut db = PgCatalog::new().unwrap();
+    db.skip_pg_sanity();
+    db.apply_sql(
+        "CREATE TABLE t (a money) PARTITION BY LIST (a);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('1');
+         CREATE TABLE t2 PARTITION OF t FOR VALUES IN ('1.00');",
+    )
+    .expect("'1.00' is not '1' under every lc_monetary");
+}
+
 /// An array column's typmod is its elements': PostgreSQL coerces each
 /// element of a bound to it (numeric(5,2)[] rounds to 2 digits, time(0)[]
 /// to the second) before comparing.
