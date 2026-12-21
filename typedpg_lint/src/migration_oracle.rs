@@ -1760,6 +1760,7 @@ mod tests {
             rewritten: HashSet::new(),
             indexed: HashSet::new(),
             scanned: scanned.iter().copied().collect(),
+            detached_empty: false,
             before: snapshot.clone(),
             after: snapshot.clone(),
         };
