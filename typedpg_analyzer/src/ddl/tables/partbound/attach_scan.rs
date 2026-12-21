@@ -872,6 +872,13 @@ fn long_list(
     array: bool,
 ) -> Option<Expr> {
     let interp = rel.interp;
+    // A cast to a domain changes the IN list's common type: not followed.
+    if let Some(ast::Node::TypeCast(tc)) = column {
+        let target = crate::ddl::util::resolve_type_name(tc.type_name.as_ref()?, interp)?;
+        if interp.unwrap_domain(target) != target {
+            return None;
+        }
+    }
     let col = column_name(rel, column)?;
     let (_, key) = rel.keys.iter().find(|(name, _)| *name == col)?;
     // equal() holds only where both arrays come out of the same type,
@@ -954,9 +961,10 @@ fn operator_name(name: &[Option<ast::Node>]) -> Option<&str> {
 /// `schema.t.col`), under any casts to the column's own type and type
 /// modifier — coerce_type returns the column itself for its own type, and
 /// coerce_type_typmod skips a typmod it already has
-/// (src/backend/parser/parse_coerce.c). A cast to a domain over that type,
-/// or without the column's typmod, leaves a `CoerceToDomain` /
-/// `RelabelType` the proof doesn't see through.
+/// (src/backend/parser/parse_coerce.c). A cast to a domain over that type
+/// counts when the planner relabels it away ([`relabels_to`]); a cast to
+/// a domain with constraints, or without the column's typmod, leaves a
+/// `CoerceToDomain` / `RelabelType` the proof doesn't see through.
 fn column_name<'a>(rel: &Rel<'_>, node: Option<&'a ast::Node>) -> Option<&'a str> {
     let interp = rel.interp;
     match node? {
@@ -994,10 +1002,66 @@ fn column_name<'a>(rel: &Rel<'_>, node: Option<&'a ast::Node>) -> Option<&'a str
                 Some(crate::typmod::encode(interp, target, type_name).ok()??)
             };
             let attribute = interp.attribute_by_name(rel.relid, col)?;
-            (attribute.atttypid == target && attribute.atttypmod == typmod).then_some(col)
+            let own_type = attribute.atttypid == target && attribute.atttypmod == typmod;
+            let relabeled = typmod.is_none()
+                && attribute.atttypmod.is_none()
+                && relabels_to(interp, target, attribute.atttypid, attribute.attcollation);
+            (own_type || relabeled).then_some(col)
         }
         _ => None,
     }
+}
+
+/// Whether a cast to `domain` over a column of type `column` (and
+/// collation `collation`) is a mere relabel the planner takes away:
+/// `eval_const_expressions` turns a `CoerceToDomain` of a domain with no
+/// constraints into a `RelabelType`, and `applyRelabelType` drops it over
+/// the column when type, typmod and collation all come back to the
+/// column's. Every domain of the chain down to `column` must have no
+/// constraint (no `CHECK`, valid or not, and no `NOT NULL`) and no typmod;
+/// its collation must be the default or the column's (assign_collations
+/// lets the column's collation bubble up through a domain without a
+/// non-default one). The domains of `pg_catalog` and
+/// `information_schema` are left out: the seed keeps no rows of their
+/// constraints.
+fn relabels_to(
+    interp: &PgCatalog,
+    domain: crate::oid::PgTypeOid,
+    column: crate::oid::PgTypeOid,
+    collation: Option<crate::oid::PgCollationOid>,
+) -> bool {
+    let mut current = domain;
+    for _ in 0..32 {
+        if current == column {
+            return current != domain;
+        }
+        let Some(t) = interp.pg_type.get(&current) else {
+            return false;
+        };
+        let constrained = t.typnotnull
+            || interp
+                .domain_constraints
+                .get(&current)
+                .is_some_and(|c| !c.is_empty());
+        if t.typtype != crate::pg_catalog::TypType::Domain
+            || constrained
+            || t.typtypmod.is_some()
+            || t.typcollation.is_some_and(|c| {
+                c != crate::oid::PgCollationOid::from_raw(100) && Some(c) != collation
+            })
+            || matches!(
+                interp.namespace_name(t.typnamespace),
+                Some("pg_catalog" | "information_schema") | None
+            )
+        {
+            return false;
+        }
+        let Some(base) = t.typbasetype else {
+            return false;
+        };
+        current = base;
+    }
+    false
 }
 
 /// A constant a `CHECK` compares a key column with, as the key orders it —
@@ -1148,8 +1212,16 @@ fn bound_text(interp: &PgCatalog, node: Option<&ast::Node>, key: &PartKey) -> Op
 /// with a `numeric` key only — against an integer key PostgreSQL casts the
 /// column instead.
 fn folded(interp: &PgCatalog, v: &ast::Node, base: crate::oid::PgTypeOid) -> Option<Val> {
-    let value = crate::fold::fold(Some(v), interp)?.ok()?;
-    let datum = match (value, base) {
+    let Some(value) = crate::fold::fold(Some(v), interp) else {
+        // `numeric_add` & co. over constants, which the fold leaves.
+        let value = (base == oid::NUMERIC).then(|| numeric_arith(interp, v))??;
+        return Some(Val {
+            datum: Datum::Numeric(NumericKey::parse(&value.to_text())?),
+            raw: None,
+            days: false,
+        });
+    };
+    let datum = match (value.ok()?, base) {
         (crate::fold::Value::Int(i, _), oid::INT2 | oid::INT4 | oid::INT8) => Datum::Int(i),
         (crate::fold::Value::Int(i, _), oid::FLOAT8) => {
             Datum::Float(super::float_key(i64::try_from(i).ok()? as f64))
@@ -1167,6 +1239,55 @@ fn folded(interp: &PgCatalog, v: &ast::Node, base: crate::oid::PgTypeOid) -> Opt
         raw: None,
         days: false,
     })
+}
+
+/// A constant `+`, `-` or `*` (prefix `+` / `-` too) with a `numeric`
+/// side, as `numeric_add`, `numeric_sub`, `numeric_mul`, `numeric_uplus`
+/// and `numeric_uminus` compute it exactly — the planner evaluates them
+/// before predtest. An integer side is what the fold gives it (an integer
+/// overflow fails the statement: `None`). `None` for anything else, a
+/// `NaN` or an infinity, or an operator shadowed outside `pg_catalog`.
+fn numeric_arith(interp: &PgCatalog, node: &ast::Node) -> Option<crate::decimal::Decimal> {
+    use crate::decimal::Decimal;
+    match crate::fold::fold(Some(node), interp) {
+        Some(Ok(crate::fold::Value::Int(i, _))) => {
+            return Some(Decimal::int(i64::try_from(i).ok()?));
+        }
+        Some(Ok(crate::fold::Value::Numeric(raw))) => {
+            return Decimal::parse(raw.trim_matches(|c: char| c.is_ascii_whitespace()));
+        }
+        Some(Err(_)) => return None,
+        None => {}
+    }
+    let ast::Node::AExpr(e) = node else {
+        return None;
+    };
+    if e.kind != AExprKind::AexprOp {
+        return None;
+    }
+    let names = crate::expr::extract_string_fields(&e.name);
+    let op = match names.as_slice() {
+        [op] => op.as_str(),
+        [schema, op] if schema == "pg_catalog" => op.as_str(),
+        _ => return None,
+    };
+    if !matches!(op, "+" | "-" | "*") || crate::fold::shadowed(op, interp) {
+        return None;
+    }
+    let right = numeric_arith(interp, e.rexpr.as_ref()?)?;
+    let Some(left) = e.lexpr.as_ref() else {
+        return match op {
+            "+" => Some(right),
+            "-" => right.checked_neg(),
+            _ => None,
+        };
+    };
+    let left = numeric_arith(interp, left)?;
+    match op {
+        "+" => left.checked_add(right),
+        "-" => left.checked_sub(right),
+        _ => left.checked_mul(right),
+    }
 }
 
 /// A literal's text (`'2024-01-01'`, `1000`, `'x'::text`'s `x`), the cast

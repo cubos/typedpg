@@ -72,22 +72,26 @@ constraint:
 - Implied: `CHECK (id >= 1000 AND id < 2000)`, `CHECK (id BETWEEN 1000 AND
   1999)`, `CHECK (id IN (1000, 1001))`, a narrower range,
   `CHECK (NOT (id < 1000 OR id >= 2000))`, `CHECK (id::integer >= 1000 AND
-  id::integer < 2000)` on an `integer` column, `CHECK (t.id >= 1000 …)` on
-  table `t`, `CHECK (id >= +1000 AND id < 500 * 4)`. Not implied:
+  id::integer < 2000)` on an `integer` column, `CHECK (id::d_int >= 1000
+  …)` with `CREATE DOMAIN d_int AS integer` (no constraint),
+  `CHECK (t.id >= 1000 …)` on table `t`, `CHECK (id >= +1000 AND id < 500 *
+  4)`, `CHECK (n >= 999.5 + 0.5 …)` on a `numeric` column. Not implied:
   `CHECK (id > 0)`, a `NOT VALID` check, `CHECK (id::numeric >= 1000 …)` or
   `CHECK (id::bigint >= 1000 …)` on an `integer` column, a cast to a domain
-  (`id::d_int`, even where PostgreSQL proves it: a domain without
-  constraints), `CHECK (id >= 1000.0 + 0 …)` on an `integer` column.
+  with a `CHECK` or `NOT NULL`, `CHECK (id >= 1000.0 + 0 …)` on an
+  `integer` column.
 - Comparisons (`<`, `<=`, `=`, `<>`, `>=`, `>`), `IN`, `= ANY (ARRAY[…])`
   and `BETWEEN`, combined with `AND` / `OR` / `NOT`, count; anything else
   proves nothing. `NOT` is pushed down as PostgreSQL does (`NOT (id < 1000)`
   is `id >= 1000`, `NOT (a OR b)` is `NOT a AND NOT b`, `NOT (id IS NULL)` is
   `id IS NOT NULL`). The column may be cast to its own type (with its own
-  type modifier) and qualified with its table's name. Arithmetic on integer
-  constants (`+1000`, `1000 + 0`, `500 * 4`) counts as the value it
-  computes, under the same type rules as a literal; arithmetic on
-  `numeric` constants (`+1000.0`, `999.5 + 0.5`) is not folded and proves
-  nothing.
+  type modifier), or to a domain over it with no constraint or type
+  modifier and no collation other than the default or the column's
+  (PostgreSQL drops that cast), and qualified with
+  its table's name. Arithmetic on integer constants (`+1000`, `1000 + 0`,
+  `500 * 4`) counts as the value it computes, under the same type rules as
+  a literal; so does `+`, `-` or `*` on `numeric` constants (`+1000.0`,
+  `999.5 + 0.5`) compared with a `numeric` column.
 - A list of more than 100 values (`IN (…)` or `= ANY (ARRAY[…])`) is proven
   only by a `CHECK` with the identical list: the same values in the same
   order, of the key's type, without duplicates or `NULL` — and never for a

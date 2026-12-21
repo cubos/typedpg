@@ -8830,7 +8830,7 @@ mod tests {
                 true,
             ),
             // A domain without constraints is relabeled away by the
-            // planner (PostgreSQL proves it); the rule still reports.
+            // planner: PostgreSQL proves it.
             (
                 id,
                 range,
@@ -8840,6 +8840,62 @@ mod tests {
                 ),
                 thousands.to_owned(),
                 false,
+                false,
+            ),
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_int AS integer; CREATE DOMAIN d_d_int AS d_int; {}",
+                    check("id::d_d_int >= 1000 AND id::d_d_int < 2000")
+                ),
+                thousands.to_owned(),
+                false,
+                false,
+            ),
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_int AS integer NOT NULL; {}",
+                    check("id::d_int >= 1000 AND id::d_int < 2000")
+                ),
+                thousands.to_owned(),
+                true,
+                true,
+            ),
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_big AS bigint; {}",
+                    check("id::d_big >= 1000 AND id::d_big < 2000")
+                ),
+                thousands.to_owned(),
+                true,
+                true,
+            ),
+            (
+                "id text NOT NULL COLLATE \"C\"",
+                "RANGE (id)",
+                format!(
+                    "CREATE DOMAIN d_text AS text; {}",
+                    check("id::d_text >= 'a' AND id::d_text < 'b'")
+                ),
+                "FOR VALUES FROM ('a') TO ('b')".to_owned(),
+                false,
+                false,
+            ),
+            // A domain's own non-default collation is the cast's.
+            (
+                "id text NOT NULL COLLATE \"C\"",
+                "RANGE (id)",
+                format!(
+                    "CREATE DOMAIN d_text AS text COLLATE \"POSIX\"; {}",
+                    check("id::d_text >= 'a' AND id::d_text < 'b'")
+                ),
+                "FOR VALUES FROM ('a') TO ('b')".to_owned(),
+                true,
                 true,
             ),
             (
@@ -8878,22 +8934,29 @@ mod tests {
             (id, range, check("id >= +1000 AND id < +2000"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000 + 0 AND id < 500 * 4"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000.0 + 0 AND id < 2000"), thousands.to_owned(), true, true),
-            // Arithmetic on numeric constants is not folded: PostgreSQL
-            // proves these, the rule reports (the safe direction).
+            // Arithmetic on numeric constants, folded as the planner does.
             (
                 "id numeric NOT NULL",
                 range,
                 check("id >= +1000.0 AND id < 2000"),
                 thousands.to_owned(),
                 false,
-                true,
+                false,
             ),
             (
                 "id numeric NOT NULL",
                 range,
-                check("id >= 999.5 + 0.5 AND id < 2000"),
+                check("id >= 999.5 + 0.5 AND id < 4000.0 * 0.5"),
                 thousands.to_owned(),
                 false,
+                false,
+            ),
+            (
+                "id numeric NOT NULL",
+                range,
+                check("id >= 999.5 + 0.4 AND id < 2000"),
+                thousands.to_owned(),
+                true,
                 true,
             ),
             // F: more than 100 values, proven only by the same list.

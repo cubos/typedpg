@@ -561,7 +561,7 @@ fn int_oid(t: IntType) -> PgTypeOid {
 /// Whether an operator named `op` exists outside `pg_catalog`: a search
 /// path listing its schema before `pg_catalog` would resolve to it, so
 /// the built-in arithmetic isn't certain.
-fn shadowed(op: &str, snapshot: &PgCatalog) -> bool {
+pub(crate) fn shadowed(op: &str, snapshot: &PgCatalog) -> bool {
     snapshot
         .pg_operator
         .values()
