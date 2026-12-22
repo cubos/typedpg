@@ -39,7 +39,7 @@ oxc_ast = "0.162"
 oxc_ast_visit = "0.162"
 oxc_semantic = "0.162"
 oxc_allocator = "0.162"
-oxc_span = "0.162"
+oxc_span = "0.164"
 oxc_syntax = "0.162"
 oxc_resolver = "11.24"
 
