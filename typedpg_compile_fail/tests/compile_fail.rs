@@ -18,6 +18,17 @@ fn bless() -> bool {
 
 #[test]
 fn compile_fail_snapshots() {
+    check_snapshots("compile-fail", &[], bless());
+}
+
+/// The same errors, at the same places, when a build script recorded the
+/// queries (`typedpg_build::record_queries`).
+#[test]
+fn compile_fail_snapshots_with_recorded_queries() {
+    check_snapshots("compile-fail-recorded", &["--features", "record"], false);
+}
+
+fn check_snapshots(target_dir: &str, arguments: &[&str], bless: bool) {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = crate_dir.parent().expect("workspace root");
     let fixture = crate_dir.join("fixture");
@@ -35,13 +46,14 @@ fn compile_fail_snapshots() {
     let cases = case_names(&fixture.join("src/bin"));
     assert!(!cases.is_empty(), "no cases under fixture/src/bin");
 
-    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("compile-fail");
+    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(target_dir);
     // rustc's own help and note lines change between releases, so the
     // snapshots are checked with one pinned toolchain, whatever runs the
     // tests: bump TOOLCHAIN (and CI's install step) and re-bless together.
     let output = Command::new("rustup")
         .args(["run", TOOLCHAIN, "cargo"])
         .args(["check", "--bins", "--keep-going", "--message-format=json"])
+        .args(arguments)
         .arg("--manifest-path")
         .arg(fixture.join("Cargo.toml"))
         .arg("--target-dir")
@@ -113,7 +125,7 @@ fn compile_fail_snapshots() {
             failures.push(format!("{case}: expected a compile error, got none"));
             continue;
         }
-        if bless() {
+        if bless {
             std::fs::create_dir_all(&expected_dir).expect("create expected/");
             std::fs::write(&path, &actual).expect("write snapshot");
             continue;
@@ -138,7 +150,7 @@ fn compile_fail_snapshots() {
             let file = entry.file_name().to_string_lossy().into_owned();
             let stem = file.strip_suffix(".stderr").unwrap_or(&file);
             if !cases.iter().any(|c| c == stem && !c.starts_with("pass_")) {
-                if bless() {
+                if bless {
                     std::fs::remove_file(entry.path()).expect("remove stale snapshot");
                 } else {
                     failures.push(format!("stale snapshot without a case: {file}"));

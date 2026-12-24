@@ -3649,6 +3649,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "typedpg_build"
+version = "0.10.0"
+dependencies = [
+ "proc-macro2",
+ "serde_json",
+ "sha2",
+ "syn 3.0.10",
+ "tempfile",
+ "toml",
+ "typedpg_analyzer",
+ "typedpg_core",
+]
+
+[[package]]
 name = "typedpg_cli"
 version = "0.10.0"
 dependencies = [
@@ -3666,6 +3680,7 @@ dependencies = [
  "toml",
  "typedpg",
  "typedpg_analyzer",
+ "typedpg_build",
  "typedpg_core",
  "typedpg_lint",
  "typedpg_test_support",

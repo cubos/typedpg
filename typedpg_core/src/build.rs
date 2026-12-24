@@ -33,6 +33,11 @@
 //! [build-dependencies]
 //! typedpg = "0.8"
 //! ```
+//!
+//! The crate is then compiled again at every migration, whatever it changes.
+//! `typedpg_build::record_queries` is the alternative for a workspace built
+//! with a compiler cache: the crate is compiled again only when one of its
+//! queries is affected.
 
 use std::path::{Path, PathBuf};
 

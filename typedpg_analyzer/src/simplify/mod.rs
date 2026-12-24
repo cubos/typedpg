@@ -10,6 +10,7 @@
 //! own the proof that a rewrite returns the same rows; the driver only
 //! guards against a rewrite that changes the query's shape.
 
+use serde::{Deserialize, Serialize};
 use typedpg_pg_query::ast::ParseResult;
 
 use crate::pg_catalog::PgCatalog;
@@ -50,7 +51,7 @@ pub(crate) struct Candidate {
 }
 
 /// A simplification rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Rule {
     /// `x NOT IN (SELECT y …)` → `NOT EXISTS (… WHERE x = y)` when neither
     /// side can be NULL.
@@ -100,7 +101,7 @@ impl std::fmt::Display for Rule {
 }
 
 /// A simplification applied to a query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedSimplification {
     pub rule: Rule,
     /// The SQL before this rewrite (post-lex, `$n` placeholders).

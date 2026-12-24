@@ -72,6 +72,8 @@ fn main() {
 
 Without it everything still works — you just have to invalidate the build manually after adding a migration.
 
+In a workspace with many crates, see [Keeping migrations from recompiling every crate](#keeping-migrations-from-recompiling-every-crate).
+
 ## Compile-time error detection
 
 Errors in your SQL are caught at build time, not at runtime:
@@ -1230,6 +1232,62 @@ opt-level = 3
 ```
 
 Measured on a schema of ~300 tables: replaying the migrations goes from ~0.5 s to ~0.2 s per crate build, and analyzing a query from ~0.3 ms to ~0.04 ms.
+
+### Keeping migrations from recompiling every crate
+
+`sql!` depends on every migration, so a new one recompiles every crate that has a query, even those it doesn't affect. With a compiler cache, `typedpg_build` avoids it: the build script checks the crate's queries before it is compiled and records the result, and the crate depends on that record instead of the migrations. A migration that changes none of a crate's queries leaves the record as it was, and the cache returns the previous compilation.
+
+To adopt it, change the build script of each crate, once:
+
+```rust
+// build.rs
+fn main() {
+    typedpg_build::record_queries(); // instead of typedpg::build::track_migrations()
+}
+```
+
+```toml
+# The crate's Cargo.toml
+[build-dependencies]
+typedpg_build = "0.10"           # instead of typedpg
+
+# The workspace's Cargo.toml: the check runs in build scripts, which Cargo
+# doesn't optimize by default
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+```
+
+There is nothing to run and nothing to commit: the record lives in `target/`. Errors are the same, at the same place. Going back is restoring the previous build script.
+
+**It needs a cache.** Cargo runs `rustc` again whenever a build script ran, so something must recognize that the inputs are the same. Without one of these there is no gain:
+
+| | What it takes |
+|---|---|
+| [sccache](https://github.com/mozilla/sccache): `RUSTC_WRAPPER=sccache`, `CARGO_INCREMENTAL=0` | A cache directory or server, shared between machines if you want. |
+| The compiler's incremental mode: the default in dev builds, `CARGO_INCREMENTAL=1` in release | The `target` directory kept between builds, and larger. A release binary may be less optimized. |
+
+Measured on a chain of 10 crates with 500 queries, in release on 8 cores, after a migration that affects none of them, the check included:
+
+| | 60 migrations | 300 migrations |
+|---|---|---|
+| `track_migrations()`, with sccache | 45 s | 53 s |
+| `record_queries()`, with sccache | 4 s | 5 s |
+| `record_queries()`, incremental mode | 8 s | |
+
+Each crate's build script carries the analyzer: about 28 MB per crate in `target/`.
+
+**What keeps a crate from the gain.** A query the build script can't read in the sources is checked by `sql!` as before. That is always correct, but the crate is compiled again at every migration, and so may be the crates that depend on it:
+
+- a `sql!` inside a `macro_rules!` — the build prints a warning. The crates that call the macro are the ones that lose;
+- a `sql!` that other generated code or an `include!` brings, or one renamed in the import (`use typedpg::sql as query`);
+- `embed_migrations!`, which puts the migrations in the binary: keep it in a crate the others don't depend on.
+
+The crates that depend on a crate that did change may be recompiled too, and linking the executables is never cached. Queries in tests, examples and benches are always checked by `sql!`, so editing a test doesn't recompile the library.
+
+In an editor, an edited migration shows up in the queries when the build script runs again (on save, with rust-analyzer's defaults).
 
 ## Requirements
 

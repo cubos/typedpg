@@ -16,6 +16,7 @@ mod include_path;
 mod migrations_hash;
 mod pg_type_map;
 mod query_macro;
+mod recorded;
 mod refinement_doc;
 
 /// Compile-time verified SQL query with named parameters.

@@ -7,6 +7,7 @@ members = [
     "typedpg",
     "typedpg_core",
     "typedpg_macros",
+    "typedpg_build",
     "typedpg_analyzer",
     "typedpg_lint",
     "typedpg_cli",

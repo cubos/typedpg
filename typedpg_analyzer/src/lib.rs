@@ -80,11 +80,15 @@ pub use pg_sanity::{
     CLAIM_VIOLATED, Divergence, DivergenceKind, LintProbe, LintProbeResult, SoundnessStats,
 };
 mod range_input;
+#[doc(hidden)]
+pub mod record;
 mod refine;
 mod refine_bounds;
 mod reg_input;
 mod regex_input;
 mod resolve;
+#[doc(hidden)]
+pub mod schema;
 mod scope;
 mod seed;
 mod simplify;

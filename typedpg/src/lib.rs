@@ -118,6 +118,10 @@
 //! recompile when their contents change. See the [`build`] module for
 //! details.
 //!
+//! In a workspace with many crates, the `typedpg_build` crate's
+//! `record_queries()` replaces it, so that a compiler cache such as sccache
+//! reuses the crates whose queries a migration doesn't affect.
+//!
 //! # The `sql!` macro
 //!
 //! The macro verifies your SQL at compile time and generates an anonymous struct

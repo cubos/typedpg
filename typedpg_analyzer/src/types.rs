@@ -12,6 +12,7 @@
 //! has one nullable element and one not). An `Array` carries what the
 //! analysis knows about its elements' nullability the same way.
 
+use serde::{Deserialize, Serialize};
 use typedpg_core::QualifiedName;
 
 /// PostgreSQL's `format_type` spelling of a `pg_catalog` type, as messages
@@ -62,7 +63,7 @@ fn typmod_suffix(name: &str, typmod: i32) -> Option<String> {
 /// the field's name, its resolved [`Type`], whether the value at that
 /// position can be NULL, and what the analysis knows of its non-NULL
 /// values (as [`crate::AnalyzedColumn`] does of a column's).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordField {
     pub name: String,
     pub ty: Type,
@@ -97,7 +98,7 @@ pub struct RecordField {
 /// - `AnonymousRecord` — the unnamed row type produced by `ROW(...)` or a
 ///   subquery without a registered composite, carrying its named field
 ///   list with per-field nullability.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {
     Basic {
         schema: String,

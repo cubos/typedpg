@@ -20,6 +20,7 @@ use syn::visit::Visit;
 use syn::{
     Arm, Block, Expr, ExprForLoop, ExprIf, ExprWhile, Ident, LitStr, Macro, Pat, Stmt, Token,
 };
+use typedpg_build::arguments::{parse_copy_in_arguments, parse_sql_arguments};
 
 /// A query found at one `sql!` site.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -610,57 +611,6 @@ fn receiver_macro(expr: &Expr) -> Option<&Macro> {
     }
 }
 
-/// The `db = name` and `role = "name"` prefixes of a macro's arguments.
-type Prefixes = (Option<String>, Option<String>);
-
-/// `[db = name,] [role = "name",]` (in either order) from the macro
-/// arguments, as the macro's `parse_prefixes` reads them.
-fn parse_prefixes(input: ParseStream<'_>) -> syn::Result<Prefixes> {
-    let (mut db, mut role) = (None, None);
-    while input.peek(Ident) {
-        let fork = input.fork();
-        let ident: Ident = fork.parse()?;
-        if !fork.peek(Token![=]) {
-            break;
-        }
-        if ident == "db" {
-            let _: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            let name: Ident = input.parse()?;
-            input.parse::<Token![,]>()?;
-            db = Some(name.to_string());
-        } else if ident == "role" {
-            let _: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            let name: LitStr = input.parse()?;
-            input.parse::<Token![,]>()?;
-            role = Some(name.value());
-        } else {
-            break;
-        }
-    }
-    Ok((db, role))
-}
-
-/// `(prefixes, sql, rest)` from `[db = name,] [role = "name",] executor,
-/// "SQL", …`: the literal, and the tokens after it. The literal is an error
-/// when the argument is not a string literal: the macro rejects it.
-fn parse_sql_arguments(
-    tokens: TokenStream,
-) -> Option<(Prefixes, syn::Result<LitStr>, TokenStream)> {
-    let parser =
-        |input: ParseStream<'_>| -> syn::Result<(Prefixes, syn::Result<LitStr>, TokenStream)> {
-            let prefixes = parse_prefixes(input)?;
-            let _: Expr = input.parse()?;
-            input.parse::<Token![,]>()?;
-            let sql = input.parse::<LitStr>();
-            // Whatever follows the literal: the `sql!` bindings.
-            let rest: TokenStream = input.parse()?;
-            Ok((prefixes, sql, rest))
-        };
-    parser.parse2(tokens).ok()
-}
-
 /// The bindings after the literal, as the macro's `QueryInput::parse` reads
 /// them: each is preceded by a comma and is a bare `name` or `name = expr`.
 fn parse_bindings(text: &str, tokens: TokenStream) -> Option<Vec<Binding>> {
@@ -719,21 +669,6 @@ fn binding_value(expr: &Expr) -> BindingValue {
         return BindingValue::Other;
     }
     BindingValue::Variable(name)
-}
-
-/// `(prefixes, target)` from `[db = name,] [role = "name",] executor,
-/// "table (columns)", …`, the same grammar as the macro's `CopyInInput`.
-fn parse_copy_in_arguments(tokens: TokenStream) -> Option<(Prefixes, LitStr)> {
-    let parser = |input: ParseStream<'_>| -> syn::Result<(Prefixes, LitStr)> {
-        let prefixes = parse_prefixes(input)?;
-        let _: Expr = input.parse()?;
-        input.parse::<Token![,]>()?;
-        let target: LitStr = input.parse()?;
-        // The source and its `{ fields }` are irrelevant here.
-        let _: TokenStream = input.parse()?;
-        Ok((prefixes, target))
-    };
-    parser.parse2(tokens).ok()
 }
 
 /// The literal at byte `start` of `text`, as written.
