@@ -201,6 +201,10 @@ reuses a crate no migration affected. What must hold:
   analysis is the one the macro would have made. A statement that fails is not
   recorded: the macro reports it.
 
+- **What the analysis reads is in `inputs_hash`** (`typedpg_build/src/lib.rs`):
+  the build script, which runs at every source change, reuses its previous
+  record while that hash is the same.
+
 `typedpg_build/tests/cache.rs` proves it with a real sccache (skipped when it
 is not in the `PATH`, required with `TYPEDPG_REQUIRE_SCCACHE=1`).
 

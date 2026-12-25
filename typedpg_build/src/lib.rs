@@ -77,7 +77,7 @@ use typedpg_analyzer::record::{
     CopyTarget, FILE_NAME, HASH_ENV, RecordBuilder, RecordedConfig, RecordedQuery,
 };
 use typedpg_analyzer::schema::{self, AnalysisSettings};
-use typedpg_core::config::Config;
+use typedpg_core::config::{Config, ResolvedConfig};
 
 use crate::source::{Kind, Sources, Statement};
 
@@ -107,13 +107,18 @@ pub fn record_queries() {
         )
     };
     let crate_dir = variable("CARGO_MANIFEST_DIR");
-    let path = variable("OUT_DIR").join(FILE_NAME);
-    let output = check(&crate_dir);
-    if let Some(record) = &output.record {
-        std::fs::write(&path, record)
-            .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
-    }
-    print!("{}", output.directives());
+    let out_dir = variable("OUT_DIR");
+    print!("{}", check(&crate_dir, &out_dir, &analyzer()).directives());
+}
+
+/// What tells this build script's executable, and so the analyzer in it,
+/// from another build of it: its size and modification time. Cargo keeps
+/// `OUT_DIR` when it builds the script again.
+fn analyzer() -> String {
+    let metadata = std::env::current_exe().and_then(std::fs::metadata);
+    let stamp = metadata.and_then(|m| Ok((m.len(), m.modified()?)));
+    // Without one, nothing is reused.
+    stamp.map_or_else(|_| String::new(), |stamp| format!("{stamp:?}"))
 }
 
 /// What the build script does for a crate.
@@ -122,6 +127,8 @@ struct Output {
     warnings: Vec<String>,
     /// The record; none when the configuration can't be read.
     record: Option<String>,
+    /// Whether the record is the one of a previous run.
+    reused: bool,
 }
 
 impl Output {
@@ -134,29 +141,28 @@ impl Output {
             let _ = writeln!(out, "cargo:warning={warning}");
         }
         if let Some(record) = &self.record {
-            let _ = write!(out, "cargo:rustc-env={HASH_ENV}=");
-            for byte in Sha256::digest(record.as_bytes()).iter() {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push('\n');
+            let hash = hex(Sha256::digest(record));
+            let _ = writeln!(out, "cargo:rustc-env={HASH_ENV}={hash}");
         }
         out
     }
 }
 
-fn check(crate_dir: &Path) -> Output {
+/// Checks the crate at `crate_dir` and writes its record to `out_dir`.
+/// `analyzer` tells the analyzer from another one; empty when unknown.
+fn check(crate_dir: &Path, out_dir: &Path, analyzer: &str) -> Output {
     let manifest = crate_dir.join("Cargo.toml");
     let sources = source::read(crate_dir);
-    let mut watched = vec![manifest.clone()];
-    watched.extend(sources.files.iter().cloned());
-    let warnings = warnings(&sources, crate_dir);
+    let mut output = Output {
+        watched: vec![manifest.clone()],
+        warnings: warnings(&sources, crate_dir),
+        record: None,
+        reused: false,
+    };
+    output.watched.extend(sources.files.iter().cloned());
     // The macros report a configuration that can't be read.
     let Ok(config) = Config::from_cargo_toml(&manifest) else {
-        return Output {
-            watched,
-            warnings,
-            record: None,
-        };
+        return output;
     };
 
     // Every database's, used or not: the macros read the migrations of the
@@ -168,27 +174,123 @@ fn check(crate_dir: &Path) -> Output {
         };
         for dir in schema::migration_dirs(&resolved, crate_dir) {
             // Cargo watches a directory's files, those to come included.
-            if !watched.contains(&dir) {
-                watched.push(dir);
+            if !output.watched.contains(&dir) {
+                output.watched.push(dir);
             }
         }
     }
 
-    let mut databases: BTreeMap<Option<String>, Vec<Statement>> = BTreeMap::new();
+    let mut statements: BTreeMap<Option<String>, Vec<Statement>> = BTreeMap::new();
     for statement in sources.statements {
-        databases
+        statements
             .entry(statement.db.clone())
             .or_default()
             .push(statement);
     }
-    let mut record = RecordBuilder::default();
-    for (name, statements) in &databases {
-        check_database(&config, name.as_deref(), statements, crate_dir, &mut record);
+    let databases: Vec<Database<'_>> = statements
+        .into_iter()
+        .filter_map(|(name, statements)| Database::read(&config, name, statements, crate_dir))
+        .collect();
+
+    let kept = Kept::new(out_dir, inputs_hash(analyzer, &databases));
+    if let Some(record) = kept.record() {
+        output.record = Some(record);
+        output.reused = true;
+        return output;
     }
-    Output {
-        watched,
-        warnings,
-        record: Some(record.finish()),
+    let mut record = RecordBuilder::default();
+    for database in &databases {
+        database.check(&mut record);
+    }
+    let record = record.finish();
+    kept.keep(&record);
+    output.record = Some(record);
+    output
+}
+
+fn hex(digest: impl AsRef<[u8]>) -> String {
+    let mut out = String::new();
+    for byte in digest.as_ref() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The hash of everything the record is made from.
+fn inputs_hash(analyzer: &str, databases: &[Database<'_>]) -> Option<String> {
+    if analyzer.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    // Each with its length, so that two lists never read as the same text.
+    let mut add = |part: &str| {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    };
+    add(analyzer);
+    for database in databases {
+        add(&format!(
+            "{:?} {:?} {} {} {}",
+            database.name,
+            RecordedConfig::of(&database.config),
+            database.config.migrations_use_transaction(),
+            database.migrations.len(),
+            database.statements.len(),
+        ));
+        for (path, sql) in &database.migrations {
+            add(path);
+            add(sql);
+        }
+        for statement in &database.statements {
+            add(&format!("{statement:?}"));
+        }
+    }
+    Some(hex(hasher.finalize()))
+}
+
+/// The record of the previous run, and what it was made from.
+///
+/// The build script runs whenever a source file changes, mostly with the
+/// same queries. What the record was made from is kept beside `OUT_DIR`,
+/// not in it: it changes at every migration, and a build system that takes
+/// `OUT_DIR` as an input of the crate would compile it again.
+struct Kept {
+    record: PathBuf,
+    note: PathBuf,
+    inputs: Option<String>,
+}
+
+impl Kept {
+    fn new(out_dir: &Path, inputs: Option<String>) -> Self {
+        Kept {
+            record: out_dir.join(FILE_NAME),
+            note: out_dir.with_file_name("typedpg_query_record.inputs"),
+            inputs,
+        }
+    }
+
+    /// The note of `record` made from these inputs.
+    fn note(&self, record: &str) -> Option<String> {
+        let inputs = self.inputs.as_ref()?;
+        Some(format!("{inputs} {}", hex(Sha256::digest(record))))
+    }
+
+    /// The previous run's record, when it was made from the same inputs and
+    /// is as it was written.
+    fn record(&self) -> Option<String> {
+        let note = std::fs::read_to_string(&self.note).ok()?;
+        let record = std::fs::read_to_string(&self.record).ok()?;
+        (self.note(&record)? == note).then_some(record)
+    }
+
+    fn keep(&self, record: &str) {
+        std::fs::write(&self.record, record)
+            .unwrap_or_else(|e| panic!("failed to write {}: {e}", self.record.display()));
+        // Without a note, the next run checks the queries again.
+        let _ = match self.note(record) {
+            Some(note) => std::fs::write(&self.note, note),
+            None => std::fs::remove_file(&self.note),
+        };
     }
 }
 
@@ -213,67 +315,88 @@ enum Checked {
     CopyIn(CopyTarget),
 }
 
-/// Records those of `statements`, all of the database `name`, that are
-/// right.
-fn check_database(
-    config: &Config,
-    name: Option<&str>,
-    statements: &[Statement],
-    crate_dir: &Path,
-    record: &mut RecordBuilder,
-) {
-    let Ok(resolved) = config.resolve(name) else {
-        return;
-    };
-    let dirs = schema::migration_dirs(&resolved, crate_dir);
-    let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    // A panic of the analyzer's is the macros' to report too.
-    let catalog = catch_unwind(|| {
-        let use_transaction = resolved.migrations_use_transaction();
-        let catalog = schema::build_catalog(&dirs, crate_dir, use_transaction)
-            .ok()?
-            .ok()?;
-        AnalysisSettings::of(&resolved).apply(&catalog).ok()
-    });
-    let Ok(Some(catalog)) = catalog else {
-        return;
-    };
+/// A database with statements to check, and all their analysis reads.
+struct Database<'c> {
+    name: Option<String>,
+    config: ResolvedConfig<'c>,
+    /// The migrations, `(path, content)`, in the order they apply.
+    migrations: Vec<(String, String)>,
+    statements: Vec<Statement>,
+}
 
-    let roles = |statement: &Statement| match &statement.role {
-        Some(role) => vec![role.clone()],
-        None => resolved.roles().to_vec(),
-    };
-    let next = AtomicUsize::new(0);
-    let found = Mutex::new(Vec::with_capacity(statements.len()));
-    let work = || {
-        while let Some(statement) = statements.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let roles = roles(statement);
-            let checked = catch_unwind(AssertUnwindSafe(|| {
-                check_statement(&catalog, statement, &roles)
-            }));
-            if let Ok(Some(checked)) = checked {
-                let mut found = found.lock().expect("no thread panics holding it");
-                found.push((roles, statement, checked));
+impl<'c> Database<'c> {
+    /// `None` when the database or its migrations can't be read, which the
+    /// macros report.
+    fn read(
+        config: &'c Config,
+        name: Option<String>,
+        statements: Vec<Statement>,
+        crate_dir: &Path,
+    ) -> Option<Self> {
+        let config = config.resolve(name.as_deref()).ok()?;
+        let dirs = schema::migration_dirs(&config, crate_dir);
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let migrations = schema::collect_migration_files(&dirs, crate_dir).ok()?;
+        Some(Database {
+            name,
+            config,
+            migrations,
+            statements,
+        })
+    }
+
+    /// Records the statements that are right.
+    fn check(&self, record: &mut RecordBuilder) {
+        // A panic of the analyzer's is the macros' to report too.
+        let catalog = catch_unwind(AssertUnwindSafe(|| {
+            let use_transaction = self.config.migrations_use_transaction();
+            let catalog = schema::apply_migrations(&self.migrations, use_transaction)
+                .ok()?
+                .ok()?;
+            AnalysisSettings::of(&self.config).apply(&catalog).ok()
+        }));
+        let Ok(Some(catalog)) = catalog else {
+            return;
+        };
+
+        let roles = |statement: &Statement| match &statement.role {
+            Some(role) => vec![role.clone()],
+            None => self.config.roles().to_vec(),
+        };
+        let next = AtomicUsize::new(0);
+        let found = Mutex::new(Vec::with_capacity(self.statements.len()));
+        let work = || {
+            while let Some(statement) = self.statements.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let roles = roles(statement);
+                let checked = catch_unwind(AssertUnwindSafe(|| {
+                    check_statement(&catalog, statement, &roles)
+                }));
+                if let Ok(Some(checked)) = checked {
+                    let mut found = found.lock().expect("no thread panics holding it");
+                    found.push((roles, statement, checked));
+                }
             }
-        }
-    };
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 1..threads.min(MAX_THREADS).min(statements.len()) {
-            // The stack of the thread rustc expands macros in.
-            let _ = std::thread::Builder::new()
-                .stack_size(8 << 20)
-                .spawn_scoped(scope, work);
-        }
-        work();
-    });
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|scope| {
+            for _ in 1..threads.min(MAX_THREADS).min(self.statements.len()) {
+                // The stack of the thread rustc expands macros in.
+                let _ = std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, work);
+            }
+            work();
+        });
 
-    let config = RecordedConfig::of(&resolved);
-    for (roles, statement, checked) in found.into_inner().expect("no thread panics holding it") {
-        let text = statement.text.clone();
-        match checked {
-            Checked::Query(query) => record.query(name, &config, roles, text, query),
-            Checked::CopyIn(target) => record.copy_in(name, &config, roles, text, target),
+        let name = self.name.as_deref();
+        let config = RecordedConfig::of(&self.config);
+        for (roles, statement, checked) in found.into_inner().expect("no thread panics holding it")
+        {
+            let text = statement.text.clone();
+            match checked {
+                Checked::Query(query) => record.query(name, &config, roles, text, query),
+                Checked::CopyIn(target) => record.copy_in(name, &config, roles, text, target),
+            }
         }
     }
 }
@@ -292,5 +415,102 @@ fn check_statement(
             let target = schema::analyze_copy_in(catalog, &statement.text, roles).ok()?;
             Some(Checked::CopyIn(target.into()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANIFEST: &str = "[package]\nname = \"x\"\n";
+    const LIB: &str = "fn f() { sql!(pool, \"SELECT id FROM t\"); }";
+
+    struct Crate(tempfile::TempDir);
+
+    impl Crate {
+        fn new() -> Self {
+            let made = Crate(tempfile::tempdir().unwrap());
+            made.write("Cargo.toml", MANIFEST);
+            made.write("src/lib.rs", LIB);
+            made.write("migrations/0001_t.sql", "CREATE TABLE t (id int NOT NULL);");
+            std::fs::create_dir_all(made.0.path().join("target/out")).unwrap();
+            made
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.0.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// Whether the record is reused; what it says is always what a
+        /// first run would.
+        fn reuses(&self, analyzer: &str) -> bool {
+            let output = check(self.0.path(), &self.0.path().join("target/out"), analyzer);
+            let fresh = self.0.path().join("fresh/out");
+            std::fs::create_dir_all(&fresh).unwrap();
+            let first = check(self.0.path(), &fresh, "");
+            assert!(!first.reused);
+            assert_eq!(output.directives(), first.directives());
+            assert_eq!(
+                std::fs::read_to_string(self.0.path().join("target/out").join(FILE_NAME)).ok(),
+                output.record
+            );
+            output.reused
+        }
+    }
+
+    #[test]
+    fn the_queries_are_checked_again_only_when_something_they_depend_on_changes() {
+        let made = Crate::new();
+        assert!(!made.reuses("a"));
+        assert!(made.reuses("a"));
+        // Code around the same query.
+        made.write("src/lib.rs", &format!("fn g() {{}}\n{LIB}"));
+        assert!(made.reuses("a"));
+
+        let change = |path: &str, text: &str| {
+            made.write(path, text);
+            assert!(!made.reuses("a"), "{path}: {text}");
+            assert!(made.reuses("a"), "{path}: {text}");
+        };
+        change(
+            "src/lib.rs",
+            &LIB.replace("SELECT id", "SELECT id + 1 AS n"),
+        );
+        change("src/lib.rs", LIB);
+        change("migrations/0002_u.sql", "CREATE TABLE u ();");
+        change(
+            "migrations/0002_u.sql",
+            "ALTER TABLE t ALTER id DROP NOT NULL;",
+        );
+        for configuration in [
+            "simplify = false",
+            "types = { mood = \"crate::Mood\" }",
+            "migrations = { use_transaction = false }",
+            "database = { roles = [\"pg_monitor\"] }",
+        ] {
+            let manifest = format!("{MANIFEST}[package.metadata.typedpg]\n{configuration}\n");
+            change("Cargo.toml", &manifest);
+        }
+        change("Cargo.toml", MANIFEST);
+
+        // A query that is wrong is not recorded, and stays so.
+        change("migrations/0003_v.sql", "DROP TABLE t;");
+        std::fs::remove_file(made.0.path().join("migrations/0003_v.sql")).unwrap();
+        assert!(!made.reuses("a"));
+    }
+
+    #[test]
+    fn a_record_from_another_analyzer_or_altered_is_not_reused() {
+        let made = Crate::new();
+        assert!(!made.reuses("a"));
+        assert!(!made.reuses("b"));
+        assert!(made.reuses("b"));
+        made.write(&format!("target/out/{FILE_NAME}"), "{}");
+        assert!(!made.reuses("b"));
+        // Unknown: never.
+        assert!(!made.reuses(""));
+        assert!(!made.reuses(""));
     }
 }

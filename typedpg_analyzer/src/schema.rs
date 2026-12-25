@@ -71,11 +71,18 @@ pub fn build_catalog(
     crate_dir: &Path,
     use_transaction: bool,
 ) -> Result<Result<PgCatalog, MigrationFailure>, String> {
-    let migrations = collect_migration_files(dirs, crate_dir)?;
+    apply_migrations(&collect_migration_files(dirs, crate_dir)?, use_transaction)
+}
+
+/// [`build_catalog`], from the migrations [`collect_migration_files`] read.
+pub fn apply_migrations(
+    migrations: &[(String, String)],
+    use_transaction: bool,
+) -> Result<Result<PgCatalog, MigrationFailure>, String> {
     let mut catalog =
         PgCatalog::new().map_err(|e| format!("failed to load embedded PG catalog seed: {e}"))?;
     catalog.set_migrations_use_transaction(use_transaction);
-    for (filename, sql) in &migrations {
+    for (filename, sql) in migrations {
         if let Err(e) = catalog.apply_migration(filename, sql) {
             let full = e.to_string();
             let summary = full.lines().next().unwrap_or_default().to_owned();
@@ -93,7 +100,7 @@ pub fn build_catalog(
 ///
 /// Returns `(path, content)` pairs sorted by file name (whatever the
 /// directory), `path` in the form diagnostics show.
-fn collect_migration_files(
+pub fn collect_migration_files(
     dirs: &[&Path],
     crate_dir: &Path,
 ) -> Result<Vec<(String, String)>, String> {
