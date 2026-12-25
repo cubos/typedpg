@@ -98,6 +98,20 @@ impl Decimal {
         (self.m % unit == 0).then_some(self.m / unit)
     }
 
+    /// The value as `numeric_out` writes it at this scale (`1000.0`,
+    /// `-0.50`).
+    pub(crate) fn to_text(self) -> String {
+        let scale = self.scale as usize;
+        let digits = format!("{:0>width$}", self.m.unsigned_abs(), width = scale + 1);
+        let (int, frac) = digits.split_at(digits.len() - scale);
+        let sign = if self.m < 0 { "-" } else { "" };
+        if frac.is_empty() {
+            format!("{sign}{int}")
+        } else {
+            format!("{sign}{int}.{frac}")
+        }
+    }
+
     pub(crate) fn is_zero(self) -> bool {
         self.m == 0
     }

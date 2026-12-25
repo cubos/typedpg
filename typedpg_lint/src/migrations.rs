@@ -2014,11 +2014,11 @@ impl MigrationLinter<'_> {
 
     /// `ATTACH PARTITION` scans the partition (under ACCESS EXCLUSIVE) to
     /// check every row fits the bound, unless its constraints imply the
-    /// partition constraint (PartConstraintImpliedByRelConstraint). The
-    /// lint does not build the partition constraint from the bound to prove
-    /// the implication: it takes any valid, enforced CHECK on the partition
-    /// that reads a partition key column as one that implies it, and
-    /// reports only a partition with none.
+    /// partition constraint (PartConstraintImpliedByRelConstraint), which
+    /// the analyzer proves as PostgreSQL does
+    /// (`PgCatalog::lint_attach_partition_scans`). A default partition next
+    /// to the new one is scanned too, unless its own constraints exclude
+    /// the new bound (`PgCatalog::lint_default_partition_scans`).
     fn attach_partition_scan(
         &self,
         catalog: &PgCatalog,
@@ -2069,9 +2069,9 @@ impl MigrationLinter<'_> {
                     )
                 } else if bound.is_default {
                     format!(
-                        "the default partition's constraint (no other partition's bound) is not \
-                         one a CHECK constraint on {name} usually implies: attach it while it is \
-                         empty"
+                        "first add a CHECK constraint on {name} that excludes every other \
+                         partition's bound (NOT VALID, then VALIDATE CONSTRAINT in an earlier \
+                         migration): PostgreSQL then skips the scan"
                     )
                 } else {
                     format!(
@@ -2092,12 +2092,15 @@ impl MigrationLinter<'_> {
             }
             // A default partition holds the rows no other partition takes:
             // PostgreSQL scans it, under the same lock, for rows that belong
-            // to the new partition (`get_proposed_default_constraint`, which
-            // its CHECK constraints would have to refute).
+            // to the new partition, unless its constraints exclude the new
+            // bound (check_default_partition_contents).
             if !bound.is_default
                 && let Some(default) = catalog
                     .lint_default_partition(parent.oid)
                     .filter(|default| self.pre_existing.contains(default))
+                    .filter(|&default| {
+                        catalog.lint_default_partition_scans(parent.oid, default, bound)
+                    })
                     .and_then(|default| catalog.class_row(default))
             {
                 let default_name = qualified_name(catalog, default);
@@ -2108,10 +2111,7 @@ impl MigrationLinter<'_> {
                          {default_name} under an ACCESS EXCLUSIVE lock, for rows that belong to \
                          {name}"
                     ),
-                    help: Some(format!(
-                        "keep the default partition small: move rows out of {default_name} \
-                         before attaching partitions for them"
-                    )),
+                    help: Some(default_help(&default_name)),
                     fix: Vec::new(),
                 });
             }
@@ -2149,6 +2149,7 @@ impl MigrationLinter<'_> {
         let Some(default) = catalog
             .lint_default_partition(parent.oid)
             .filter(|default| self.pre_existing.contains(default))
+            .filter(|&default| catalog.lint_default_partition_scans(parent.oid, default, bound))
             .and_then(|default| catalog.class_row(default))
         else {
             return Vec::new();
@@ -2166,10 +2167,7 @@ impl MigrationLinter<'_> {
                  {default_name} under an ACCESS EXCLUSIVE lock, for rows that belong to {}",
                 quote_identifier(name)
             ),
-            help: Some(format!(
-                "keep the default partition small: move rows out of {default_name} before \
-                 creating partitions for them"
-            )),
+            help: Some(default_help(&default_name)),
             fix: Vec::new(),
         }]
     }
@@ -5943,6 +5941,17 @@ fn qualified_name(catalog: &PgCatalog, class: &typedpg_analyzer::PgClass) -> Str
     QualifiedName::new(schema, &class.relname).to_string()
 }
 
+/// The help of a default partition's scan for a new partition: a
+/// validated CHECK on the default that excludes the new bound skips it.
+fn default_help(default_name: &str) -> String {
+    format!(
+        "first add a CHECK constraint on {default_name} that excludes the new partition's bound \
+         (NOT VALID, then VALIDATE CONSTRAINT in an earlier migration): PostgreSQL then skips \
+         the scan; or keep the default partition small, moving rows out of it before adding \
+         partitions for them"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8821,7 +8830,7 @@ mod tests {
                 true,
             ),
             // A domain without constraints is relabeled away by the
-            // planner (PostgreSQL proves it); the rule still reports.
+            // planner: PostgreSQL proves it.
             (
                 id,
                 range,
@@ -8831,6 +8840,62 @@ mod tests {
                 ),
                 thousands.to_owned(),
                 false,
+                false,
+            ),
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_int AS integer; CREATE DOMAIN d_d_int AS d_int; {}",
+                    check("id::d_d_int >= 1000 AND id::d_d_int < 2000")
+                ),
+                thousands.to_owned(),
+                false,
+                false,
+            ),
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_int AS integer NOT NULL; {}",
+                    check("id::d_int >= 1000 AND id::d_int < 2000")
+                ),
+                thousands.to_owned(),
+                true,
+                true,
+            ),
+            (
+                id,
+                range,
+                format!(
+                    "CREATE DOMAIN d_big AS bigint; {}",
+                    check("id::d_big >= 1000 AND id::d_big < 2000")
+                ),
+                thousands.to_owned(),
+                true,
+                true,
+            ),
+            (
+                "id text NOT NULL COLLATE \"C\"",
+                "RANGE (id)",
+                format!(
+                    "CREATE DOMAIN d_text AS text; {}",
+                    check("id::d_text >= 'a' AND id::d_text < 'b'")
+                ),
+                "FOR VALUES FROM ('a') TO ('b')".to_owned(),
+                false,
+                false,
+            ),
+            // A domain's own non-default collation is the cast's.
+            (
+                "id text NOT NULL COLLATE \"C\"",
+                "RANGE (id)",
+                format!(
+                    "CREATE DOMAIN d_text AS text COLLATE \"POSIX\"; {}",
+                    check("id::d_text >= 'a' AND id::d_text < 'b'")
+                ),
+                "FOR VALUES FROM ('a') TO ('b')".to_owned(),
+                true,
                 true,
             ),
             (
@@ -8869,22 +8934,29 @@ mod tests {
             (id, range, check("id >= +1000 AND id < +2000"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000 + 0 AND id < 500 * 4"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000.0 + 0 AND id < 2000"), thousands.to_owned(), true, true),
-            // Arithmetic on numeric constants is not folded: PostgreSQL
-            // proves these, the rule reports (the safe direction).
+            // Arithmetic on numeric constants, folded as the planner does.
             (
                 "id numeric NOT NULL",
                 range,
                 check("id >= +1000.0 AND id < 2000"),
                 thousands.to_owned(),
                 false,
-                true,
+                false,
             ),
             (
                 "id numeric NOT NULL",
                 range,
-                check("id >= 999.5 + 0.5 AND id < 2000"),
+                check("id >= 999.5 + 0.5 AND id < 4000.0 * 0.5"),
                 thousands.to_owned(),
                 false,
+                false,
+            ),
+            (
+                "id numeric NOT NULL",
+                range,
+                check("id >= 999.5 + 0.4 AND id < 2000"),
+                thousands.to_owned(),
+                true,
                 true,
             ),
             // F: more than 100 values, proven only by the same list.
@@ -9138,6 +9210,197 @@ mod tests {
              public.measurements_other under an ACCESS EXCLUSIVE lock, for rows that belong to \
              public.measurements_new"
         );
+    }
+
+    /// A default partition's constraint, the negation of its siblings',
+    /// proven from the CHECK of the table attached as the default (case
+    /// A), and a new partition's bound refuted by an existing default's
+    /// CHECK (case B). Each `scans` is what PostgreSQL 19.0 did, measured
+    /// with these migrations and `client_min_messages = debug1`: `implied
+    /// by existing constraints` for the table, or a scan.
+    #[test]
+    fn attach_partition_scan_proves_the_default_partition_from_checks() {
+        let messages = |files: &[&str]| -> Vec<String> {
+            let names: Vec<String> = (1..=files.len()).map(|i| format!("{i:03}.sql")).collect();
+            let files: Vec<(&str, &str, MigrationLint)> = names
+                .iter()
+                .zip(files)
+                .map(|(name, sql)| (name.as_str(), *sql, MigrationLint::All))
+                .collect();
+            let findings = lint(&files, true, &LintOptions::default());
+            only(&findings, Rule::AttachPartitionScan)
+                .iter()
+                .map(|found| found.finding.message.clone())
+                .collect()
+        };
+        let attach_default = |table: &str| {
+            format!(
+                "ATTACH PARTITION scans every row of public.{table} under an ACCESS EXCLUSIVE \
+                 lock to check it fits the partition bound"
+            )
+        };
+        // A: attaching the default.
+        let a = "CREATE TABLE p (id int NOT NULL, v text) PARTITION BY RANGE (id);
+                 CREATE TABLE other PARTITION OF p FOR VALUES FROM (0) TO (10);
+                 CREATE TABLE c (id int NOT NULL, v text);";
+        let attach = "ALTER TABLE p ATTACH PARTITION c DEFAULT;";
+        let check = "ALTER TABLE c ADD CONSTRAINT bound CHECK (id >= 100);";
+        let a1 = format!("{a} {check}");
+        let a1_sibling = format!(
+            "{a} CREATE TABLE other2 PARTITION OF p FOR VALUES FROM (100) TO (200); {check}"
+        );
+        let a1_nullable = format!("{} {check}", a.replace("int NOT NULL", "int"));
+        for (files, scans) in [
+            (vec![a1.as_str(), attach], false),
+            (vec![a, attach], true),
+            (vec![a1_sibling.as_str(), attach], true),
+            (vec![a1_nullable.as_str(), attach], false),
+        ] {
+            let found = messages(&files);
+            assert_eq!(
+                found.contains(&attach_default("c")),
+                scans,
+                "{files:?}: {found:?}"
+            );
+        }
+        let m = "CREATE TABLE m (id bigint NOT NULL, v text) PARTITION BY RANGE (id);
+                 CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+                 CREATE TABLE mdef (id bigint NOT NULL, v text);";
+        let not_valid =
+            "ALTER TABLE mdef ADD CONSTRAINT mdef_b CHECK (id < 0 OR id >= 1000) NOT VALID;";
+        let validate = "ALTER TABLE mdef VALIDATE CONSTRAINT mdef_b;";
+        let attach_m = "ALTER TABLE m ATTACH PARTITION mdef DEFAULT;";
+        assert!(messages(&[m, not_valid, validate, attach_m]).is_empty());
+        assert_eq!(
+            messages(&[m, not_valid, attach_m]),
+            vec![attach_default("mdef")]
+        );
+        // A list key: the key is none of the siblings' values.
+        let list = |siblings: &str| {
+            format!(
+                "CREATE TABLE p (id int NOT NULL, v text) PARTITION BY LIST (id);
+                 CREATE TABLE c (id int NOT NULL, v text);
+                 ALTER TABLE c ADD CONSTRAINT bound CHECK (id >= 200);
+                 {siblings}"
+            )
+        };
+        let values = |from: i32, to: i32| {
+            (from..=to)
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for (siblings, scans) in [
+            (
+                "CREATE TABLE other PARTITION OF p FOR VALUES IN (1, 2, 3);".to_owned(),
+                false,
+            ),
+            (
+                "CREATE TABLE other PARTITION OF p FOR VALUES IN (1);".to_owned(),
+                false,
+            ),
+            (
+                "CREATE TABLE other PARTITION OF p FOR VALUES IN (1, 2, NULL);".to_owned(),
+                false,
+            ),
+            (
+                "CREATE TABLE other PARTITION OF p FOR VALUES IN (1, 2, 3, 250);".to_owned(),
+                true,
+            ),
+            (
+                format!(
+                    "CREATE TABLE other PARTITION OF p FOR VALUES IN ({});
+                     CREATE TABLE other2 PARTITION OF p FOR VALUES IN ({});",
+                    values(1, 60),
+                    values(61, 101)
+                ),
+                true,
+            ),
+        ] {
+            let found = messages(&[&list(&siblings), attach]);
+            assert_eq!(
+                found.contains(&attach_default("c")),
+                scans,
+                "{siblings}: {found:?}"
+            );
+        }
+        // A parent that is itself its parent's default: the grandparent's
+        // other partitions are excluded too.
+        let g = |check: &str, bound: &str| {
+            [
+                format!(
+                    "CREATE TABLE g (id int NOT NULL) PARTITION BY RANGE (id);
+                     CREATE TABLE g1 PARTITION OF g FOR VALUES FROM (0) TO (10);
+                     CREATE TABLE p PARTITION OF g DEFAULT PARTITION BY RANGE (id);
+                     CREATE TABLE c (id int NOT NULL);
+                     ALTER TABLE c ADD CONSTRAINT bound CHECK ({check});"
+                ),
+                format!("ALTER TABLE p ATTACH PARTITION c FOR VALUES {bound};"),
+            ]
+        };
+        let [base, attach_g] = g("id >= 100 AND id < 200", "FROM (100) TO (200)");
+        assert!(messages(&[&base, &attach_g]).is_empty());
+        let [base, attach_g] = g("id >= 0 AND id < 200", "FROM (0) TO (200)");
+        assert_eq!(messages(&[&base, &attach_g]), vec![attach_default("c")]);
+
+        // B: a new partition next to a default whose CHECK excludes it.
+        let b = "CREATE TABLE m (id bigint NOT NULL, v text) PARTITION BY RANGE (id);
+                 CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+                 CREATE TABLE mdef PARTITION OF m DEFAULT;";
+        let not_valid = "ALTER TABLE mdef ADD CONSTRAINT mdef_b CHECK (id < 1000) NOT VALID;";
+        let create = "CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (1000) TO (2000);";
+        let default_scan = |verb: &str, new: &str| {
+            format!(
+                "{verb} scans every row of the default partition public.mdef under an ACCESS \
+                 EXCLUSIVE lock, for rows that belong to {new}"
+            )
+        };
+        let created = default_scan("CREATE TABLE … PARTITION OF", "m2");
+        assert!(messages(&[b, not_valid, validate, create]).is_empty());
+        assert_eq!(messages(&[b, create]), vec![created.clone()]);
+        assert_eq!(messages(&[b, not_valid, create]), vec![created]);
+        // B2: ATTACH with a bound: no scan of mdef, but m2 has no CHECK.
+        let standalone = format!("{b} CREATE TABLE m2 (id bigint NOT NULL, v text);");
+        let attach_m2 = "ALTER TABLE m ATTACH PARTITION m2 FOR VALUES FROM (1000) TO (2000);";
+        assert_eq!(
+            messages(&[&standalone, not_valid, validate, attach_m2]),
+            vec![attach_default("m2")]
+        );
+        assert_eq!(
+            messages(&[&standalone, attach_m2]),
+            vec![
+                attach_default("m2"),
+                default_scan("ATTACH PARTITION", "public.m2")
+            ]
+        );
+        // B3: a partitioned default, each of its partitions with the CHECK.
+        let b3 = "CREATE TABLE m (id bigint NOT NULL, v text) PARTITION BY RANGE (id);
+                  CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (1000);
+                  CREATE TABLE mdef PARTITION OF m DEFAULT PARTITION BY RANGE (id);
+                  CREATE TABLE mdef_lo PARTITION OF mdef FOR VALUES FROM (MINVALUE) TO (0);
+                  CREATE TABLE mdef_hi PARTITION OF mdef FOR VALUES FROM (0) TO (MAXVALUE);";
+        let lo = "ALTER TABLE mdef_lo ADD CONSTRAINT b CHECK (id < 1000);";
+        let hi = "ALTER TABLE mdef_hi ADD CONSTRAINT b CHECK (id < 1000);";
+        assert!(messages(&[b3, &format!("{lo} {hi}"), create]).is_empty());
+        assert_eq!(messages(&[b3, lo, create]).len(), 1);
+        // A list key: the default's CHECK excludes the new values.
+        let bl = "CREATE TABLE m (id int NOT NULL, v text) PARTITION BY LIST (id);
+                  CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1, 2);
+                  CREATE TABLE mdef PARTITION OF m DEFAULT;";
+        let create_l = "CREATE TABLE m2 PARTITION OF m FOR VALUES IN (5, 6);";
+        for (check, scans) in [
+            ("id NOT IN (5, 6)", false),
+            ("id < 5", false),
+            ("id <> 5 AND id <> 6", false),
+            ("id < 6", true),
+        ] {
+            let check = format!("ALTER TABLE mdef ADD CONSTRAINT b CHECK ({check});");
+            assert_eq!(
+                !messages(&[bl, &check, create_l]).is_empty(),
+                scans,
+                "{check}"
+            );
+        }
     }
 
     #[test]
