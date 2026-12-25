@@ -116,12 +116,15 @@ fn expand_in(input: EmbedInput, manifest_dir: &Path) -> syn::Result<TokenStream>
         quote! { ( #stem_lit, #up, #down_tokens ) }
     });
 
-    Ok(quote! {
+    // A file added to the directory is in no `include_str!` yet.
+    let inventory = crate::recorded::inventory();
+    Ok(quote! {{
+        #inventory
         ::typedpg::migrate::MigrationSource::from_embedded([
             #(#tuples),*
         ])
         .expect("embed_migrations! produced an invalid MigrationSource (this is a bug)")
-    })
+    }})
 }
 
 /// Inline copy of `MigrationSource::from_dir`'s stem validator. Returning

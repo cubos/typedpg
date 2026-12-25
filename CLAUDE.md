@@ -205,8 +205,15 @@ reuses a crate no migration affected. What must hold:
   the build script, which runs at every source change, reuses its previous
   record while that hash is the same.
 
-`typedpg_build/tests/cache.rs` proves it with a real sccache (skipped when it
-is not in the `PATH`, required with `TYPEDPG_REQUIRE_SCCACHE=1`).
+- **What reads the migrations while a crate compiles reads the inventory too**
+  (`recorded::inventory`): under Forge no directory is watched, and Forge
+  finds a crate by the files its last compilation read, without expanding the
+  macros, so an *added* migration is seen only through that file.
+
+`typedpg_build/tests/cache.rs` proves it with a real sccache and
+`tests/forge.rs` with a real [Forge](https://github.com/0xtlt/forge) (each
+skipped when the tool is not in the `PATH`, required with
+`TYPEDPG_REQUIRE_SCCACHE=1` / `TYPEDPG_REQUIRE_FORGE=1`).
 
 ### Runtime
 

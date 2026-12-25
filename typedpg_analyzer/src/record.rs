@@ -27,6 +27,17 @@ pub const HASH_ENV: &str = "TYPEDPG_QUERY_RECORD";
 /// The record's file name in `OUT_DIR`.
 pub const FILE_NAME: &str = "typedpg_query_record.json";
 
+/// The inventory's file name, beside `OUT_DIR`: a hash of the migrations'
+/// directories and the manifest, which the build script keeps under Forge.
+///
+/// Forge finds a crate in its store by the files the stored compilation
+/// read, without expanding the macros again, so a migration *added* since
+/// would go unnoticed by what reads the migrations while the crate compiles:
+/// a query that isn't recorded, `embed_migrations!`. Those read the
+/// inventory too. It is not in `OUT_DIR`, which is in the key of the whole
+/// crate.
+pub const INVENTORY_NAME: &str = "typedpg_migrations.inventory";
+
 /// What wrote the record: one written by another version of the analyzer is
 /// not read.
 const FORMAT: &str = concat!(env!("CARGO_PKG_VERSION"), "/1");

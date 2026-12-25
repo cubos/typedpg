@@ -42,7 +42,13 @@
 //!   release build needs `CARGO_INCREMENTAL=1`, the `target` directory kept
 //!   between builds, and accepts a possibly less optimized binary.
 //!
-//! Linking the executables is never cached.
+//! [Forge](https://github.com/0xtlt/forge) works too, with nothing to
+//! configure. Under it the build script runs at every build, and Cargo asks
+//! Forge for the crates each time: Forge takes the content of a directory
+//! that build scripts watch for an input of the crate, so the migrations' is
+//! not watched. With its store off (`--no-store`) it is, as with plain Cargo.
+//!
+//! sccache and the incremental mode don't cache the linking of executables.
 //!
 //! # What keeps a crate from it
 //!
@@ -74,7 +80,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use sha2::{Digest, Sha256};
 use typedpg_analyzer::PgCatalog;
 use typedpg_analyzer::record::{
-    CopyTarget, FILE_NAME, HASH_ENV, RecordBuilder, RecordedConfig, RecordedQuery,
+    CopyTarget, FILE_NAME, HASH_ENV, INVENTORY_NAME, RecordBuilder, RecordedConfig, RecordedQuery,
 };
 use typedpg_analyzer::schema::{self, AnalysisSettings};
 use typedpg_core::config::{Config, ResolvedConfig};
@@ -91,7 +97,7 @@ const MAX_THREADS: usize = 4;
 ///
 /// Cargo runs it again when a migration is added, changed or removed, when
 /// `Cargo.toml` changes, and when a source file of the library or of a
-/// binary does.
+/// binary does; under Forge, at every build.
 ///
 /// It never fails the build: a query that is wrong, a migration that fails
 /// or a configuration that can't be read are left for the macros to report,
@@ -108,7 +114,24 @@ pub fn record_queries() {
     };
     let crate_dir = variable("CARGO_MANIFEST_DIR");
     let out_dir = variable("OUT_DIR");
-    print!("{}", check(&crate_dir, &out_dir, &analyzer()).directives());
+    let output = check(&crate_dir, &out_dir, &analyzer(), under_forge());
+    print!("{}", output.directives());
+}
+
+/// Whether [Forge](https://github.com/0xtlt/forge) compiles the crate and
+/// keeps what it compiles. It is Cargo's wrapper, as sccache is.
+///
+/// A wrong answer costs time only: both ways of watching the migrations
+/// ([`watch_migrations`]) notice every change.
+fn under_forge() -> bool {
+    let wrapper = std::env::var_os("RUSTC_WRAPPER").map(PathBuf::from);
+    is_forge(wrapper.as_deref()) && std::env::var_os("__FORGE_NO_STORE").is_none()
+}
+
+fn is_forge(wrapper: Option<&Path>) -> bool {
+    wrapper
+        .and_then(Path::file_stem)
+        .is_some_and(|name| name == "forge")
 }
 
 /// What tells this build script's executable, and so the analyzer in it,
@@ -150,7 +173,8 @@ impl Output {
 
 /// Checks the crate at `crate_dir` and writes its record to `out_dir`.
 /// `analyzer` tells the analyzer from another one; empty when unknown.
-fn check(crate_dir: &Path, out_dir: &Path, analyzer: &str) -> Output {
+/// `forge` is whether Forge compiles the crate.
+fn check(crate_dir: &Path, out_dir: &Path, analyzer: &str, forge: bool) -> Output {
     let manifest = crate_dir.join("Cargo.toml");
     let sources = source::read(crate_dir);
     let mut output = Output {
@@ -168,17 +192,20 @@ fn check(crate_dir: &Path, out_dir: &Path, analyzer: &str) -> Output {
     // Every database's, used or not: the macros read the migrations of the
     // queries that are not found here.
     let names = config.database_names();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     for name in std::iter::once(None).chain(names.iter().map(|n| Some(n.as_str()))) {
         let Ok(resolved) = config.resolve(name) else {
             continue;
         };
         for dir in schema::migration_dirs(&resolved, crate_dir) {
-            // Cargo watches a directory's files, those to come included.
-            if !output.watched.contains(&dir) {
-                output.watched.push(dir);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
             }
         }
     }
+    output
+        .watched
+        .extend(watch_migrations(dirs, &manifest, out_dir, forge));
 
     let mut statements: BTreeMap<Option<String>, Vec<Statement>> = BTreeMap::new();
     for statement in sources.statements {
@@ -206,6 +233,75 @@ fn check(crate_dir: &Path, out_dir: &Path, analyzer: &str) -> Output {
     kept.keep(&record);
     output.record = Some(record);
     output
+}
+
+/// What Cargo watches to run the build script when a migration in `dirs` is
+/// added, changed or removed.
+///
+/// The directories themselves, whose files Cargo watches, those to come
+/// included. But Forge puts the content of each watched directory in the
+/// crate's key, so any migration would compile the crate again, as if
+/// nothing was recorded. Under it a file is watched that is always newer
+/// than the last run: the script runs at every build, and finds the
+/// migrations itself. Cargo then asks for the crate at every build too,
+/// which costs little only because Forge has it.
+fn watch_migrations(
+    dirs: Vec<PathBuf>,
+    manifest: &Path,
+    out_dir: &Path,
+    forge: bool,
+) -> Vec<PathBuf> {
+    let inventory = out_dir.with_file_name(INVENTORY_NAME);
+    if forge {
+        let always = out_dir.with_file_name("typedpg_always");
+        if keep_inventory(&inventory, &dirs, manifest).is_ok()
+            && std::fs::write(&always, "").is_ok()
+        {
+            return vec![always];
+        }
+    }
+    let _ = std::fs::remove_file(&inventory);
+    dirs
+}
+
+/// Writes the inventory of `dirs` and the manifest ([`INVENTORY_NAME`]),
+/// unless it is already what it should be: Cargo would take the crates that
+/// read it for changed.
+fn keep_inventory(path: &Path, dirs: &[PathBuf], manifest: &Path) -> std::io::Result<()> {
+    let mut hasher = Sha256::new();
+    let mut add = |name: &[u8], content: &[u8]| {
+        for part in [name, content] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+    };
+    add(b"", &std::fs::read(manifest)?);
+    for dir in dirs {
+        // A directory that doesn't exist has no migrations.
+        let mut files: Vec<PathBuf> = match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|e| Ok(e?.path()))
+                .collect::<std::io::Result<_>>()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        files.sort();
+        add(b"", &(files.len() as u64).to_le_bytes());
+        for file in files {
+            let name = file.file_name().unwrap_or_default();
+            let content = if file.is_dir() {
+                Vec::new()
+            } else {
+                std::fs::read(&file)?
+            };
+            add(name.as_encoded_bytes(), &content);
+        }
+    }
+    let inventory = hex(hasher.finalize());
+    if std::fs::read_to_string(path).ok().as_ref() != Some(&inventory) {
+        std::fs::write(path, inventory)?;
+    }
+    Ok(())
 }
 
 fn hex(digest: impl AsRef<[u8]>) -> String {
@@ -443,13 +539,17 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
 
+        fn check(&self, out_dir: &str, analyzer: &str, forge: bool) -> Output {
+            check(self.0.path(), &self.0.path().join(out_dir), analyzer, forge)
+        }
+
         /// Whether the record is reused; what it says is always what a
         /// first run would.
         fn reuses(&self, analyzer: &str) -> bool {
-            let output = check(self.0.path(), &self.0.path().join("target/out"), analyzer);
+            let output = self.check("target/out", analyzer, false);
             let fresh = self.0.path().join("fresh/out");
             std::fs::create_dir_all(&fresh).unwrap();
-            let first = check(self.0.path(), &fresh, "");
+            let first = self.check("fresh/out", "", false);
             assert!(!first.reused);
             assert_eq!(output.directives(), first.directives());
             assert_eq!(
@@ -522,8 +622,7 @@ mod tests {
         );
         assert!(!made.reuses("a"));
         assert!(made.reuses("a"));
-        let out = made.0.path().join("target/out");
-        let again = check(made.0.path(), &out, "a");
+        let again = made.check("target/out", "a", false);
         assert!(again.reused);
         assert!(again.directives().contains("macro_rules! m"));
         for path in ["extra/0002_e.sql", "other/0001_o.sql"] {
@@ -546,5 +645,80 @@ mod tests {
         // Unknown: never.
         assert!(!made.reuses(""));
         assert!(!made.reuses(""));
+    }
+
+    #[test]
+    fn forge_is_told_by_the_name_of_the_wrapper() {
+        let told = |wrapper: &str| is_forge(Some(Path::new(wrapper)));
+        assert!(told("/home/me/.forge/bin/forge"));
+        assert!(told("forge.exe"));
+        assert!(!told("/home/me/.forge/bin/sccache"));
+        assert!(!told("rust-analyzer"));
+        assert!(!told(""));
+        assert!(!is_forge(None));
+    }
+
+    /// Under Forge no directory is watched, and the inventory follows what
+    /// the directories hold; the record is the same either way.
+    #[test]
+    fn under_forge_the_script_always_runs_and_keeps_an_inventory() {
+        let made = Crate::new();
+        let root = made.0.path().to_owned();
+        let inventory = root.join("target").join(INVENTORY_NAME);
+        let read = || std::fs::read_to_string(&inventory).unwrap();
+
+        let plain = made.check("target/out", "a", false);
+        assert!(plain.watched.contains(&root.join("./migrations")));
+        assert!(!inventory.exists());
+
+        let forge = made.check("target/out", "a", true);
+        assert_eq!(forge.record, plain.record);
+        assert!(
+            forge.watched.iter().all(|w| w.is_file()),
+            "{:?}",
+            forge.watched
+        );
+        let always = root.join("target/typedpg_always");
+        assert!(forge.watched.contains(&always));
+
+        // The same inventory is not written again; the other file is.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        for file in [&inventory, &always] {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        let modified = |file: &Path| file.metadata().unwrap().modified().unwrap();
+        made.check("target/out", "a", true);
+        assert_eq!(modified(&inventory), old);
+        assert!(modified(&always) > old);
+
+        let mut seen = vec![read()];
+        let mut changed = |what: &str| {
+            made.check("target/out", "a", true);
+            assert!(!seen.contains(&read()), "{what}");
+            seen.push(read());
+        };
+        made.write("migrations/0002_u.sql", "CREATE TABLE u ();");
+        changed("added");
+        made.write("migrations/0002_u.sql", "CREATE TABLE uu ();");
+        changed("edited");
+        std::fs::rename(
+            root.join("migrations/0002_u.sql"),
+            root.join("migrations/0003_u.sql"),
+        )
+        .unwrap();
+        changed("renamed");
+        made.write("migrations/0003_u.down.sql", "DROP TABLE uu;");
+        changed("a down migration, which embed_migrations! embeds");
+        made.write(
+            "Cargo.toml",
+            &format!("{MANIFEST}[package.metadata.typedpg]\nsimplify = false\n"),
+        );
+        changed("configured");
+
+        // Back to plain Cargo.
+        let plain = made.check("target/out", "a", false);
+        assert!(plain.watched.contains(&root.join("./migrations")));
+        assert!(!inventory.exists());
     }
 }

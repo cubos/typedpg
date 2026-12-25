@@ -590,6 +590,7 @@ fn tracked_migrations_items(
     // Without a crate to key on, they are recorded every time.
     let mut items = items(paths, crate_dir.as_deref());
     items.push(schema);
+    items.extend(recorded::inventory());
     items
 }
 

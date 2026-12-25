@@ -13,7 +13,7 @@ use std::rc::Rc;
 use proc_macro2::TokenStream;
 use sha2::{Digest, Sha256};
 use typedpg_analyzer::record::{
-    CopyTarget, FILE_NAME, HASH_ENV, RecordReader, RecordedConfig, RecordedQuery,
+    CopyTarget, FILE_NAME, HASH_ENV, INVENTORY_NAME, RecordReader, RecordedConfig, RecordedQuery,
 };
 use typedpg_core::config::ResolvedConfig;
 
@@ -84,6 +84,22 @@ pub fn copy_in(
 /// sees the hash, and only the hash.
 pub fn dependency() -> TokenStream {
     quote::quote! { const _: &str = ::core::env!(#HASH_ENV); }
+}
+
+/// The item that makes the crate depend on the inventory of the migrations,
+/// when its build script keeps one ([`INVENTORY_NAME`]).
+pub fn inventory() -> Option<TokenStream> {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR")?);
+    if !out_dir.with_file_name(INVENTORY_NAME).is_file() {
+        return None;
+    }
+    let relative = format!("/../{INVENTORY_NAME}");
+    Some(quote::quote! {
+        const _: &str = ::core::include_str!(::core::concat!(
+            ::core::env!("OUT_DIR"),
+            #relative
+        ));
+    })
 }
 
 #[cfg(test)]
