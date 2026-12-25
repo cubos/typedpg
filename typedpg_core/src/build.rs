@@ -15,24 +15,10 @@
 //! fingerprint changes, Cargo recompiles the crate, re-running every `sql!`
 //! invocation against the new schema.
 //!
-//! # Usage
-//!
-//! Add a `build.rs` next to your `Cargo.toml`:
-//!
-//! ```ignore
-//! // build.rs
-//! fn main() {
-//!     typedpg::build::track_migrations();
-//! }
-//! ```
-//!
-//! And declare `typedpg` as a build dependency:
-//!
-//! ```toml
-//! # Cargo.toml
-//! [build-dependencies]
-//! typedpg = "0.8"
-//! ```
+//! Deprecated: the crate is compiled again at every migration, whatever it
+//! changes. `typedpg_build::record_queries` also watches the migrations, and
+//! lets a compiler cache reuse the crate when none of its queries is
+//! affected.
 
 use std::path::{Path, PathBuf};
 
@@ -75,6 +61,10 @@ const FINGERPRINT_ENV: &str = "TYPEDPG_MIGRATIONS_FINGERPRINT";
 /// Panics if the crate's `Cargo.toml` cannot be read or parsed. A missing
 /// `[package.metadata.typedpg]` section is *not* an error — defaults are used
 /// in that case; only a genuinely malformed manifest is fatal.
+#[deprecated(
+    since = "0.11.0",
+    note = "call `typedpg_build::record_queries()` instead, with `typedpg_build` as the build dependency"
+)]
 pub fn track_migrations() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .expect("CARGO_MANIFEST_DIR is always set by Cargo for build scripts");

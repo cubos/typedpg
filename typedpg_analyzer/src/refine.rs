@@ -8,6 +8,7 @@
 //! default knows nothing, and a rule only ever adds what it proves, so a
 //! construct the analysis doesn't follow leaves its value unrefined.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use crate::oid::PgTypeOid;
@@ -15,7 +16,7 @@ use crate::pg_catalog::PgCatalog;
 use crate::refine_bounds::{OrdKind, OrdRange};
 
 /// What every non-NULL value of an expression is.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Refinement {
     /// Never `infinity` or `-infinity`: of a `date`, `timestamp`,
     /// `timestamptz` or `interval`, a finite one (`to_char` and `extract`
@@ -61,7 +62,7 @@ impl Widenings {
 }
 
 /// The bounds an integer lies within, each inclusive (`None`: unbounded).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IntRange {
     pub lo: Option<i128>,
     pub hi: Option<i128>,

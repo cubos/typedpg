@@ -1,0 +1,23 @@
+[package]
+name = "typedpg_build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Build-script support for typedpg: compiler caches reuse the crates a migration doesn't affect"
+keywords = ["postgres", "sql", "build", "cache", "type-safe"]
+categories = ["database", "development-tools::build-utils"]
+
+[dependencies]
+typedpg_core = { path = "../typedpg_core", version = "0.10.0" }
+typedpg_analyzer = { path = "../typedpg_analyzer", version = "0.10.0" }
+proc-macro2 = "1"
+syn = { version = "3", features = ["full", "extra-traits", "visit"] }
+sha2 = "0.11"
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+serde_json = "1"

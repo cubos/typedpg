@@ -11,6 +11,13 @@ publish = false
 
 [workspace]
 
+[features]
+# The queries recorded by the build script: the errors must be the same.
+record = ["dep:typedpg_build"]
+
+[build-dependencies]
+typedpg_build = { path = "../../typedpg_build", optional = true }
+
 [dependencies]
 typedpg = { path = "../../typedpg" }
 serde = { version = "1", features = ["derive"] }

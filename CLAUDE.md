@@ -121,6 +121,7 @@ Workspace with crates:
 
 ```
 typedpg_cli (binary: `cargo typedpg migrate …`, `cargo typedpg lint`)
+    ├── typedpg_build (the grammar of the macros' arguments)
     ├── typedpg (runtime: Pool, Executor, migrate)
     │       ├── typedpg_core (shared config and migration helpers — kept small so runtime does not pull pg_query)
     │       └── typedpg_macros (proc macro: sql!)
@@ -131,6 +132,10 @@ typedpg_cli (binary: `cargo typedpg migrate …`, `cargo typedpg lint`)
             ├── typedpg_analyzer
             ├── typedpg_core
             └── typedpg_pg_query
+
+typedpg_build (build-script support: `record_queries()`, the query record)
+    ├── typedpg_analyzer
+    └── typedpg_core
 
 typedpg_wasm (the same migration helpers, compiled to WebAssembly for typedpg_npm)
     └── typedpg_core
@@ -175,6 +180,40 @@ itself), and nothing is executed.
 4. Build schema snapshot from seed + migrations via DDL interpreter (in-memory, no Docker)
 5. Static analysis: parse SQL with `typedpg_pg_query` (PostgreSQL's parser), resolve types and nullability against snapshot
 6. `codegen::generate()` — emit anonymous output struct, typed query builder, `.fetch_all()/.fetch_one()/.fetch_optional()/.execute()` methods
+
+### The query record (`typedpg_build`)
+
+`typedpg_build::record_queries()`, called from a user crate's `build.rs`,
+reads the crate's `sql!` / `copy_in!` calls (`typedpg_build/src/source.rs`),
+analyzes them and writes `OUT_DIR/typedpg_query_record.json`, whose hash goes
+to the crate as `TYPEDPG_QUERY_RECORD`. The macros
+(`typedpg_macros/src/recorded.rs`) generate from the record when it has the
+statement and matches the hash, and then depend on that hash alone; otherwise
+they run steps 4 and 5 and depend on the migrations. A compiler cache thus
+reuses a crate no migration affected. What must hold:
+
+- **Everything codegen reads is in the record** (`typedpg_analyzer::record`),
+  in the crate's sources, or in `RecordedConfig`. Codegen never sees a
+  `PgCatalog`: what is not recorded would change without the cache noticing.
+- **Nothing in the record moves with an unrelated migration**: no OID the
+  database assigns, no path, a fixed order.
+- **Both sides analyze through `typedpg_analyzer::schema`**, so a recorded
+  analysis is the one the macro would have made. A statement that fails is not
+  recorded: the macro reports it.
+
+- **What the analysis reads is in `inputs_hash`** (`typedpg_build/src/lib.rs`):
+  the build script, which runs at every source change, reuses its previous
+  record while that hash is the same.
+
+- **What reads the migrations while a crate compiles reads the inventory too**
+  (`recorded::inventory`): under Forge no directory is watched, and Forge
+  finds a crate by the files its last compilation read, without expanding the
+  macros, so an *added* migration is seen only through that file.
+
+`typedpg_build/tests/cache.rs` proves it with a real sccache and
+`tests/forge.rs` with a real [Forge](https://github.com/0xtlt/forge) (each
+skipped when the tool is not in the `PATH`, required with
+`TYPEDPG_REQUIRE_SCCACHE=1` / `TYPEDPG_REQUIRE_FORGE=1`).
 
 ### Runtime
 

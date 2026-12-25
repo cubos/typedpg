@@ -11,11 +11,9 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
 
-# Same crate + features as the runtime dependency, so Cargo reuses the
-# compiled artifact instead of building it twice. `build.rs` calls
-# `typedpg::build::track_migrations()` to rebuild when migrations change.
+# `build.rs` calls `typedpg_build::record_queries()`.
 [build-dependencies]
-typedpg = { path = "../typedpg" }
+typedpg_build = { path = "../typedpg_build" }
 
 [package.metadata.typedpg.database]
 migrations = "./migrations"

@@ -7,9 +7,10 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse_str;
 
+use typedpg_analyzer::record::{CopyTarget, RecordedQuery, TypeOid, TypeOids};
 use typedpg_analyzer::{
-    AnalyzedColumn, AnalyzedCopyIn, AnalyzedParam, AnalyzedQuery, AnalyzedSpreadField, PgCatalog,
-    PgTypeOid, QualifiedName, RecordField, SpreadKind, Type, ValuesItem, ValuesList,
+    AnalyzedColumn, AnalyzedParam, AnalyzedQuery, AnalyzedSpreadField, QualifiedName, RecordField,
+    SpreadKind, Type, ValuesItem, ValuesList,
 };
 use typedpg_core::config::ResolvedConfig;
 
@@ -835,11 +836,11 @@ fn reject_record_param(strategy: &DeserStrategy) -> Result<(), syn::Error> {
 fn emit_records(
     registry: &RecordRegistry,
     config: &ResolvedConfig,
-    catalog: &PgCatalog,
+    oids: &TypeOids,
 ) -> Result<TokenStream, syn::Error> {
     let mut out = TokenStream::new();
     for record in &registry.types {
-        out.extend(emit_one_record(record, config, registry, catalog)?);
+        out.extend(emit_one_record(record, config, registry, oids)?);
     }
     Ok(out)
 }
@@ -853,10 +854,10 @@ fn emit_records(
 /// range carries one of the database's own, which would decode as `record`
 /// (`Vec`'s `FromSql` panics on it). Other values decode alike whatever the
 /// type passed.
-fn record_field_hint(catalog: &PgCatalog, ty: &Type) -> Option<TokenStream> {
+fn record_field_hint(oids: &TypeOids, ty: &Type) -> Option<TokenStream> {
     match ty {
         Type::Domain { .. } | Type::Array { .. } | Type::Range { .. } => {
-            let ty = value_type_expr(catalog, ty);
+            let ty = value_type_expr(oids, ty);
             Some(quote! { &#ty })
         }
         _ => None,
@@ -869,7 +870,7 @@ fn record_field_hint(catalog: &PgCatalog, ty: &Type) -> Option<TokenStream> {
 /// subtype, and any other type of the database's own (an enum, a
 /// composite, an extension's scalar) by name, which its `FromSql` does not
 /// look at.
-fn value_type_expr(catalog: &PgCatalog, ty: &Type) -> TokenStream {
+fn value_type_expr(oids: &TypeOids, ty: &Type) -> TokenStream {
     let pg = quote! { ::typedpg::__private::tokio_postgres::types };
     let new = |kind: TokenStream| {
         quote! {
@@ -882,12 +883,12 @@ fn value_type_expr(catalog: &PgCatalog, ty: &Type) -> TokenStream {
         }
     };
     match ty {
-        Type::Domain { base, .. } => value_type_expr(catalog, base),
+        Type::Domain { base, .. } => value_type_expr(oids, base),
         // `int4[][]` has `int4` elements.
         Type::Array { element, .. } => match &**element {
-            Type::Array { .. } => value_type_expr(catalog, element),
+            Type::Array { .. } => value_type_expr(oids, element),
             _ => {
-                let member = value_type_expr(catalog, element);
+                let member = value_type_expr(oids, element);
                 new(quote! { #pg::Kind::Array(#member) })
             }
         },
@@ -896,7 +897,7 @@ fn value_type_expr(catalog: &PgCatalog, ty: &Type) -> TokenStream {
             multirange,
             ..
         } => {
-            let subtype = value_type_expr(catalog, subtype);
+            let subtype = value_type_expr(oids, subtype);
             if *multirange {
                 new(quote! { #pg::Kind::Multirange(#subtype) })
             } else {
@@ -918,7 +919,7 @@ fn value_type_expr(catalog: &PgCatalog, ty: &Type) -> TokenStream {
                     ::std::string::String::from(#schema),
                 )
             };
-            match wire_oid(catalog, ty) {
+            match wire_oid(oids, ty) {
                 Some(oid) => quote! { #pg::Type::from_oid(#oid).unwrap_or_else(|| #by_name) },
                 None => by_name,
             }
@@ -938,7 +939,7 @@ fn emit_one_record(
     record: &RecordType,
     config: &ResolvedConfig,
     registry: &RecordRegistry,
-    catalog: &PgCatalog,
+    oids: &TypeOids,
 ) -> Result<TokenStream, syn::Error> {
     let ident = &record.ident;
     let count_lit = proc_macro2::Literal::usize_unsuffixed(record.fields.len());
@@ -965,7 +966,7 @@ fn emit_one_record(
         let doc = crate::refinement_doc::record_field_doc(field);
         struct_fields.extend(quote! { #doc pub #fname: #field_ty, });
 
-        let field_hint = record_field_hint(catalog, &field.ty);
+        let field_hint = record_field_hint(oids, &field.ty);
         let decode = decode_value(
             &mapping,
             &field.ty,
@@ -1018,15 +1019,18 @@ fn emit_one_record(
 // ---------------------------------------------------------------------------
 
 pub fn generate(
-    analyzed: &AnalyzedQuery,
-    catalog: &PgCatalog,
+    recorded: &RecordedQuery,
     config: &ResolvedConfig,
     executor_expr: &syn::Expr,
     assignments: &[ParamAssignment],
 ) -> Result<TokenStream, syn::Error> {
+    let RecordedQuery {
+        query: analyzed,
+        oids,
+    } = recorded;
     check_unique_columns(&analyzed.columns)?;
-    let wire = wire_types(analyzed, catalog);
-    let columns = column_types_const(column_types(analyzed, catalog).as_deref());
+    let wire = wire_types(analyzed, oids);
+    let columns = column_types_const(column_types(analyzed, oids).as_deref());
     if analyzed.spreads.is_empty() {
         generate_regular(
             analyzed,
@@ -1035,7 +1039,7 @@ pub fn generate(
             config,
             executor_expr,
             assignments,
-            catalog,
+            oids,
         )
     } else {
         generate_spread(
@@ -1045,7 +1049,7 @@ pub fn generate(
             config,
             executor_expr,
             assignments,
-            catalog,
+            oids,
         )
     }
 }
@@ -1053,14 +1057,6 @@ pub fn generate(
 // ---------------------------------------------------------------------------
 // Parameter types sent with the query
 // ---------------------------------------------------------------------------
-
-/// FirstGenbkiObjectId (transam.h): the OIDs below it are the ones the
-/// catalog's `.dat` files assign by hand, the same in every database of
-/// every installation. Objects from there to FirstNormalObjectId (16384)
-/// get theirs while `initdb` runs (genbki, then the views and
-/// `information_schema`), so a release may number them differently; user
-/// and extension types get theirs from the database's OID counter.
-const FIRST_GENBKI_OBJECT_ID: u32 = 10_000;
 
 /// The type each parameter of a query is sent with, when every one has a
 /// [`WireType`]: the methods `sql!` generates then send them, so the server
@@ -1090,7 +1086,7 @@ pub(crate) struct SpreadWireTypes {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WireType {
     /// A built-in type, by its OID — the same in every database
-    /// ([`FIRST_GENBKI_OBJECT_ID`]).
+    /// ([`TypeOid::Fixed`]).
     Oid(u32),
     /// A type whose OID is the database's own (an enum, an extension's
     /// scalar), sent as OID 0. The protocol treats a zero OID as leaving
@@ -1138,11 +1134,11 @@ impl WireType {
 /// The parameter types of `analyzed`, or `None` when one has no
 /// [`WireType`] (see [`param_wire_type`]): the query is then sent untyped
 /// and the server infers them.
-pub(crate) fn wire_types(analyzed: &AnalyzedQuery, catalog: &PgCatalog) -> Option<WireTypes> {
+pub(crate) fn wire_types(analyzed: &AnalyzedQuery, oids: &TypeOids) -> Option<WireTypes> {
     let params = analyzed
         .params
         .iter()
-        .map(|p| param_wire_type(catalog, &p.pg_type))
+        .map(|p| param_wire_type(oids, &p.pg_type))
         .collect::<Option<Vec<WireType>>>()?;
     let spreads = analyzed
         .spreads
@@ -1151,12 +1147,12 @@ pub(crate) fn wire_types(analyzed: &AnalyzedQuery, catalog: &PgCatalog) -> Optio
             let fields = spread
                 .fields
                 .iter()
-                .map(|f| param_wire_type(catalog, &f.pg_type))
+                .map(|f| param_wire_type(oids, &f.pg_type))
                 .collect::<Option<Vec<WireType>>>()?;
             let arrays = spread
                 .fields
                 .iter()
-                .map(|f| wire_oid(catalog, &array_of(f)))
+                .map(|f| wire_oid(oids, &array_of(f)))
                 .collect::<Option<Vec<u32>>>();
             Some(SpreadWireTypes { fields, arrays })
         })
@@ -1172,12 +1168,11 @@ pub(crate) fn wire_types(analyzed: &AnalyzedQuery, catalog: &PgCatalog) -> Optio
 /// (their binary formats embed OIDs: the fields', the element type's, which
 /// `record_recv` and `array_recv` check), a range or multirange, an
 /// anonymous record.
-fn param_wire_type(catalog: &PgCatalog, ty: &Type) -> Option<WireType> {
-    let oid = wire_type(catalog, ty)?.get();
-    if oid < FIRST_GENBKI_OBJECT_ID {
-        return Some(WireType::Oid(oid));
+fn param_wire_type(oids: &TypeOids, ty: &Type) -> Option<WireType> {
+    match wire_type(oids, ty)? {
+        TypeOid::Fixed(oid) => Some(WireType::Oid(oid)),
+        TypeOid::Assigned => unspecified_type(ty),
     }
-    unspecified_type(ty)
 }
 
 /// The [`WireType::Unspecified`] of `ty`'s cast, when that is an enum or a
@@ -1212,26 +1207,23 @@ fn unspecified_type(ty: &Type) -> Option<WireType> {
 /// type [`cast_params`] (and the spreads' casts) write after it, a domain
 /// as its base type, so the type PostgreSQL itself infers for it — when
 /// that type is a built-in one whose OID is the same in every database
-/// ([`FIRST_GENBKI_OBJECT_ID`]). A type `tokio_postgres` doesn't know is
+/// ([`TypeOid::Fixed`]). A type `tokio_postgres` doesn't know is
 /// left to the runtime, which sends the query untyped.
-pub(crate) fn wire_oid(catalog: &PgCatalog, ty: &Type) -> Option<u32> {
-    let oid = wire_type(catalog, ty)?;
-    (oid.get() < FIRST_GENBKI_OBJECT_ID).then_some(oid.get())
+pub(crate) fn wire_oid(oids: &TypeOids, ty: &Type) -> Option<u32> {
+    wire_type(oids, ty)?.fixed()
 }
 
 /// The type of `ty`'s cast ([`Type::cast_name`]), by OID.
-fn wire_type(catalog: &PgCatalog, ty: &Type) -> Option<PgTypeOid> {
+fn wire_type(oids: &TypeOids, ty: &Type) -> Option<TypeOid> {
     match ty {
         Type::Basic { schema, name, .. }
         | Type::Enum { schema, name, .. }
         | Type::Range { schema, name, .. }
-        | Type::Composite { schema, name, .. } => catalog
-            .resolve_type_by_name(Some(schema), name)
-            .map(|t| t.oid),
-        Type::Domain { base, .. } => wire_type(catalog, base),
+        | Type::Composite { schema, name, .. } => oids.named(schema, name),
+        Type::Domain { base, .. } => wire_type(oids, base),
         Type::Array {
             name: Some(name), ..
-        } => named_array(catalog, name),
+        } => oids.named(&name.schema, &name.name),
         Type::Array { element, .. } => {
             let mut element = &**element;
             while let Type::Domain { base, .. } = element {
@@ -1240,64 +1232,65 @@ fn wire_type(catalog: &PgCatalog, ty: &Type) -> Option<PgTypeOid> {
             match element {
                 // `int4[][]` is `int4[]`: an array's dimensions are not
                 // part of its type.
-                Type::Array { name: None, .. } => wire_type(catalog, element),
-                _ => catalog.get_type(wire_type(catalog, element)?)?.typarray,
+                Type::Array { name: None, .. } => wire_type(oids, element),
+                Type::AnonymousRecord { .. } => None,
+                _ => array_type(oids, element),
             }
         }
         Type::AnonymousRecord { .. } => None,
     }
 }
 
-/// The OID of an array type of its own ([`Type::Array`]'s `name`:
-/// `int2vector`, `oidvector`).
-fn named_array(catalog: &PgCatalog, name: &QualifiedName) -> Option<PgTypeOid> {
-    catalog
-        .resolve_type_by_name(Some(&name.schema), &name.name)
-        .map(|t| t.oid)
+/// The type of the arrays of `element`, a type with a name of its own (a
+/// domain's are the domain's own), by OID.
+fn array_type(oids: &TypeOids, element: &Type) -> Option<TypeOid> {
+    match element {
+        Type::Basic { schema, name, .. }
+        | Type::Domain { schema, name, .. }
+        | Type::Enum { schema, name, .. }
+        | Type::Range { schema, name, .. }
+        | Type::Composite { schema, name, .. } => oids.array_of(schema, name),
+        Type::Array { name, .. } => {
+            let name = name.as_ref()?;
+            oids.array_of(&name.schema, &name.name)
+        }
+        Type::AnonymousRecord { .. } => oids.array_of("pg_catalog", "record"),
+    }
 }
 
 /// The OID of each result column as the server describes it, when every
-/// one is stable ([`FIRST_GENBKI_OBJECT_ID`]): the typed path reads the row
+/// one is stable ([`TypeOid::Fixed`]): the typed path reads the row
 /// description after the query is sent, and `tokio_postgres` looks up a
 /// type it doesn't know with a query of its own, whose reply waits behind
 /// the pipelined query's rows — a hang once they fill its channel. `None`
 /// keeps the query untyped (its `execute` aside, which reads no types).
-pub(crate) fn column_types(analyzed: &AnalyzedQuery, catalog: &PgCatalog) -> Option<Vec<u32>> {
+pub(crate) fn column_types(analyzed: &AnalyzedQuery, oids: &TypeOids) -> Option<Vec<u32>> {
     analyzed
         .columns
         .iter()
-        .map(|c| {
-            let oid = described_type(catalog, &c.pg_type)?.get();
-            (oid < FIRST_GENBKI_OBJECT_ID).then_some(oid)
-        })
+        .map(|c| described_type(oids, &c.pg_type)?.fixed())
         .collect()
 }
 
 /// The type a result column of type `ty` is described as, by OID: a domain
 /// as its base type (printtup's `getBaseTypeAndTypmod`), but an array of a
 /// domain as the domain's own array type; an anonymous record as `record`.
-fn described_type(catalog: &PgCatalog, ty: &Type) -> Option<PgTypeOid> {
-    let named = |schema: &str, name: &str| catalog.resolve_type_by_name(Some(schema), name);
+fn described_type(oids: &TypeOids, ty: &Type) -> Option<TypeOid> {
     match ty {
         Type::Basic { schema, name, .. }
         | Type::Enum { schema, name, .. }
         | Type::Range { schema, name, .. }
-        | Type::Composite { schema, name, .. } => named(schema, name).map(|t| t.oid),
-        Type::Domain { base, .. } => described_type(catalog, base),
+        | Type::Composite { schema, name, .. } => oids.named(schema, name),
+        Type::Domain { base, .. } => described_type(oids, base),
         Type::Array {
             name: Some(name), ..
-        } => named_array(catalog, name),
+        } => oids.named(&name.schema, &name.name),
         Type::Array { element, .. } => match &**element {
             // `int4[][]` is `int4[]` (but `int2vector[]` is its own type).
-            Type::Array { name: None, .. } => described_type(catalog, element),
-            Type::Domain { schema, name, .. } => named(schema, name)?.typarray,
-            _ => {
-                catalog
-                    .get_type(described_type(catalog, element)?)?
-                    .typarray
-            }
+            Type::Array { name: None, .. } => described_type(oids, element),
+            _ => array_type(oids, element),
         },
-        Type::AnonymousRecord { .. } => named("pg_catalog", "record").map(|t| t.oid),
+        Type::AnonymousRecord { .. } => oids.named("pg_catalog", "record"),
     }
 }
 
@@ -1367,7 +1360,7 @@ fn check_unique_columns(columns: &[AnalyzedColumn]) -> Result<(), syn::Error> {
 /// `source` becomes a row of `target`'s columns, read from the item's
 /// `fields` in order, streamed through a binary `COPY ... FROM STDIN`.
 pub fn generate_copy_in(
-    target: &AnalyzedCopyIn,
+    target: &CopyTarget,
     config: &ResolvedConfig,
     executor_expr: &syn::Expr,
     source: &syn::Expr,
@@ -1459,10 +1452,10 @@ fn generate_regular(
     config: &ResolvedConfig,
     executor_expr: &syn::Expr,
     assignments: &[ParamAssignment],
-    catalog: &PgCatalog,
+    oids: &TypeOids,
 ) -> Result<TokenStream, syn::Error> {
     let registry = RecordRegistry::build(analyzed, config);
-    let record_defs = emit_records(&registry, config, catalog)?;
+    let record_defs = emit_records(&registry, config, oids)?;
     let output_struct = build_output_struct(&analyzed.columns, config, &registry)?;
     let column_impls = build_column_impls(&analyzed.columns, config, &registry)?;
     let (param_field_defs, param_field_inits) =
@@ -1694,10 +1687,10 @@ fn generate_spread(
     config: &ResolvedConfig,
     executor_expr: &syn::Expr,
     assignments: &[ParamAssignment],
-    catalog: &PgCatalog,
+    oids: &TypeOids,
 ) -> Result<TokenStream, syn::Error> {
     let registry = RecordRegistry::build(analyzed, config);
-    let record_defs = emit_records(&registry, config, catalog)?;
+    let record_defs = emit_records(&registry, config, oids)?;
     let output_struct = build_output_struct(&analyzed.columns, config, &registry)?;
     let column_impls = build_column_impls(&analyzed.columns, config, &registry)?;
     let row_mapping = build_row_mapping(&analyzed.columns, config, &registry)?;
@@ -3364,6 +3357,7 @@ mod tests {
         wrap_with_limit,
     };
     use typedpg_analyzer::PgCatalog;
+    use typedpg_analyzer::record::TypeOids;
 
     #[test]
     fn a_simplified_query_says_so_and_casts_its_placeholders_where_they_moved() {
@@ -3571,7 +3565,8 @@ mod tests {
     /// the server inferring them).
     fn wire(sql: &str) -> Option<WireTypes> {
         let db = catalog();
-        wire_types(&db.analyze(sql).unwrap(), &db)
+        let analyzed = db.analyze(sql).unwrap();
+        wire_types(&analyzed, &TypeOids::of(&analyzed, &db))
     }
 
     fn params(oids: &[u32]) -> Option<WireTypes> {
@@ -3665,18 +3660,21 @@ mod tests {
     fn an_unspecified_parameter_with_a_database_specific_column() {
         let db = catalog();
         let analyzed = db.analyze("SELECT a, m FROM t WHERE m = $m").unwrap();
-        assert!(wire_types(&analyzed, &db).is_some());
-        assert_eq!(column_types(&analyzed, &db), None);
+        assert!(wire_types(&analyzed, &TypeOids::of(&analyzed, &db)).is_some());
+        assert_eq!(column_types(&analyzed, &TypeOids::of(&analyzed, &db)), None);
 
         let analyzed = db.analyze("UPDATE t SET b = $b WHERE m = $m").unwrap();
         assert_eq!(
-            wire_types(&analyzed, &db),
+            wire_types(&analyzed, &TypeOids::of(&analyzed, &db)),
             Some(WireTypes {
                 params: vec![WireType::Oid(25), mood()],
                 spreads: vec![],
             })
         );
-        assert_eq!(column_types(&analyzed, &db), Some(vec![]));
+        assert_eq!(
+            column_types(&analyzed, &TypeOids::of(&analyzed, &db)),
+            Some(vec![])
+        );
     }
 
     /// What the generated code passes for each kind of [`WireType`].
@@ -3780,8 +3778,11 @@ mod tests {
             .unwrap();
             let analyzed = db.analyze(sql).unwrap();
             // The parameters alone would go typed.
-            assert!(wire_types(&analyzed, &db).is_some(), "{sql}");
-            column_types(&analyzed, &db)
+            assert!(
+                wire_types(&analyzed, &TypeOids::of(&analyzed, &db)).is_some(),
+                "{sql}"
+            );
+            column_types(&analyzed, &TypeOids::of(&analyzed, &db))
         };
         assert_eq!(
             columns("SELECT a, b, p, ROW(a, m) AS r FROM t WHERE a = $a"),

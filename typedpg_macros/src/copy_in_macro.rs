@@ -4,9 +4,14 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Expr, Ident, LitStr, Token};
+use typedpg_analyzer::record::CopyTarget;
+use typedpg_analyzer::schema;
 
 use crate::codegen;
-use crate::query_macro::{catalog_for, load_config, parse_prefixes};
+use crate::query_macro::{
+    catalog_for, load_config, parse_prefixes, resolve_database, statement_roles,
+};
+use crate::recorded;
 
 /// `copy_in!([db = name,] [role = "role",] executor, "table (columns)",
 /// source { field, ... })`.
@@ -70,50 +75,24 @@ impl Parse for CopyInInput {
 
 pub fn expand(input: CopyInInput) -> Result<TokenStream, syn::Error> {
     let config = load_config()?;
-    let built = catalog_for(&config, input.db_name.as_ref())?;
-    let (catalog, resolved) = (&built.catalog, &built.resolved);
+    let db_name = input.db_name.as_ref();
+    let resolved = resolve_database(&config, db_name)?;
     // As `sql!`: checked against the call site's role, or the database's
     // configured ones, each of which must resolve the target to the same
     // table.
-    let roles: Vec<String> = match &input.role {
-        Some(role) => vec![role.value()],
-        None => resolved.roles().to_vec(),
-    };
+    let roles = statement_roles(input.role.as_ref(), &resolved);
+    let database = db_name.map(|i| i.to_string());
     let target_text = input.target.value();
-    let target = if roles.is_empty() {
-        catalog
-            .analyze_copy_in(&target_text)
-            .map_err(|e| syn::Error::new(input.target.span(), built.annotate(e.to_string())))?
-    } else {
-        let mut first: Option<(String, typedpg_analyzer::AnalyzedCopyIn)> = None;
-        for role in &roles {
-            let analyzed = catalog
-                .analyze_copy_in_as(&target_text, role)
-                .map_err(|e| {
-                    let span = match &input.role {
-                        Some(literal) if !catalog.role_exists(role) => literal.span(),
-                        _ => input.target.span(),
-                    };
-                    syn::Error::new(span, built.annotate(e.to_string()))
-                })?;
-            match &first {
-                None => first = Some((role.clone(), analyzed)),
-                Some((first_role, first)) if first.copy_sql != analyzed.copy_sql => {
-                    return Err(syn::Error::new(
-                        input.target.span(),
-                        format!(
-                            "copy target resolves differently for roles {first_role:?} and \
-                             {role:?}: `{}` for the first and `{}` for the second (the roles' \
-                             search_path settings differ)",
-                            first.copy_sql, analyzed.copy_sql
-                        ),
-                    ));
-                }
-                Some(_) => {}
+    let (target, built) =
+        match recorded::copy_in(database.as_deref(), &resolved, &roles, &target_text) {
+            Some(target) => (target, None),
+            None => {
+                let built = catalog_for(&resolved, db_name)?;
+                let target = schema::analyze_copy_in(&built.catalog, &target_text, &roles)
+                    .map_err(|e| built.error(e, &input.target, input.role.as_ref()))?;
+                (CopyTarget::from(target), Some(built))
             }
-        }
-        first.expect("at least one role").1
-    };
+        };
 
     if input.fields.len() != target.columns.len() {
         let columns: Vec<&str> = target.columns.iter().map(|c| c.name.as_str()).collect();
@@ -139,7 +118,7 @@ pub fn expand(input: CopyInInput) -> Result<TokenStream, syn::Error> {
 
     let generated = codegen::generate_copy_in(
         &target,
-        resolved,
+        &resolved,
         &input.executor,
         &input.source,
         &input.fields,
@@ -147,7 +126,10 @@ pub fn expand(input: CopyInInput) -> Result<TokenStream, syn::Error> {
 
     // The target's columns come from the migrations: Cargo must know the
     // crate depends on them, so that a change to one re-runs the analysis.
-    let tracked = crate::query_macro::tracked_migrations_items(&built.tracked_migrations);
+    let tracked = match &built {
+        Some(built) => built.dependencies(),
+        None => vec![recorded::dependency()],
+    };
 
     Ok(quote::quote! {{
         #(#tracked)*

@@ -2,6 +2,7 @@
 //! and produce an [`AnalyzedQuery`] combining lexer positions with inferred
 //! types.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use typedpg_pg_query::ast::{self, CmdType, JoinType, SetOperation};
@@ -32,7 +33,7 @@ pub(crate) struct ParamInfo {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// A single output column of an analyzed query.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzedColumn {
     pub name: String,
     pub pg_type: Type,
@@ -44,7 +45,7 @@ pub struct AnalyzedColumn {
 }
 
 /// A named query parameter (`$name`) with lexer position plus inferred type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzedParam {
     /// Parameter name without the `$` prefix and `?`/`!` suffix.
     pub name: String,
@@ -59,7 +60,7 @@ pub struct AnalyzedParam {
 
 /// A field inside a spread parameter (`$..name { field1, field2 }`), with
 /// inferred type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzedSpreadField {
     pub name: String,
     pub pg_type: Type,
@@ -68,7 +69,7 @@ pub struct AnalyzedSpreadField {
 
 /// A spread parameter (`$..name { ... }` or `$..name`) with its offset in
 /// the rewritten SQL and the typed field list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzedSpread {
     pub name: String,
     /// Byte offset in [`AnalyzedQuery::sql`] where the expanded
@@ -89,7 +90,7 @@ pub struct AnalyzedSpread {
 /// left operand to the array, keep it the operand it was: IN binds tighter
 /// than `=`, so `a = b IN …` must become `a = (b = ANY(…))`. Offered only
 /// where analyzing that form gives the same columns and parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArrayForm {
     /// Where the IN's left operand starts, in [`AnalyzedQuery::sql`].
     pub open: usize,
@@ -100,7 +101,7 @@ pub struct ArrayForm {
 }
 
 /// What a spread expands to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpreadKind {
     /// `VALUES $..rows { a, b }`: a row per item, `($1, $2), ($3, $4)`, its
     /// fields' values — in a [`ValuesList`], which says what the query is
@@ -118,7 +119,7 @@ pub enum SpreadKind {
 /// `SELECT * FROM (VALUES <a row of typed NULLs per spread>) AS
 /// __typedpg_empty WHERE false`: no row, the columns typed as the list's
 /// would be, valid wherever the list is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValuesList {
     /// Where `VALUES` starts.
     pub start: usize,
@@ -135,7 +136,7 @@ pub struct ValuesList {
 }
 
 /// An item of a [`ValuesList`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValuesItem {
     /// A row written in the SQL: `sql[start..end]`, parentheses included.
     Row { start: usize, end: usize },
@@ -144,7 +145,7 @@ pub enum ValuesItem {
 }
 
 /// The full result of analyzing a SQL query template.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzedQuery {
     /// SQL rewritten with positional placeholders (`$1`, `$2`, …). Spread
     /// tokens are removed; the caller must expand them at each spread's

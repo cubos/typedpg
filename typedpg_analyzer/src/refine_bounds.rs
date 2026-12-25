@@ -8,6 +8,7 @@
 //! so `n > 5` leaves `Infinity` and `NaN` in. The floats have no exact
 //! order a constant can be compared in, and are never bounded.
 
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -15,7 +16,7 @@ use crate::oid::PgTypeOid;
 use crate::pg_catalog::PgCatalog;
 
 /// The type whose order a bound is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OrdKind {
     /// `numeric`: a finite point is the number.
     Numeric,
@@ -97,7 +98,7 @@ const MAX_SCALE: u32 = 38;
 
 /// An exact decimal, `mantissa × 10^-scale`, normalized: no trailing zero
 /// fractional digit, so equal numbers (`1`, `1.0`) are equal values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Num {
     mantissa: i128,
     scale: u32,
@@ -216,7 +217,7 @@ impl fmt::Display for Num {
 /// A value in its type's order (see [`OrdKind`] for what a finite one
 /// counts). The variants are in that order: `NaN` (only a `numeric`'s)
 /// is above everything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum OrdPoint {
     NegInfinity,
     Finite(Num),
@@ -225,7 +226,7 @@ pub enum OrdPoint {
 }
 
 /// One end of an [`OrdRange`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OrdBound {
     pub point: OrdPoint,
     /// Whether the point itself is in the range.
@@ -234,7 +235,7 @@ pub struct OrdBound {
 
 /// The bounds every non-NULL value of a `numeric`, `date`, `timestamp` or
 /// `timestamptz` lies within, in the type's order (`None`: unbounded).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OrdRange {
     pub kind: OrdKind,
     pub lo: Option<OrdBound>,
