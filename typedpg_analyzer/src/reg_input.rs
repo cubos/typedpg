@@ -530,25 +530,6 @@ fn name_and_arg_types(
     Ok((names, types))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::qualified_name_list;
-
-    #[test]
-    fn splits_identifiers_like_split_identifier_string() {
-        assert_eq!(qualified_name_list(" Pg_Class ").unwrap(), ["pg_class"]);
-        assert_eq!(
-            qualified_name_list("public . \"My\"\"T\"").unwrap(),
-            ["public", "My\"T"]
-        );
-        assert_eq!(qualified_name_list("\"\"").unwrap(), [""]);
-        assert_eq!(qualified_name_list("1.5e3").unwrap(), ["1", "5e3"]);
-        for bad in ["", "  ", "a..b", "a.", "x y", "\"a", "a b.c"] {
-            assert!(qualified_name_list(bad).is_err(), "{bad:?}");
-        }
-    }
-}
-
 /// The object a reg* constant names: what its input function looks up,
 /// and its output function prints.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -679,6 +660,25 @@ fn resolve_noting(typname: &str, content: &str, snapshot: &PgCatalog) -> Option<
                 }
                 _ => None,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qualified_name_list;
+
+    #[test]
+    fn splits_identifiers_like_split_identifier_string() {
+        assert_eq!(qualified_name_list(" Pg_Class ").unwrap(), ["pg_class"]);
+        assert_eq!(
+            qualified_name_list("public . \"My\"\"T\"").unwrap(),
+            ["public", "My\"T"]
+        );
+        assert_eq!(qualified_name_list("\"\"").unwrap(), [""]);
+        assert_eq!(qualified_name_list("1.5e3").unwrap(), ["1", "5e3"]);
+        for bad in ["", "  ", "a..b", "a.", "x y", "\"a", "a b.c"] {
+            assert!(qualified_name_list(bad).is_err(), "{bad:?}");
         }
     }
 }

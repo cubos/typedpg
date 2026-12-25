@@ -556,7 +556,7 @@ fn check_deferrable_arbiters(
                 };
                 crate::ddl::tables::partbound::route_row(snapshot, tgt.oid, &value_of)
                     .leaf()
-                    .is_some_and(&leaf_raises)
+                    .is_some_and(leaf_raises)
             })
     } else {
         false
