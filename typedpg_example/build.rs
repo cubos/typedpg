@@ -1,6 +1,6 @@
-//! Re-run the `sql!` macro whenever a migration file changes.
+//! Check the queries when a migration changes, before the crate is compiled.
 //!
-//! See `typedpg::build::track_migrations` for details.
+//! See `typedpg_build::record_queries` for details.
 fn main() {
-    typedpg::build::track_migrations();
+    typedpg_build::record_queries();
 }

@@ -61,18 +61,18 @@ The macro reads your migration files, builds the schema in memory, and type-chec
 
 Editing or deleting a migration re-runs the analysis: `sql!` records the migration files it read as dependencies of the generated code (the way `include_str!` does), so Cargo rebuilds the crate — and the macro with it — when one changes. The migrations' contents stay out of the binary; they land in the crate's metadata, once per crate.
 
-**Optional:** add a `build.rs` (with `typedpg` also under `[build-dependencies]`) so that *adding* a migration file re-runs the analysis too — Cargo watches the directory, which a file dependency cannot:
+**Optional:** add a `build.rs` (with `typedpg_build` under `[build-dependencies]`) so that *adding* a migration file re-runs the analysis too — Cargo watches the directory, which a file dependency cannot:
 
 ```rust
 // build.rs
 fn main() {
-    typedpg::build::track_migrations();
+    typedpg_build::record_queries();
 }
 ```
 
 Without it everything still works — you just have to invalidate the build manually after adding a migration.
 
-In a workspace with many crates, see [Keeping migrations from recompiling every crate](#keeping-migrations-from-recompiling-every-crate).
+With a compiler cache or the compiler's incremental mode, it also keeps a migration from recompiling the crates it doesn't affect; without either there is no such gain. The build script carries the analyzer, about 28 MB per crate in `target/`. See [Keeping migrations from recompiling every crate](#keeping-migrations-from-recompiling-every-crate) for the setup and the recommended `build-override`. It replaces `typedpg::build::track_migrations()`, now deprecated.
 
 ## Compile-time error detection
 
@@ -1237,19 +1237,19 @@ Measured on a schema of ~300 tables: replaying the migrations goes from ~0.5 s t
 
 `sql!` depends on every migration, so a new one recompiles every crate that has a query, even those it doesn't affect. With a compiler cache, `typedpg_build` avoids it: the build script checks the crate's queries before it is compiled and records the result, and the crate depends on that record instead of the migrations. A migration that changes none of a crate's queries leaves the record as it was, and the cache returns the previous compilation.
 
-To adopt it, change the build script of each crate, once:
+Each crate calls it from its build script. Coming from the deprecated `typedpg::build::track_migrations()`, replace the call and the build dependency, once:
 
 ```rust
 // build.rs
 fn main() {
-    typedpg_build::record_queries(); // instead of typedpg::build::track_migrations()
+    typedpg_build::record_queries();
 }
 ```
 
 ```toml
 # The crate's Cargo.toml
 [build-dependencies]
-typedpg_build = "0.10"           # instead of typedpg
+typedpg_build = "0.11"
 
 # The workspace's Cargo.toml: the check runs in build scripts, which Cargo
 # doesn't optimize by default
@@ -1273,7 +1273,7 @@ Measured on a chain of 10 crates with 500 queries, in release on 8 cores, after 
 
 | | 60 migrations | 300 migrations |
 |---|---|---|
-| `track_migrations()`, with sccache | 45 s | 53 s |
+| Without the record, with sccache | 45 s | 53 s |
 | `record_queries()`, with sccache | 4 s | 5 s |
 | `record_queries()`, incremental mode | 8 s | |
 

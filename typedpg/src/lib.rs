@@ -39,13 +39,13 @@
 //! ```ignore
 //! // build.rs
 //! fn main() {
-//!     typedpg::build::track_migrations();
+//!     typedpg_build::record_queries();
 //! }
 //! ```
 //!
 //! ```toml
 //! [build-dependencies]
-//! typedpg = "0.8"
+//! typedpg_build = "0.11"
 //! ```
 //!
 //! Create `migrations/0001_create_users.sql`:
@@ -113,14 +113,11 @@
 //! crate, re-running every `sql!`.
 //!
 //! A file dependency can't see a file *added* to the directory. A one-line
-//! `build.rs` calling [`build::track_migrations`] tells Cargo to watch every
+//! `build.rs` calling `typedpg_build::record_queries()` tells Cargo to watch every
 //! migration directory (recursively, so future files count too) and to
-//! recompile when their contents change. See the [`build`] module for
-//! details.
-//!
-//! In a workspace with many crates, the `typedpg_build` crate's
-//! `record_queries()` replaces it, so that a compiler cache such as sccache
-//! reuses the crates whose queries a migration doesn't affect.
+//! recompile when their contents change. With a compiler cache such as
+//! sccache, the crates whose queries a migration doesn't affect are then
+//! reused instead of compiled again.
 //!
 //! # The `sql!` macro
 //!
@@ -447,9 +444,8 @@ pub use stream::{QueryStream, RowStream};
 
 /// Build-script helpers — re-exported from `typedpg_core`.
 ///
-/// Call [`build::track_migrations`] from your crate's `build.rs` so the `sql!`
-/// macro is re-checked whenever a migration file is added (edits are tracked
-/// without it).
+/// Deprecated: call `typedpg_build::record_queries()` from your crate's
+/// `build.rs` instead.
 pub use typedpg_core::build;
 
 pub use typedpg_macros::FromRow;

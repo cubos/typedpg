@@ -3737,6 +3737,7 @@ dependencies = [
  "serde",
  "tokio",
  "typedpg",
+ "typedpg_build",
 ]
 
 [[package]]

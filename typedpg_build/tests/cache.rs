@@ -471,7 +471,26 @@ fn a_migration_compiles_again_only_what_it_affects() {
     for name in ["base", "users", "made", "after"] {
         w.write(&format!("{name}/build.rs"), TRACK);
     }
-    assert_eq!(w.build().types, before.types);
+    let built = w.build();
+    assert_eq!(built.types, before.types);
+    // It still works, and says what replaces it.
+    assert!(
+        built
+            .stderr
+            .contains("use of deprecated function `typedpg::build::track_migrations`")
+            && built.stderr.contains("typedpg_build::record_queries()"),
+        "{}",
+        built.stderr
+    );
+    // Where warnings are errors, in the build script too, that is one.
+    let strict = manifest("base", "\n[lints.rust]\nwarnings = \"deny\"\n");
+    w.write("base/Cargo.toml", &strict);
+    let errors = w.fail();
+    assert!(
+        errors.contains("error: use of deprecated function `typedpg::build::track_migrations`"),
+        "{errors}"
+    );
+    w.write("base/Cargo.toml", &manifest("base", ""));
     w.write(
         "migrations/0008_note.sql",
         "ALTER TABLE items ALTER note DROP NOT NULL;",

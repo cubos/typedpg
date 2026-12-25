@@ -19,7 +19,7 @@
 //! ```toml
 //! # Cargo.toml
 //! [build-dependencies]
-//! typedpg_build = "0.10"
+//! typedpg_build = "0.11"
 //!
 //! # In the workspace's root: the check runs in the build script, which
 //! # Cargo doesn't optimize by default.
@@ -29,7 +29,7 @@
 //! opt-level = 3
 //! ```
 //!
-//! It replaces `typedpg::build::track_migrations`.
+//! It replaces `typedpg::build::track_migrations`, which is deprecated.
 //!
 //! # When it helps
 //!
