@@ -501,6 +501,38 @@ mod tests {
         assert!(!made.reuses("a"));
     }
 
+    /// Every database's migrations count, the `extra_migrations` too, and a
+    /// reused record comes with the same warnings.
+    #[test]
+    fn every_database_counts_and_the_warnings_are_repeated() {
+        let made = Crate::new();
+        made.write(
+            "Cargo.toml",
+            &format!(
+                "{MANIFEST}[package.metadata.typedpg.database]\nextra_migrations = [\"extra\"]\n\
+                 [package.metadata.typedpg.databases.other.database]\nmigrations = \"other\"\n"
+            ),
+        );
+        made.write(
+            "src/lib.rs",
+            &format!(
+                "{LIB} fn g() {{ sql!(db = other, pool, \"SELECT 1 AS n\"); }}\n\
+                 macro_rules! m {{ ($p:expr) => {{ sql!($p, \"SELECT 1\") }}; }}"
+            ),
+        );
+        assert!(!made.reuses("a"));
+        assert!(made.reuses("a"));
+        let out = made.0.path().join("target/out");
+        let again = check(made.0.path(), &out, "a");
+        assert!(again.reused);
+        assert!(again.directives().contains("macro_rules! m"));
+        for path in ["extra/0002_e.sql", "other/0001_o.sql"] {
+            made.write(path, "CREATE TABLE more ();");
+            assert!(!made.reuses("a"), "{path}");
+            assert!(made.reuses("a"), "{path}");
+        }
+    }
+
     #[test]
     fn a_record_from_another_analyzer_or_altered_is_not_reused() {
         let made = Crate::new();
@@ -508,6 +540,8 @@ mod tests {
         assert!(!made.reuses("b"));
         assert!(made.reuses("b"));
         made.write(&format!("target/out/{FILE_NAME}"), "{}");
+        assert!(!made.reuses("b"));
+        std::fs::remove_file(made.0.path().join("target/out").join(FILE_NAME)).unwrap();
         assert!(!made.reuses("b"));
         // Unknown: never.
         assert!(!made.reuses(""));
