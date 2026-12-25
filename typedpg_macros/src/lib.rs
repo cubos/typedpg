@@ -425,6 +425,13 @@ fn error_placeholder(e: syn::Error) -> proc_macro2::TokenStream {
 /// let applied = typedpg::migrate::run(&mut client, &source, &config).await?;
 /// ```
 ///
+/// Like any macro, it runs only when the crate is compiled: a file *added* to
+/// the directory is noticed when the crate's `build.rs` calls
+/// `typedpg_build::record_queries()` and the directory is one configured in
+/// `Cargo.toml`. With [Forge](https://github.com/0xtlt/forge) that is needed
+/// even for clean builds: without it, Forge can return the crate as it was
+/// before the file was added.
+///
 /// Errors at expansion time when:
 /// - The path doesn't resolve to a directory.
 /// - A `.sql` filename doesn't match `NNNN_description.sql`.

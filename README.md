@@ -1281,10 +1281,13 @@ Measured on a chain of 10 crates with 500 queries, in release on 8 cores, after 
 
 Each crate's build script carries the analyzer: about 28 MB per crate in `target/`.
 
-**With Forge**, the build script notices it by itself. Forge takes the content of every folder a build script watches for an input of the crate, so watching the migrations' folder would compile everything again. Under Forge the build script therefore runs at every build and finds the migrations itself. What that means:
+**With Forge, every crate that reads the migrations needs the build script**, the one with `embed_migrations!` included, and the embedded folder must be one configured in its `Cargo.toml`. Forge finds a crate by the files its last compilation read, so without the script it can return a binary that lacks a migration added since, with no error, even in a clean `target`.
+
+The build script notices Forge by itself. Forge takes the content of every folder a build script watches for an input of the crate, so watching the migrations' folder would compile everything again. Under Forge the build script therefore runs at every build and finds the migrations itself. What that means:
 
 - Cargo asks for the crates at every `forge build`, `check` or `test`, even with nothing changed, and Forge answers from its store. With the 10 crates above, a `forge build` or `forge check` with nothing changed takes about 1 s.
 - An editor that runs plain Cargo works as usual. But when plain Cargo and Forge take turns in the same `target`, each turn asks for the crates again, and only Forge answers from a cache: give the editor its own target directory (in rust-analyzer, `cargo.targetDir`).
+- A checkout at another path starts without the workspace's crates: Forge keeps those that use typedpg to the path they were compiled at.
 - With its store off (`--no-store`), Forge has nothing to reuse: the build script watches the folder, as with plain Cargo, and a migration recompiles every crate.
 - Another macro that lists the migrations' folder while the crate compiles doesn't see a migration added since, if Forge has the crate. typedpg's own do.
 
