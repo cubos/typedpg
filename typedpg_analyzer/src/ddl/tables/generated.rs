@@ -212,7 +212,9 @@ pub(crate) fn cook_generation_expr(
     expr: Option<&typedpg_pg_query::ast::Node>,
 ) -> Result<CookedGeneration, DdlError> {
     use crate::ddl::expr_kind::{ExprKind, check_expr_kind};
-    use crate::ddl::volatile::{ExprLocation, check_mutability, infer_over_relation};
+    use crate::ddl::volatile::{
+        ExprLocation, check_mutability, infer_over_relation, infer_unexecuted,
+    };
 
     let unsupported = |e: crate::error::AnalyzeError| DdlError::UnsupportedDdl(e.to_string());
     check_expr_kind(interp, expr, ExprKind::GeneratedColumn)?;
@@ -259,13 +261,16 @@ pub(crate) fn cook_generation_expr(
     }
 
     let used = std::cell::RefCell::new(Vec::new());
-    let result = match infer_over_relation(interp, relid, expr, Some(&used)) {
-        Some(r) => r.map_err(|e| {
-            DdlError::UnsupportedDdl(format!(
-                "{e} (in GENERATED expression on {})",
-                QualifiedName::new(&relname, attname),
-            ))
-        })?,
+    let in_generated = |e: crate::error::AnalyzeError| {
+        DdlError::UnsupportedDdl(format!(
+            "{e} (in GENERATED expression on {})",
+            QualifiedName::new(&relname, attname),
+        ))
+    };
+    // cookDefault: transformed and planned, its mutability checked, before
+    // anything evaluates it.
+    let result = match infer_unexecuted(interp, relid, expr, Some(&used)) {
+        Some(r) => r.map_err(in_generated)?,
         None => {
             return Ok(CookedGeneration {
                 refs: Vec::new(),
@@ -327,6 +332,9 @@ pub(crate) fn cook_generation_expr(
     }
 
     check_mutability(interp, relid, expr, ExprLocation::Generated)?;
+    if let Some(Err(e)) = infer_over_relation(interp, relid, expr, None) {
+        return Err(in_generated(e));
+    }
 
     if kind == AttGenerated::Virtual {
         check_virtual_generated_security(interp, relid, expr, &used.into_inner(), &result)?;
