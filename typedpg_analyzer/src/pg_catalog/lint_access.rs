@@ -126,11 +126,14 @@ impl PgCatalog {
 
     /// Whether the default of column `attnum` of `relid` is `nextval()` of a
     /// sequence owned by that column, i.e. the column was written with the
-    /// `serial` / `bigserial` / `smallserial` shorthand.
+    /// `serial` / `bigserial` / `smallserial` shorthand. A default copied
+    /// from such a column (`LIKE … INCLUDING DEFAULTS`, inheritance) calls
+    /// the source's sequence, which the copy does not own.
     pub fn lint_column_is_serial(&self, relid: PgClassOid, attnum: i16) -> bool {
         matches!(
             self.attr_default_exprs.get(&(relid, attnum)),
-            Some(crate::ddl::tables::check_inherit::StoredExpr::Serial(..))
+            Some(crate::ddl::tables::check_inherit::StoredExpr::Serial(owner, owner_attnum))
+                if *owner == relid && *owner_attnum == attnum
         )
     }
 
