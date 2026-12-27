@@ -8,6 +8,13 @@
 
 #include "postgres.h"
 
+/*
+ * What typedpg_unavailable() (vars.c) and an exhausted evaluation budget
+ * (eval.c) raise: a SQLSTATE of a class PostgreSQL leaves to others, so no
+ * error of a server's is taken for one.
+ */
+#define ERRCODE_TYPEDPG_UNAVAILABLE MAKE_SQLSTATE('T', 'P', 'G', '0', '0')
+
 typedef struct ShimError
 {
 	char	   *message;
