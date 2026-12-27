@@ -10442,3 +10442,132 @@ fn a_row_no_partition_takes_is_rejected_only_where_the_insert_runs() {
         assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
     }
 }
+
+#[test]
+fn sql_value_functions_are_not_immutable_in_ddl_expressions() {
+    // Every SQLValueFunction is mutable (contain_mutable_functions_checker);
+    // since PG 16 the user and schema ones are calls of stable functions.
+    for (stmt, msg) in [
+        (
+            "CREATE TABLE t (a text) PARTITION BY RANGE ((a || CURRENT_USER));",
+            "functions in partition key expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a text) PARTITION BY RANGE ((a || SESSION_USER));",
+            "functions in partition key expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a date) PARTITION BY RANGE ((a - CURRENT_DATE));",
+            "functions in partition key expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a int); CREATE INDEX i ON t ((a + CURRENT_DATE));",
+            "functions in index expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a date); CREATE INDEX i ON t (a) WHERE a > CURRENT_DATE;",
+            "functions in index predicate must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a timestamptz); CREATE INDEX i ON t (a) WHERE a < LOCALTIMESTAMP(2);",
+            "functions in index predicate must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a text, g text GENERATED ALWAYS AS (a || CURRENT_USER) STORED);",
+            "generation expression is not immutable",
+        ),
+        (
+            "CREATE TABLE t (a text, g text GENERATED ALWAYS AS (a || CURRENT_SCHEMA) STORED);",
+            "generation expression is not immutable",
+        ),
+        (
+            "CREATE TABLE t (a text, g text GENERATED ALWAYS AS (a || CURRENT_CATALOG) STORED);",
+            "generation expression is not immutable",
+        ),
+        (
+            "CREATE TABLE t (a time, g boolean GENERATED ALWAYS AS (a < CURRENT_TIME) STORED);",
+            "generation expression is not immutable",
+        ),
+        (
+            "CREATE TABLE t (a timestamptz, g boolean GENERATED ALWAYS AS (a < CURRENT_TIMESTAMP) STORED);",
+            "generation expression is not immutable",
+        ),
+    ] {
+        let err = try_apply(&[("0001.sql", stmt)]).expect_err(stmt);
+        assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
+    }
+    // Elsewhere nothing changes.
+    build_db(&[(
+        "0001.sql",
+        "CREATE TABLE t (a text DEFAULT CURRENT_USER, d date DEFAULT CURRENT_DATE);
+         CREATE VIEW v AS SELECT a || CURRENT_USER AS x, CURRENT_DATE AS d FROM t;",
+    )]);
+}
+
+#[test]
+fn partition_key_collations_are_validated() {
+    // ComputePartitionAttrs: the COLLATE clause must name an existing
+    // collation of a collatable key.
+    for (stmt, msg) in [
+        (
+            "CREATE TABLE t (a text) PARTITION BY RANGE (a COLLATE no_such_coll);",
+            "collation \"no_such_coll\" for encoding \"UTF8\" does not exist",
+        ),
+        (
+            "CREATE TABLE t (a text) PARTITION BY RANGE ((a || 'x') COLLATE no_such_coll);",
+            "collation \"no_such_coll\" for encoding \"UTF8\" does not exist",
+        ),
+        (
+            "CREATE TABLE t (a int) PARTITION BY RANGE (a COLLATE \"C\");",
+            "collations are not supported by type integer",
+        ),
+        (
+            "CREATE TABLE t (a int) PARTITION BY RANGE ((a + 1) COLLATE \"C\");",
+            "collations are not supported by type integer",
+        ),
+    ] {
+        let err = try_apply(&[("0001.sql", stmt)]).expect_err(stmt);
+        assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
+    }
+    build_db(&[(
+        "0001.sql",
+        "CREATE TABLE p1 (a text COLLATE \"C\") PARTITION BY RANGE (a COLLATE \"POSIX\");
+         CREATE TABLE p2 (a text) PARTITION BY LIST ((a || 'x') COLLATE \"C\");
+         CREATE TABLE p3 (a text) PARTITION BY HASH (a COLLATE pg_catalog.\"default\");",
+    )]);
+}
+
+#[test]
+fn partition_key_mutability_is_checked_first() {
+    // ComputePartitionAttrs checks mutability (after expression_planner)
+    // before rejecting a constant key; current_setting is never evaluated.
+    for (stmt, msg) in [
+        (
+            "CREATE TABLE t (a int) PARTITION BY RANGE ((random()));",
+            "functions in partition key expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a date) PARTITION BY RANGE ((CURRENT_DATE));",
+            "functions in partition key expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a text) PARTITION BY RANGE ((a || current_setting('x')));",
+            "functions in partition key expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a text); CREATE INDEX i ON t ((a || current_setting('x')));",
+            "functions in index expression must be marked IMMUTABLE",
+        ),
+        (
+            "CREATE TABLE t (a text, g text GENERATED ALWAYS AS (a || current_setting('x')) STORED);",
+            "generation expression is not immutable",
+        ),
+        (
+            "CREATE TABLE t (a int) PARTITION BY RANGE ((1));",
+            "cannot use constant expression as partition key",
+        ),
+    ] {
+        let err = try_apply(&[("0001.sql", stmt)]).expect_err(stmt);
+        assert!(err.to_string().starts_with(msg), "{stmt}\n  got: {err}");
+    }
+}

@@ -366,7 +366,7 @@ fn check_index_predicate(
 ) -> Result<(), DdlError> {
     super::expr_kind::check_expr_kind(db, pred, super::expr_kind::ExprKind::IndexPredicate)?;
     // transformWhereClause: a boolean over the table's row.
-    match super::volatile::infer_over_relation(db, relid, pred, None) {
+    match super::volatile::infer_unexecuted(db, relid, pred, None) {
         Some(Err(e)) => return Err(DdlError::UnsupportedDdl(e.to_string())),
         Some(Ok(t)) if t.unknown_value => {
             t.check_unknown_value_coercion(
@@ -387,7 +387,12 @@ fn check_index_predicate(
     }
     // CheckPredicate: every function must be IMMUTABLE.
     check_no_volatile(pred, ExprLocation::IndexPredicate, db)?;
-    super::volatile::check_mutability(db, relid, pred, ExprLocation::IndexPredicate)
+    super::volatile::check_mutability(db, relid, pred, ExprLocation::IndexPredicate)?;
+    // Then the index is built, evaluating it over the table's rows.
+    if let Some(Err(e)) = super::volatile::infer_over_relation(db, relid, pred, None) {
+        return Err(DdlError::UnsupportedDdl(e.to_string()));
+    }
+    Ok(())
 }
 
 /// transformIndexStmt / ComputeIndexAttrs: an index expression is analyzed
@@ -400,11 +405,16 @@ fn check_index_expression(
 ) -> Result<(), DdlError> {
     super::expr_kind::check_expr_kind(db, expr, super::expr_kind::ExprKind::IndexExpression)?;
     // transformIndexStmt: the expression is analyzed over the row.
-    if let Some(Err(e)) = super::volatile::infer_over_relation(db, relid, expr, None) {
+    if let Some(Err(e)) = super::volatile::infer_unexecuted(db, relid, expr, None) {
         return Err(DdlError::UnsupportedDdl(e.to_string()));
     }
     check_no_volatile(expr, ExprLocation::Index, db)?;
-    super::volatile::check_mutability(db, relid, expr, ExprLocation::Index)
+    super::volatile::check_mutability(db, relid, expr, ExprLocation::Index)?;
+    // Then the index is built, evaluating it over the table's rows.
+    if let Some(Err(e)) = super::volatile::infer_over_relation(db, relid, expr, None) {
+        return Err(DdlError::UnsupportedDdl(e.to_string()));
+    }
+    Ok(())
 }
 
 /// Whether an expression of inferred type `t` is certainly of type

@@ -769,7 +769,9 @@ pub fn create_table(interp: &mut PgCatalog, stmt: &CreateStmt) -> Result<(), Ddl
                     expr.as_ref(),
                     crate::ddl::expr_kind::ExprKind::PartitionExpression,
                 )?;
-                let typ = match crate::ddl::volatile::infer_over_relation(
+                // A partitioned table has no rows: the key is never
+                // evaluated here.
+                let typ = match crate::ddl::volatile::infer_unexecuted(
                     interp,
                     class_oid,
                     expr.as_ref(),
@@ -879,16 +881,8 @@ pub fn create_table(interp: &mut PgCatalog, stmt: &CreateStmt) -> Result<(), Ddl
                         generated.attname
                     )));
                 }
-                let reads_columns = expr.as_ref().is_some_and(|inner| {
-                    inner
-                        .nodes()
-                        .any(|(n, ..)| matches!(n, typedpg_pg_query::NodeRef::ColumnRef(_)))
-                });
-                if !reads_columns {
-                    return Err(DdlError::Parse(
-                        "cannot use constant expression as partition key".into(),
-                    ));
-                }
+                // ComputePartitionAttrs: mutable functions, then a key
+                // the planner folds to a constant.
                 crate::ddl::volatile::check_no_volatile(
                     expr.as_ref(),
                     crate::ddl::volatile::ExprLocation::PartitionKey,
@@ -900,6 +894,16 @@ pub fn create_table(interp: &mut PgCatalog, stmt: &CreateStmt) -> Result<(), Ddl
                     expr.as_ref(),
                     crate::ddl::volatile::ExprLocation::PartitionKey,
                 )?;
+                let reads_columns = expr.as_ref().is_some_and(|inner| {
+                    inner
+                        .nodes()
+                        .any(|(n, ..)| matches!(n, typedpg_pg_query::NodeRef::ColumnRef(_)))
+                });
+                if !reads_columns {
+                    return Err(DdlError::Parse(
+                        "cannot use constant expression as partition key".into(),
+                    ));
+                }
                 typ
             } else {
                 if crate::pg_catalog::SYSTEM_COLUMNS
@@ -928,6 +932,22 @@ pub fn create_table(interp: &mut PgCatalog, stmt: &CreateStmt) -> Result<(), Ddl
                 key_attrs.push(attr.attnum);
                 Some(attr.atttypid)
             };
+            // ComputePartitionAttrs: the COLLATE clause names an existing
+            // collation (get_collation_oid), of a collatable key.
+            if !pe.collation.is_empty() {
+                crate::ddl::collations::collation_of_clause(interp, &pe.collation)?;
+                if let Some(typ) = key_type
+                    && interp
+                        .pg_type
+                        .get(&interp.unwrap_domain(typ))
+                        .is_some_and(|t| t.typcollation.is_none())
+                {
+                    return Err(DdlError::Parse(format!(
+                        "collations are not supported by type {}",
+                        crate::ddl::util::format_type_for_message(interp, typ)
+                    )));
+                }
+            }
             if let Some(typ) = key_type {
                 crate::ddl::opclass::resolve_index_opclass(interp, &pe.opclass, typ, am)?;
             }
