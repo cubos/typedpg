@@ -3657,3 +3657,37 @@ fn what_a_migration_runs_knows_its_own_settings() {
         assert!(query.columns[0].nullable, "{relation}");
     }
 }
+
+/// A text `interval_in` reads only under the column's fields.
+#[test]
+fn a_literal_only_a_columns_fields_allow_is_a_bound_and_a_default() {
+    let invalid = "invalid input syntax for type interval: \"1 2\"";
+    let list = "CREATE TABLE p (i interval hour) PARTITION BY LIST (i);";
+    let bound = |b: &str| format!("CREATE TABLE p1 PARTITION OF p FOR VALUES {b};");
+    bound_accepted(list, &bound("IN ('1 2')"));
+    bound_accepted(
+        "CREATE TABLE p (i interval day to hour) PARTITION BY RANGE (i);",
+        &bound("FROM ('1 2') TO ('1 3')"),
+    );
+    bound_rejected(
+        "CREATE TABLE p (i interval) PARTITION BY LIST (i);",
+        &bound("IN ('1 2')"),
+        invalid,
+    );
+    let table = "CREATE TABLE c (i interval hour DEFAULT '1 2', j interval day to hour);";
+    for accepted in [
+        "ALTER TABLE c ALTER COLUMN j SET DEFAULT '1 2';",
+        "ALTER TABLE c ADD COLUMN k interval hour DEFAULT '1 2';",
+        "CREATE DOMAIN d AS interval hour DEFAULT '1 2';",
+        "CREATE DOMAIN d AS interval hour; ALTER DOMAIN d SET DEFAULT '1 2';",
+    ] {
+        bound_accepted(table, accepted);
+    }
+    for rejected in [
+        "CREATE TABLE e (i interval DEFAULT '1 2');",
+        "ALTER TABLE c ADD CHECK (i > '1 2');",
+        "CREATE DOMAIN d AS interval DEFAULT '1 2';",
+    ] {
+        bound_rejected(table, rejected, invalid);
+    }
+}

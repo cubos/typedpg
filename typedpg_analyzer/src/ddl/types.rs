@@ -142,7 +142,7 @@ pub fn create_domain(interp: &mut PgCatalog, stmt: &CreateDomainStmt) -> Result<
             && let Some(expr) = c.raw_expr.as_ref().map(Some)
         {
             let (checked, refs) = super::depend::collect(|| {
-                super::defaults::check_default(interp, expr, &name, base_type_oid)
+                super::defaults::check_default(interp, expr, &name, base_type_oid, typtypmod)
             });
             checked?;
             default_refs = refs;
@@ -254,7 +254,13 @@ pub fn create_domain(interp: &mut PgCatalog, stmt: &CreateDomainStmt) -> Result<
         }
         if let crate::ddl::tables::check_inherit::StoredExpr::Written(expr) = &base_default {
             let (_, refs) = super::depend::collect(|| {
-                super::defaults::check_default(interp, (**expr).as_ref(), &name, base_type_oid)
+                super::defaults::check_default(
+                    interp,
+                    (**expr).as_ref(),
+                    &name,
+                    base_type_oid,
+                    typtypmod,
+                )
             });
             super::depend::record_references(
                 interp,
@@ -723,7 +729,13 @@ pub fn alter_domain(
             if stmt.def.is_some() {
                 let expr = &stmt.def;
                 let (checked, refs) = super::depend::collect(|| {
-                    super::defaults::check_default(interp, expr.as_ref(), name, base_type)
+                    super::defaults::check_default(
+                        interp,
+                        expr.as_ref(),
+                        name,
+                        base_type,
+                        domain_typmod,
+                    )
                 });
                 checked?;
                 default_refs = refs;

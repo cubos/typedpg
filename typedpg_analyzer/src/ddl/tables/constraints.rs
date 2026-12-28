@@ -1095,8 +1095,13 @@ pub(crate) fn validate_constraint_expressions(
         if let Some(expr) = super::columns::column_default_expr(cd)
             && let Some(attr) = table_attrs.iter().find(|a| a.attname == cd.colname)
         {
-            let default_type =
-                crate::ddl::defaults::check_default(interp, expr, &cd.colname, attr.atttypid)?;
+            let default_type = crate::ddl::defaults::check_default(
+                interp,
+                expr,
+                &cd.colname,
+                attr.atttypid,
+                attr.atttypmod,
+            )?;
             // AddRelationNewConstraints stores no default that cooks to a
             // null constant: the column has none — not even an inherited
             // one, which this local DEFAULT overrides.

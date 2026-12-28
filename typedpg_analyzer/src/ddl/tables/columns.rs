@@ -1285,6 +1285,7 @@ fn add_column_to(
             expr,
             &cd.colname,
             col.type_oid,
+            col.typmod,
         )?),
         // serial: `DEFAULT nextval(...)`, a bigint.
         None if col.owned_sequence == Some(crate::pg_catalog::DepType::Auto) => {
@@ -1890,8 +1891,13 @@ pub(crate) fn set_default(
     let mut stored = cmd.def.is_some().then_some(cmd.def.as_ref());
     if let Some(attr) = &attr {
         if let Some(expr) = stored {
-            let default_type =
-                crate::ddl::defaults::check_default(interp, expr, &cmd.name, attr.atttypid)?;
+            let default_type = crate::ddl::defaults::check_default(
+                interp,
+                expr,
+                &cmd.name,
+                attr.atttypid,
+                attr.atttypmod,
+            )?;
             if crate::ddl::defaults::is_null_default(interp, expr, attr.atttypid, attr.atttypmod) {
                 stored = None;
             } else {

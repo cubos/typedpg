@@ -17,7 +17,7 @@ use crate::pg_catalog::{PgCatalog, ProKind, oid};
 use crate::scope::Scope;
 
 /// Check `expr` as the DEFAULT of column (or domain) `name` of type
-/// `type_oid`. Returns the type the stored default has once its implicit
+/// `type_oid` and type modifier `typmod`. Returns the type the stored default has once its implicit
 /// coercion to the column is stripped (the expression's own type; the
 /// column type for an untyped literal).
 pub(crate) fn check_default(
@@ -25,6 +25,7 @@ pub(crate) fn check_default(
     expr: Option<&ast::Node>,
     name: &str,
     type_oid: PgTypeOid,
+    typmod: Option<i32>,
 ) -> Result<PgTypeOid, DdlError> {
     check_default_kind(interp, expr, true)?;
 
@@ -38,7 +39,7 @@ pub(crate) fn check_default(
     if result.type_oid == oid::UNKNOWN {
         // An untyped literal is coerced to the column type, which runs the
         // type's input function (`invalid input syntax for type ...`).
-        let mut goal = TypeGoal::assignment(type_oid);
+        let mut goal = TypeGoal::assignment(type_oid).with_typmod(typmod);
         goal.source_col_name = Some(name.to_owned());
         infer_expr(expr, ctx(), &mut params, goal).map_err(wrap)?;
         return Ok(type_oid);

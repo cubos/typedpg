@@ -763,8 +763,8 @@ fn bound_value(
     }
     if *key_type != oid::UNKNOWN {
         // The literal must be valid input for the key type.
-        infer_expr(v, ctx(), &mut params, TypeGoal::assignment(*key_type))
-            .map_err(|e| DdlError::Parse(e.to_string()))?;
+        let goal = TypeGoal::assignment(*key_type).with_typmod(key.typmod);
+        infer_expr(v, ctx(), &mut params, goal).map_err(|e| DdlError::Parse(e.to_string()))?;
     }
     let Some(v) = v else {
         return Ok(Some(Datum::Opaque));
