@@ -758,6 +758,10 @@ mod tests {
             );
         }
         for sql in [
+            // A volatile value is computed for each bound: both may hold.
+            "SELECT n FROM t WHERE random() * 20 BETWEEN 15 AND 5",
+            "SELECT n FROM t WHERE (random() * 20)::int BETWEEN 15 AND 5",
+            "SELECT n FROM t WHERE (SELECT max(n) + random() FROM t) BETWEEN 10 AND 1",
             "SELECT n FROM t WHERE n BETWEEN 1 AND 10",
             "SELECT n FROM t WHERE n BETWEEN 1 AND 1",
             "SELECT n FROM t WHERE n BETWEEN SYMMETRIC 10 AND 1",

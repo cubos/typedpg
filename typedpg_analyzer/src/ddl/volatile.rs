@@ -80,6 +80,15 @@ pub(crate) fn surely_volatile(fc: &ast::FuncCall, snapshot: &PgCatalog) -> bool 
     funcall_volatility(fc, snapshot).is_some_and(|(v, _)| v == ProVolatile::Volatile)
 }
 
+/// Some function of the name `fc` calls is VOLATILE, or none is known.
+pub(crate) fn may_be_volatile(fc: &ast::FuncCall, snapshot: &PgCatalog) -> bool {
+    let Some((schema, name)) = funcname_parts(&fc.funcname) else {
+        return true;
+    };
+    let named = snapshot.find_functions(schema, name);
+    named.is_empty() || named.iter().any(|p| p.provolatile == ProVolatile::Volatile)
+}
+
 /// Whether `node` calls a surely VOLATILE function, a simple SQL function
 /// counting for the body PG inlines in its place.
 #[cfg(any(test, feature = "internal"))]

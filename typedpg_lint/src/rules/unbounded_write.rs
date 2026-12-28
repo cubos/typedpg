@@ -31,27 +31,35 @@ pub(super) fn findings(ctx: &Ctx<'_>) -> Vec<RawFinding> {
         match node {
             NodeRef::UpdateStmt(stmt) => {
                 let relation = stmt.relation.as_deref();
+                let joined = joined(&stmt.from_clause, " with a match in FROM");
                 match stmt.where_clause.as_ref() {
-                    None => write_finding(ctx, &UPDATE, relation, &mut out),
-                    Some(qual) => where_finding(ctx, &UPDATE, relation, qual, &mut out),
+                    None => write_finding(ctx, &UPDATE, relation, joined, &mut out),
+                    Some(qual) => where_finding(ctx, &UPDATE, relation, joined, qual, &mut out),
                 }
             }
             NodeRef::DeleteStmt(stmt) => {
                 let relation = stmt.relation.as_deref();
+                let joined = joined(&stmt.using_clause, " with a match in USING");
                 match stmt.where_clause.as_ref() {
-                    None => write_finding(ctx, &DELETE, relation, &mut out),
-                    Some(qual) => where_finding(ctx, &DELETE, relation, qual, &mut out),
+                    None => write_finding(ctx, &DELETE, relation, joined, &mut out),
+                    Some(qual) => where_finding(ctx, &DELETE, relation, joined, qual, &mut out),
                 }
             }
             NodeRef::MergeStmt(stmt) => {
                 if let Some(write) = merge_write(stmt) {
-                    write_finding(ctx, write, stmt.relation.as_deref(), &mut out);
+                    write_finding(ctx, write, stmt.relation.as_deref(), "", &mut out);
                 }
             }
             _ => {}
         }
     }
     out
+}
+
+/// Which rows a write that joins `tables` reaches: none when one of them is
+/// empty.
+fn joined(tables: &[Option<Node>], reached: &'static str) -> &'static str {
+    if tables.is_empty() { "" } else { reached }
 }
 
 /// How a finding names the statement's write.
@@ -151,6 +159,7 @@ fn where_finding(
     ctx: &Ctx<'_>,
     write: &Write,
     relation: Option<&RangeVar>,
+    joined: &str,
     qual: &Node,
     out: &mut Vec<RawFinding>,
 ) {
@@ -174,7 +183,7 @@ fn where_finding(
     out.push(RawFinding {
         span,
         message: format!(
-            "{why}{} with an always-true WHERE {} every row of {}",
+            "{why}{} with an always-true WHERE {} every row of {}{joined}",
             write.keyword,
             write.verb,
             table_name(relation)
@@ -192,6 +201,7 @@ fn write_finding(
     ctx: &Ctx<'_>,
     write: &Write,
     relation: Option<&RangeVar>,
+    joined: &str,
     out: &mut Vec<RawFinding>,
 ) {
     let keyword = write.keyword;
@@ -215,7 +225,7 @@ fn write_finding(
     out.push(RawFinding {
         span: start..end.max(start + keyword.len()),
         message: format!(
-            "{keyword} {} {} every row of {table}",
+            "{keyword} {} {} every row of {table}{joined}",
             write.unbounded, write.verb
         ),
         help: Some(format!(
@@ -318,6 +328,17 @@ mod tests {
                 "WHERE true AND views >= 0",
                 "`views` is always at least 0 (CHECK constraint \"users_views_check\"): \
                  UPDATE with an always-true WHERE changes every row of users",
+            ),
+            (
+                "DELETE FROM users USING settings WHERE 1 = 1",
+                "WHERE 1 = 1",
+                "DELETE with an always-true WHERE removes every row of users with a match in USING",
+            ),
+            (
+                "UPDATE users SET name = 'x' FROM settings WHERE users.id = users.id",
+                "WHERE users.id = users.id",
+                "`users.id` is compared with itself and is never NULL here: \
+                 UPDATE with an always-true WHERE changes every row of users with a match in FROM",
             ),
             (
                 "WITH gone AS (DELETE FROM users WHERE true RETURNING id) SELECT count(*) FROM gone",

@@ -363,7 +363,21 @@ fn handle_between(
     if let Some(ops) = ops.into_iter().collect::<Option<Vec<_>>>() {
         ctx.note_cooked_between(expr, ops);
     }
-    if kind == Kind::AexprBetween && crate::pg_catalog::collecting_column_ref_bindings() {
+    // PostgreSQL evaluates the value once per comparison (`a >= b AND a <= c`):
+    // a volatile one may pass both with inverted bounds.
+    let evaluated_once = a.as_ref().is_none_or(|a| {
+        !a.nodes().any(|(n, _)| match n {
+            typedpg_pg_query::NodeRef::FuncCall(f) => {
+                crate::ddl::volatile::may_be_volatile(f, ctx.snapshot)
+            }
+            typedpg_pg_query::NodeRef::SubLink(_) => true,
+            _ => false,
+        })
+    });
+    if kind == Kind::AexprBetween
+        && evaluated_once
+        && crate::pg_catalog::collecting_column_ref_bindings()
+    {
         let value = infer_expr(a.as_ref(), ctx, params, TypeGoal::NONE)?.type_oid;
         let operator = |op, bound: &Option<ast::Node>, params: &mut ParamCollector| {
             let bound = infer_expr(bound.as_ref(), ctx, params, TypeGoal::NONE).ok()?;

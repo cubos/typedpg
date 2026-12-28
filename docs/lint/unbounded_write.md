@@ -58,6 +58,9 @@ constants (`WHERE true`, `WHERE 1 = 1`), `id = id` on a column that is never
 `NULL`, a comparison a `CHECK` constraint decides. `constant_condition`
 doesn't report it again.
 
+With a `FROM` or a `USING`, the statement writes the rows that have a match in
+it — every row, as soon as each joined table has one — and the message says so.
+
 A `MERGE` with the literal `ON true` whose `WHEN MATCHED` clauses
 write every row they get: they end with an `UPDATE` or `DELETE` without an
 `AND` condition, and no conditional clause before it is `DO NOTHING` (PG
@@ -69,8 +72,8 @@ the whole table silently; with several, PostgreSQL fails at run time. Its
 
 ## Not reported
 
-- Any other `WHERE`, including `WHERE CURRENT OF` and `DELETE … USING …
-  WHERE …`. An always-true argument of an `AND` among others is
+- Any other `WHERE`, including `WHERE CURRENT OF` and a join's
+  condition (`DELETE … USING … WHERE a.id = b.id`). An always-true argument of an `AND` among others is
   [`constant_condition`](constant_condition.md)'s.
 - A table that provably holds at most one row, written without `WHERE` by
   design: a primary key or unique key whose every column is `NOT NULL` and
