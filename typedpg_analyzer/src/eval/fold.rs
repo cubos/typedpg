@@ -78,7 +78,7 @@ impl<'a> Folder<'a> {
     pub(crate) fn planning(interp: &'a PgCatalog) -> Folder<'a> {
         Folder {
             interp,
-            session: Session::of(interp),
+            session: Session::executing(interp),
             lenient: false,
             plans: true,
         }

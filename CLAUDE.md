@@ -198,9 +198,10 @@ literal's value): ask it. What must hold:
   migrations declare them (`SET`, `ALTER DATABASE | ROLE … SET`). Undeclared,
   they are unknown in an application's session (`initdb` sets DateStyle and
   TimeZone after the machine's locale and zone, a client sets any of them), and
-  PostgreSQL's defaults in the migrations' own; what a
-  migration stores (a view's body) is executed knowing none
-  (`Session::executing`); a routine's body knows none of
+  PostgreSQL's defaults in the migrations' own, where literals are read.
+  What a migration executes or plans knows none (`Session::executing`): a
+  view's columns are proven as it is created, but its reader runs it. A
+  routine's body knows none of
   them (its `SET` clause, its caller's). A zone whose offset changed over time,
   or a role's own different setting, is unknown. A stable function runs only
   where the expression executes, never at plan time.

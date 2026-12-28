@@ -1484,6 +1484,28 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
             WHERE coalesce(day, '2024-02-20')::text <> '2024-02-20';
         CREATE VIEW a_case AS
             SELECT CASE WHEN interval '1 day'::text = '1 day' THEN 1 END AS x;
+        CREATE VIEW having_float AS SELECT max(f) AS m FROM printed
+            HAVING coalesce(max(f), 1.0::float8 / 3)::text <> '0.3333333333333333';
+        CREATE VIEW having_interval AS SELECT max(i) AS m FROM printed
+            HAVING coalesce(max(i), interval '1 day')::text <> '1 day';
+        CREATE VIEW having_bytea AS SELECT max(b) AS m FROM printed
+            HAVING coalesce(max(b), '\\x61'::bytea)::text <> '\\x61';
+        CREATE VIEW or_float AS SELECT f FROM printed
+            WHERE f IS NOT NULL OR (1.0::float8 / 3)::text <> '0.3333333333333333';
+        CREATE VIEW or_bytea AS SELECT b FROM printed
+            WHERE b IS NOT NULL OR ('\\x61'::bytea)::text <> '\\x61';
+        CREATE VIEW case_float AS SELECT f FROM printed
+            WHERE CASE WHEN (1.0::float8 / 3)::text = '0.3333333333333333'
+                THEN f IS NOT NULL ELSE true END;
+        CREATE VIEW case_bytea AS SELECT b FROM printed
+            WHERE CASE WHEN ('\\x61'::bytea)::text = '\\x61' THEN b IS NOT NULL ELSE true END;
+        CREATE VIEW selected_float AS
+            SELECT CASE WHEN (1.0::float8 / 3)::text = '0.3333333333333333' THEN 1 END AS x;
+        CREATE VIEW selected_bytea AS
+            SELECT CASE WHEN ('\\x61'::bytea)::text = '\\x61' THEN 1 END AS x;
+        CREATE VIEW coalesced_bytea AS
+            SELECT coalesce(CASE WHEN ('\\x61'::bytea)::text <> '\\x61' THEN NULL::int ELSE 1 END,
+                NULL) AS x;
         CREATE MATERIALIZED VIEW kept AS SELECT i FROM printed
             WHERE coalesce(i, interval '1 day')::text <> '1 day';";
     // Rows, each stored where the server's constraints allow it, and queries.
@@ -1516,6 +1538,16 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
         "SELECT day FROM a_date",
         "SELECT x FROM a_case",
         "SELECT i FROM kept",
+        "SELECT * FROM having_float",
+        "SELECT * FROM having_interval",
+        "SELECT * FROM having_bytea",
+        "SELECT * FROM or_float",
+        "SELECT * FROM or_bytea",
+        "SELECT * FROM case_float",
+        "SELECT * FROM case_bytea",
+        "SELECT * FROM selected_float",
+        "SELECT * FROM selected_bytea",
+        "SELECT * FROM coalesced_bytea",
         r"SELECT b FROM printed WHERE coalesce(b, '\x61'::bytea)::text <> '\x61'",
     ];
     // What a migration sets is its own session's: who reads its views has the
