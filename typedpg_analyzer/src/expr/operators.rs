@@ -1873,14 +1873,18 @@ fn check_regex_pattern(
     pattern: Result<String, AnalyzeError>,
     icase: bool,
 ) -> Result<(), AnalyzeError> {
-    use crate::regex_input::{REG_ADVANCED, REG_ICASE};
+    // regex.h.
+    const REG_ADVANCED: u32 = 0o3;
+    const REG_ICASE: u32 = 0o10;
     let cflags = if icase {
         REG_ADVANCED | REG_ICASE
     } else {
         REG_ADVANCED
     };
-    crate::regex_input::check(&pattern?, cflags)
-        .map_err(|msg| crate::error::RawError::invalid(msg, None, None).finalize_implicit())
+    match typedpg_pg_query::eval::regex_error(&pattern?, cflags) {
+        Some(e) => Err(crate::error::RawError::invalid(e.message, None, None).finalize_implicit()),
+        None => Ok(()),
+    }
 }
 
 /// PG's `similar_escape_internal` (regexp.c): the POSIX regex a SIMILAR TO

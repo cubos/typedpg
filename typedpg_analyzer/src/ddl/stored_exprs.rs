@@ -1354,6 +1354,7 @@ fn settle_datetime_constants(
         return;
     }
     let literals = bindings_of(interp, slot, over, expr.as_ref()).literals;
+    let session = crate::eval::Session::declared(interp);
     let mut unsettled = Vec::new();
     edit_nodes(expr, &mut |n| {
         let typedpg_pg_query::NodeMut::AConst(c) = n else {
@@ -1369,7 +1370,7 @@ fn settle_datetime_constants(
         {
             return;
         }
-        match crate::ddl::const_output::canonical(interp, t, &s.sval) {
+        match crate::ddl::const_output::canonical(interp, &session, t, &s.sval) {
             Some(text) if text != s.sval => {
                 s.sval = text;
             }

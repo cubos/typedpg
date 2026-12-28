@@ -8,6 +8,7 @@
 #![cfg(feature = "pg_sanity")]
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use postgres::{Client, NoTls};
 use rand::rngs::StdRng;
@@ -24,6 +25,38 @@ const CALLS: usize = 160;
 /// Arguments the generator is unlikely to come up with together.
 const EXTRA: &[(&str, &[&str])] = &[
     ("extract_date", &["year", "2024-02-29"]),
+    ("regexp_substr", &["foobarbaz", "b(..)", "1", "2", "i", "1"]),
+    (
+        "regexp_substr_no_subexpr",
+        &["foobarbaz", "b..", "1", "2", "i"],
+    ),
+    (
+        "regexp_instr",
+        &["foobarbaz", "b(..)", "1", "1", "0", "i", "1"],
+    ),
+    (
+        "regexp_instr_no_subexpr",
+        &["foobarbaz", "b..", "1", "1", "1", "i"],
+    ),
+    ("binary_encode", &[r"\x616263", "base64"]),
+    ("binary_encode", &[r"\x616263", "hex"]),
+    ("binary_encode", &[r"\x00ff5c", "escape"]),
+    ("binary_decode", &["YWJj", "base64"]),
+    ("binary_decode", &["YWJ", "base64"]),
+    ("binary_decode", &["6g", "hex"]),
+    ("bytea_uuid", &[r"\x5b30857f0bfa48b5ac0b5c64e28078d1"]),
+    ("json_object_field", &[r#"{"a": [1,  2]}"#, "a"]),
+    ("range_constructor3", &["1", "2", "[]"]),
+    ("range_constructor3", &["1", "2", "["]),
+    ("range_constructor3", &["2024-01-01", "2024-02-01", "(]"]),
+    (
+        "range_constructor3",
+        &["2024-01-01 00:00:00", "2024-02-01 00:00:00", "()"],
+    ),
+    (
+        "range_constructor3",
+        &["2024-01-01 00:00:00+00", "2024-02-01 00:00:00+00", "()"],
+    ),
     ("extract_date", &["EPOCH", "1969-12-31"]),
     ("extract_date", &["isoyear", "2021-01-03"]),
     ("extract_date", &["hour", "2021-01-03"]),
@@ -103,9 +136,230 @@ const EXTRA: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Edge values of each type.
-fn edges(t: &str) -> &'static [&'static str] {
+/// Edge values of type `t`: a container's hold those of its elements.
+fn edges(t: &str) -> Vec<String> {
+    let all = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect();
+    if let Some(elem) = t.strip_prefix('_') {
+        let elems: Vec<String> = edges(elem).iter().map(|v| in_container(v)).collect();
+        let (a, b) = (&elems[0], &elems[elems.len() / 2]);
+        let d = if elem == "box" { ';' } else { ',' };
+        let mut values: Vec<String> = all(&["{}", "{NULL}"]);
+        values.push(format!("{{{}}}", elems.join(&d.to_string())));
+        values.push(format!("{{{a}{d}NULL{d}{b}}}"));
+        values.push(format!("[0:1]={{{b}{d}{a}}}"));
+        values.push(format!("{{{{{a}{d}{b}}}{d}{{{b}{d}{a}}}}}"));
+        return values;
+    }
+    if let Some((_, sub)) = RANGES.iter().find(|(r, _)| *r == t) {
+        let bounds = edges(sub);
+        let (low, high) = (in_container(&bounds[0]), in_container(&bounds[1]));
+        let mut values: Vec<String> = all(&["empty", "(,)"]);
+        for (a, b) in [(&low, &high), (&high, &low), (&low, &low)] {
+            values.push(format!("[{a},{b})"));
+            values.push(format!("({a},{b}]"));
+            values.push(format!("[{a},{b}]"));
+        }
+        values.extend(bounds.iter().map(|b| format!("[{},)", in_container(b))));
+        values.push(format!("(,{high})"));
+        // (Those whose bounds are the wrong way around.)
+        values.retain(|v| reads(t, v));
+        return values;
+    }
+    if let Some(range) = t.strip_suffix("multirange") {
+        let ranges = edges(&format!("{range}range"));
+        let mut values: Vec<String> = all(&["{}"]);
+        values.extend(ranges.iter().map(|r| format!("{{{r}}}")));
+        values.push(format!("{{{}}}", ranges[ranges.len() - 2..].join(",")));
+        return values;
+    }
+    all(scalar_edges(t))
+}
+
+/// The OIDs of the built-in types.
+static TYPES: LazyLock<BTreeMap<String, u32>> = LazyLock::new(|| {
+    PgCatalog::new()
+        .unwrap()
+        .pg_type()
+        .values()
+        .filter(|t| t.typnamespace.get() == 11)
+        .map(|t| (t.typname.clone(), t.oid.get()))
+        .collect()
+});
+
+/// Whether `value` is one of type `t`.
+fn reads(t: &str, value: &str) -> bool {
+    let read = eval::input(&Session::default(), TYPES[t], None, value);
+    matches!(read, Outcome::Value(_))
+}
+
+/// `value` quoted as an element of an array or a bound of a range.
+fn in_container(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', r"\\").replace('"', r#"\""#))
+}
+
+const RANGES: &[(&str, &str)] = &[
+    ("int4range", "int4"),
+    ("int8range", "int8"),
+    ("numrange", "numeric"),
+    ("daterange", "date"),
+    ("tsrange", "timestamp"),
+    ("tstzrange", "timestamptz"),
+];
+
+fn scalar_edges(t: &str) -> &'static [&'static str] {
     match t {
+        "bytea" => &[r"\x", r"\x00", r"\x616263", r"\xdeadbeef", r"\xff", r"\x25"],
+        "name" => &[
+            "",
+            "a",
+            "abc",
+            "ABC def",
+            "héllo",
+            "a_name_of_more_than_sixty_three_bytes_is_cut_to_sixty_three_bytes",
+        ],
+        "refcursor" => &["", "abc"],
+        "int2vector" => &["1 2", "", "-1 32767"],
+        "oidvector" => &["1 2", "", "4294967295", "1 2 3"],
+        "oid" | "xid" | "cid" => &["1", "0", "2147483648", "4294967295"],
+        "money" => &["1.50", "-3", "$1,234.567", "(2)", "92233720368547758.08"],
+        "aclitem" => &[
+            "=r/postgres",
+            "postgres=ar*w/postgres",
+            "group \"postgres\"=U/postgres",
+        ],
+        "oid8" | "xid8" => &["1", "0", "4294967296", "18446744073709551615"],
+        "tid" => &["(0,0)", "(0,1)", "(4294967295,65535)"],
+        "json" | "jsonb" => &[
+            r#"{"a": 1}"#,
+            "null",
+            "true",
+            "1.50",
+            "-1e3",
+            r#""x""#,
+            "[]",
+            "{}",
+            r#"[1, 2, null, "a", {"a": [1]}]"#,
+            r#"{"b": {"a": [true, 1.50]}, "a": null, "a": "é\u00e9\n"}"#,
+        ],
+        "point" => &[
+            "(0,0)",
+            "(1.5,-2)",
+            "(3,4)",
+            "(1e300,1e-300)",
+            "(NaN,1)",
+            "(Infinity,0)",
+        ],
+        "lseg" => &[
+            "[(0,0),(1,1)]",
+            "[(1,0),(1,5)]",
+            "[(0,3),(4,0)]",
+            "[(2,2),(2,2)]",
+        ],
+        "path" => &["((0,0),(1,1),(2,0))", "[(0,0),(3,4)]", "((1,1))"],
+        "box" => &["(1,1),(0,0)", "(3,4),(-1,-1)", "(2,2),(2,2)", "(9,9),(5,5)"],
+        "polygon" => &[
+            "((0,0),(4,0),(4,4),(0,4))",
+            "((1,1),(2,2),(3,1))",
+            "((1,1))",
+        ],
+        "line" => &["{1,-1,0}", "{0,-1,2}", "{-1,0,3}", "{2.5,-1,1}"],
+        "circle" => &["<(0,0),1>", "<(3,4),5>", "<(1,1),0>", "<(1,2),0.5>"],
+        "inet" => &[
+            "10.1.2.3/8",
+            "192.168.1.5",
+            "0.0.0.0/0",
+            "255.255.255.255",
+            "::1",
+            "2001:db8::1/64",
+            "::ffff:1.2.3.4",
+        ],
+        "cidr" => &[
+            "10.0.0.0/8",
+            "192.168.1.0/24",
+            "1.2.3.4/32",
+            "::/0",
+            "2001:db8::/32",
+        ],
+        "macaddr" => &[
+            "08:00:2b:01:02:03",
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+        ],
+        "macaddr8" => &[
+            "08:00:2b:ff:fe:01:02:03",
+            "00:00:00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff:ff:ff",
+        ],
+        "float4" => &[
+            "0",
+            "1",
+            "-0",
+            "0.1",
+            "-2.5",
+            "1.5",
+            "2.5",
+            "1e10",
+            "3.4028235e+38",
+            "1e-45",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "32767.5",
+            "2147483648",
+        ],
+        "float8" => &[
+            "0",
+            "1",
+            "-0",
+            "0.1",
+            "-2.5",
+            "1.5",
+            "2.5",
+            "1e10",
+            "1.7976931348623157e+308",
+            "5e-324",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "32767.5",
+            "2147483647.5",
+            "9223372036854775807",
+            "123456789.123456789",
+        ],
+        "bit" | "varbit" => &[
+            "1010",
+            "",
+            "1",
+            "0",
+            "11111111",
+            "101010101010101010101010101010101",
+        ],
+        "uuid" => &[
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            "5b30857f-0bfa-48b5-ac0b-5c64e28078d1",
+            "01890a5d-ac96-774b-bcce-b302099a8057",
+            "c232ab00-9414-11ec-b3c8-9f6bdeced846",
+        ],
+        "pg_lsn" => &["0/00000000", "16/B374D848", "FFFFFFFF/FFFFFFFF"],
+        "tsvector" => &[
+            "'a' 'b'",
+            "",
+            "'cat':3 'fat':2,4B 'rat':1A",
+            "'a':1 'it''s':2C",
+        ],
+        "tsquery" => &[
+            "'a'",
+            "",
+            "'a' & 'b'",
+            "!'a' | 'b':*",
+            "'fat' <-> 'cat'",
+            "'rat':A",
+        ],
+        "jsonpath" => &["$", "$.\"a\"[*]", "strict $.\"a\"?(@ > 1)", "($.\"a\" + 1)"],
+        "txid_snapshot" | "pg_snapshot" => &["1:1:", "10:20:10,14,15", "1:9223372036854775807:"],
+        "pg_ndistinct" => &[r#"[{"attributes": [1, 2], "ndistinct": 5}]"#],
+        "pg_dependencies" => &[r#"[{"attributes": [1], "dependency": 2, "degree": 1.000000}]"#],
         "bool" => &["t", "f"],
         "int2" => &["0", "1", "-1", "7", "32767", "-32768"],
         "int4" => &["0", "1", "-1", "2", "5", "31", "2147483647", "-2147483648"],
@@ -253,7 +507,50 @@ fn random(t: &str, rng: &mut StdRng) -> String {
             rng.random_range(-200_000..200_000),
             rng.random_range(0..1_000_000)
         ),
-        other => panic!("no values of type {other}"),
+        "float4" => rng.random::<f32>().to_string(),
+        "float8" => format!(
+            "{:e}",
+            (rng.random::<f64>() - 0.5) * 10f64.powi(rng.random_range(-20..20))
+        ),
+        "oid" | "xid" | "cid" => rng.random_range(0..=u32::MAX).to_string(),
+        "bytea" => {
+            let bytes = (0..rng.random_range(0..9)).map(|_| format!("{:02x}", rng.random::<u8>()));
+            format!(r"\x{}", bytes.collect::<String>())
+        }
+        "bit" | "varbit" => (0..rng.random_range(0..40))
+            .map(|_| if rng.random_bool(0.5) { '1' } else { '0' })
+            .collect(),
+        "inet" => format!(
+            "{}.{}.{}.{}/{}",
+            rng.random::<u8>(),
+            rng.random::<u8>(),
+            rng.random::<u8>(),
+            rng.random::<u8>(),
+            rng.random_range(0..33)
+        ),
+        "uuid" => {
+            let digits = format!("{:032x}", rng.random::<u128>());
+            format!(
+                "{}-{}-{}-{}-{}",
+                &digits[..8],
+                &digits[8..12],
+                &digits[12..16],
+                &digits[16..20],
+                &digits[20..]
+            )
+        }
+        "point" => format!("({},{})", random("float8", rng), random("float8", rng)),
+        "box" => format!("{},{}", random("point", rng), random("point", rng)),
+        "lseg" => format!("[{},{}]", random("point", rng), random("point", rng)),
+        "path" => format!("[{},{}]", random("point", rng), random("point", rng)),
+        "polygon" => format!(
+            "({},{},{})",
+            random("point", rng),
+            random("point", rng),
+            random("point", rng)
+        ),
+        "circle" => format!("<{},{}>", random("point", rng), rng.random::<f64>()),
+        other => edges(other).choose(rng).unwrap().clone(),
     }
 }
 
@@ -322,7 +619,7 @@ struct Function {
 fn listed() -> Vec<Function> {
     include_str!("../src/eval/allowed.txt")
         .lines()
-        .filter(|l| !l.starts_with('#'))
+        .filter(|l| !l.starts_with('#') && !l.starts_with("type "))
         .map(|l| {
             let words: Vec<&str> = l.split(' ').collect();
             let [oid, signature, ret, _, volatility] = words[..] else {
@@ -356,23 +653,27 @@ fn calls(f: &Function, strict: bool, rng: &mut StdRng) -> Vec<Args> {
     match f.args.as_slice() {
         [] => calls.push(vec![]),
         [t] => {
-            calls.extend(edges(t).iter().map(|v| vec![Some((*v).to_owned())]));
+            calls.extend(edges(t).into_iter().map(|v| vec![Some(v)]));
             calls.extend((0..CALLS / 4).map(|_| vec![Some(random(t, rng))]));
         }
-        args => calls.extend((0..CALLS).map(|_| {
-            let times = args.iter().any(|t| t.contains("time") || t == "interval");
-            args.iter()
-                .map(|t| {
-                    Some(if times && t == "text" {
-                        (*UNITS.choose(rng).unwrap()).to_owned()
-                    } else if rng.random_bool(0.7) {
-                        (*edges(t).choose(rng).unwrap()).to_owned()
-                    } else {
-                        random(t, rng)
+        args => {
+            let values: Vec<Vec<String>> = args.iter().map(|t| edges(t)).collect();
+            calls.extend((0..CALLS).map(|_| {
+                let times = args.iter().any(|t| t.contains("time") || t == "interval");
+                args.iter()
+                    .zip(&values)
+                    .map(|(t, values)| {
+                        Some(if times && t == "text" {
+                            (*UNITS.choose(rng).unwrap()).to_owned()
+                        } else if rng.random_bool(0.7) {
+                            values.choose(rng).unwrap().clone()
+                        } else {
+                            random(t, rng)
+                        })
                     })
-                })
-                .collect()
-        })),
+                    .collect()
+            }));
+        }
     }
     // A strict function never sees a NULL.
     if !strict {
@@ -463,7 +764,14 @@ fn set(client: &mut Client, session: &Session) {
     client
         .batch_execute(&format!(
             "SET DateStyle = {style}, {order}; SET IntervalStyle = {interval};
-             SET TimeZone = '{zone}';"
+             SET TimeZone = '{zone}'; SET extra_float_digits = {};
+             SET bytea_output = {};",
+            session.float_digits,
+            if session.bytea_escape {
+                "escape"
+            } else {
+                "hex"
+            }
         ))
         .expect("the session's settings");
 }
@@ -519,12 +827,6 @@ fn compare(cases: &[(String, Outcome)], client: &mut Client) -> Vec<String> {
 fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
     let catalog = PgCatalog::new().unwrap();
     let mut client = connect();
-    let types: BTreeMap<&str, u32> = catalog
-        .pg_type()
-        .values()
-        .filter(|t| t.typnamespace.get() == 11)
-        .map(|t| (t.typname.as_str(), t.oid.get()))
-        .collect();
     let mut failures = Vec::new();
     let (mut compared, mut unknown) = (0, 0);
     let zones = ["UTC", "Etc/GMT+3", "<+05:30>-05:30"];
@@ -544,7 +846,7 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
                 .values()
                 .find(|p| p.oid.get() == f.oid)
                 .expect("a function of the catalog");
-            let ret = types[f.ret.as_str()];
+            let ret = TYPES[f.ret.as_str()];
             let cases: Vec<(String, Outcome)> = calls(&f, row.proisstrict, &mut rng)
                 .into_iter()
                 .map(|call| {
@@ -552,14 +854,19 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
                         .args
                         .iter()
                         .zip(&call)
-                        .map(|(t, v)| (types[t.as_str()], v.as_deref()))
+                        .map(|(t, v)| (TYPES[t.as_str()], v.as_deref()))
                         .collect();
-                    let written: Vec<String> = f
+                    let mut written: Vec<String> = f
                         .args
                         .iter()
                         .zip(&call)
                         .map(|(t, v)| constant(t, v.as_deref()))
                         .collect();
+                    if row.provariadic.is_some()
+                        && let Some(last) = written.last_mut()
+                    {
+                        last.insert_str(0, "VARIADIC ");
+                    }
                     (
                         format!("pg_catalog.\"{}\"({})", row.proname, written.join(", ")),
                         printed(session, ret, eval::call(session, f.oid, ret, &args)),
@@ -574,9 +881,11 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
                     f.prosrc, f.oid
                 ));
             }
+            // (A few of each: one broken function hides no other.)
             failures.extend(
                 compare(&cases, &mut client)
                     .into_iter()
+                    .take(3)
                     .map(|f| format!("{f}\n  TimeZone:   {}", zones[i])),
             );
         }
@@ -584,9 +893,9 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
     eprintln!("{compared} calls compared, {unknown} left unknown");
     assert!(
         failures.is_empty(),
-        "{} of {compared} calls differ:\n{}",
+        "{} differ:\n{}",
         failures.len(),
-        failures[..failures.len().min(40)].join("\n")
+        failures.join("\n")
     );
 }
 
@@ -656,7 +965,6 @@ fn eval_oracle_literals_are_read_as_postgresql_does() {
         "2024-13-01",
         "0000-01-01",
     ];
-    let catalog = PgCatalog::new().unwrap();
     let mut client = connect();
     let mut rng = StdRng::seed_from_u64(SEED);
     let mut texts: Vec<String> = TEXTS.iter().map(|t| (*t).to_owned()).collect();
@@ -665,33 +973,163 @@ fn eval_oracle_literals_are_read_as_postgresql_does() {
             .map(|_| *b"0123456789+-._eExbo aNfty".choose(&mut rng).unwrap() as char)
             .collect()
     }));
+    texts.extend(written("literals"));
     let mut failures = Vec::new();
-    for t in [
-        "bool", "int2", "int4", "int8", "numeric", "text", "varchar", "bpchar", "char",
-    ] {
-        let oid = catalog
-            .pg_type()
-            .values()
-            .find(|ty| ty.typname == t && ty.typnamespace.get() == 11)
-            .unwrap()
-            .oid
-            .get();
+    let (mut compared, mut unknown) = (0, 0);
+    let session = Session {
+        interval_style: IntervalStyle::Iso8601,
+        ..Session::default()
+    };
+    set(&mut client, &session);
+    for t in carried() {
+        let oid = TYPES[&t];
+        // Its own values, whole and broken.
+        let mut texts = texts.clone();
+        for value in edges(&t) {
+            texts.extend((0..12).map(|_| broken(&value, &mut rng)));
+            texts.push(value);
+        }
+        texts.sort();
+        texts.dedup();
         let cases: Vec<(String, Outcome)> = texts
             .iter()
             .map(|text| {
                 (
-                    constant(t, Some(text)),
-                    eval::input(&Session::default(), oid, None, text),
+                    constant(&t, Some(text)),
+                    eval::input(&session, oid, None, text),
                 )
             })
             .collect();
-        failures.extend(compare(&cases, &mut client));
+        compared += cases.iter().filter(|(_, o)| *o != Outcome::Unknown).count();
+        unknown += cases.iter().filter(|(_, o)| *o == Outcome::Unknown).count();
+        failures.extend(compare(&cases, &mut client).into_iter().take(5));
     }
+    eprintln!("{compared} literals compared, {unknown} left unknown");
     assert!(
         failures.is_empty(),
         "{} differ:\n{}",
         failures.len(),
-        failures[..failures.len().min(40)].join("\n")
+        failures.join("\n")
+    );
+}
+
+/// The types whose values the evaluator carries.
+fn carried() -> Vec<String> {
+    include_str!("../src/eval/allowed.txt")
+        .lines()
+        .filter_map(|l| l.strip_prefix("type ")?.split(' ').nth(1))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Texts written by hand (`eval_oracle.json`): `literals` of every type, valid
+/// and not, and regular expressions (`patterns`).
+fn written(kind: &str) -> Vec<String> {
+    let all: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("eval_oracle.json")).unwrap();
+    all[kind].clone()
+}
+
+/// `value` with a character dropped, doubled or replaced.
+fn broken(value: &str, rng: &mut StdRng) -> String {
+    const OTHERS: &[char] = &[
+        '0', '9', 'a', 'x', 'E', ' ', ',', ';', '"', '\'', '\\', '{', '}', '(', ')', '[', ']', '<',
+        '>', ':', '/', '-', '.', '*', '&', '|', '!', '$', '@', '\n', 'é',
+    ];
+    let mut chars: Vec<char> = value.chars().collect();
+    let other = *OTHERS.choose(rng).unwrap();
+    if chars.is_empty() {
+        return other.to_string();
+    }
+    let at = rng.random_range(0..chars.len());
+    match rng.random_range(0..4) {
+        0 => {
+            chars.remove(at);
+        }
+        1 => chars.insert(at, chars[at]),
+        2 => chars.insert(at, other),
+        _ => chars[at] = other,
+    }
+    chars.into_iter().collect()
+}
+
+/// Numbers and bytes, printed under every setting that changes how.
+#[test]
+fn eval_oracle_values_are_printed_as_postgresql_does() {
+    let mut client = connect();
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let mut failures = Vec::new();
+    for (float_digits, bytea_escape) in [(-15, true), (-3, false), (0, true), (1, false), (3, true)]
+    {
+        let session = Session {
+            float_digits,
+            bytea_escape,
+            ..Session::default()
+        };
+        set(&mut client, &session);
+        for t in [
+            "float4", "float8", "point", "lseg", "path", "box", "polygon", "line", "circle",
+            "bytea", "_float8", "_bytea", "_point",
+        ] {
+            let mut texts = edges(t);
+            texts.extend((0..60).map(|_| random(t, &mut rng)));
+            let cases: Vec<(String, Outcome)> = texts
+                .iter()
+                .map(|text| {
+                    (
+                        constant(t, Some(text)),
+                        eval::output(&session, TYPES[t], text),
+                    )
+                })
+                .collect();
+            assert!(cases.iter().all(|(_, o)| matches!(o, Outcome::Value(_))));
+            failures.extend(
+                compare(&cases, &mut client)
+                    .into_iter()
+                    .take(3)
+                    .map(|f| format!("{f}\n  under {session:?}")),
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn eval_oracle_regular_expressions_fail_as_postgresql_says() {
+    // regex.h, and how `regexp_replace` spells them.
+    const FLAGS: &[(u32, &str)] = &[
+        (0o3, "c"),
+        (0o3 | 0o10, "i"),
+        (0o3 | 0o40, "x"),
+        (0, "b"),
+        (0o4, "q"),
+    ];
+    let mut client = connect();
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let mut patterns = written("patterns");
+    for pattern in patterns.clone() {
+        patterns.extend((0..20).map(|_| broken(&pattern, &mut rng)));
+    }
+    let mut cases = Vec::new();
+    for (flags, letter) in FLAGS {
+        cases.extend(patterns.iter().map(|pattern| {
+            let text = quoted(pattern);
+            let outcome = match eval::regex_error(pattern, *flags) {
+                Some(e) => Outcome::Error(e),
+                None => Outcome::Value(String::new()),
+            };
+            (
+                format!("pg_catalog.regexp_replace('', {text} COLLATE \"C\", '', '{letter}')"),
+                outcome,
+            )
+        }));
+    }
+    let failures = compare(&cases, &mut client);
+    assert!(
+        failures.is_empty(),
+        "{} differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(20)].join("\n")
     );
 }
 
@@ -874,6 +1312,7 @@ fn eval_oracle_dates_and_times_are_read_and_printed_as_postgresql_does() {
         date_order,
         interval_style,
         timezone: Some(zone.to_owned()),
+        ..Session::default()
     };
     let sessions = [
         Session::default(),

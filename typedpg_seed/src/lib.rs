@@ -13,26 +13,84 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
-use typedpg_analyzer::{INTERNAL_LANGUAGE, PgCatalog, ProKind, ProVolatile};
+use typedpg_analyzer::{INTERNAL_LANGUAGE, PgCatalog, PgType, PgTypeOid, ProKind, ProVolatile};
 
-/// The types whose values the evaluator carries.
+/// The types whose values the evaluator carries, with the arrays of them: their
+/// input and output functions are imported.
+/// Left out are those that read the catalog (`regclass`…) or a library the
+/// server is built with (`xml`), and those nothing can be read as.
 const TYPES: &[&str] = &[
     "bool",
-    "int2",
-    "int4",
-    "int8",
-    "numeric",
-    "text",
-    "varchar",
-    "bpchar",
+    "bytea",
     "char",
+    "name",
+    "int8",
+    "int2",
+    "int2vector",
+    "int4",
+    "text",
+    "oid",
+    "tid",
+    "xid",
+    "cid",
+    "oidvector",
+    "json",
+    "jsonb",
+    "point",
+    "lseg",
+    "path",
+    "box",
+    "polygon",
+    "line",
+    "cidr",
+    "float4",
+    "float8",
+    "circle",
+    "macaddr8",
+    "money",
+    "macaddr",
+    "inet",
+    "aclitem",
+    "bpchar",
+    "varchar",
     "date",
     "time",
-    "timetz",
     "timestamp",
     "timestamptz",
     "interval",
+    "timetz",
+    "bit",
+    "varbit",
+    "numeric",
+    "refcursor",
+    "uuid",
+    "pg_lsn",
+    "tsvector",
+    "tsquery",
+    "jsonpath",
+    "txid_snapshot",
+    "pg_snapshot",
+    "xid8",
+    "oid8",
+    "pg_ndistinct",
+    "pg_dependencies",
+    "int4range",
+    "numrange",
+    "tsrange",
+    "tstzrange",
+    "daterange",
+    "int8range",
+    "int4multirange",
+    "nummultirange",
+    "tsmultirange",
+    "tstzmultirange",
+    "datemultirange",
+    "int8multirange",
 ];
+
+/// Those of [`TYPES`] whose literals are read for the errors they raise alone:
+/// their value depends on the server's locale or its roles.
+const VALUE_UNKNOWN: &[&str] = &["money", "aclitem"];
 
 /// The stable functions that depend on nothing but the session's `TimeZone`,
 /// which the evaluator takes: an execution may run them, not the planner.
@@ -84,46 +142,146 @@ const STABLE: &[&str] = &[
 ];
 
 /// C functions left out though imported, and why.
-const EXCLUDED: &[(&str, &str)] = &[
-    // The result's number of digits is estimated with libm's logarithms,
-    // which differ in their last bit between platforms.
-    ("numeric_exp", LIBM),
-    ("numeric_ln", LIBM),
-    ("numeric_log", LIBM),
-    ("numeric_power", LIBM),
-    // Always an error: no database is in an encoding they convert from.
-    ("to_ascii_default", NOT_UTF8),
-    ("to_ascii_enc", NOT_UTF8),
-    ("bpcharcmp", SIGN),
-    ("btbpchar_pattern_cmp", SIGN),
-    ("bttext_pattern_cmp", SIGN),
-    ("bttextcmp", SIGN),
-    ("casefold", LOCALE),
-    ("initcap", LOCALE),
-    ("lower", LOCALE),
-    ("texticlike", LOCALE),
-    ("texticnlike", LOCALE),
-    ("unicode_is_normalized", LOCALE),
-    ("unicode_normalize_func", LOCALE),
-    ("upper", LOCALE),
-    ("interval_hash", HASHINT8),
-    ("interval_hash_extended", HASHINT8),
-    ("time_hash", HASHINT8),
-    ("time_hash_extended", HASHINT8),
-    ("timestamp_hash", HASHINT8),
-    ("timestamp_hash_extended", HASHINT8),
-    ("timestamptz_hash", HASHINT8),
-    ("timestamptz_hash_extended", HASHINT8),
-    ("timetz_hash", HASHINT8),
-    ("timetz_hash_extended", HASHINT8),
-    // The server's build decides: NULL without ICU.
-    ("icu_unicode_version", "depends on the server's build"),
+const EXCLUDED: &[(&str, &[&str])] = &[
+    (
+        "the result, or its number of digits, comes from libm's functions, which \
+         differ in their last bit between platforms",
+        &[
+            "numeric_exp",
+            "numeric_ln",
+            "numeric_log",
+            "numeric_power",
+            "circle_poly",
+            "dacos",
+            "dacosd",
+            "dacosh",
+            "dasin",
+            "dasind",
+            "dasinh",
+            "datan",
+            "datan2",
+            "datan2d",
+            "datand",
+            "datanh",
+            "dcbrt",
+            "dcos",
+            "dcosd",
+            "dcosh",
+            "dcot",
+            "dcotd",
+            "derf",
+            "derfc",
+            "dexp",
+            "dgamma",
+            "dlgamma",
+            "dlog1",
+            "dlog10",
+            "dpow",
+            "dsin",
+            "dsind",
+            "dsinh",
+            "dtan",
+            "dtand",
+            "dtanh",
+        ],
+    ),
+    (
+        "always an error: no database is in an encoding they convert from",
+        &["to_ascii_default", "to_ascii_enc", "to_ascii_encname"],
+    ),
+    (
+        "only the sign of memcmp's result is defined",
+        &[
+            "bpcharcmp",
+            "btbpchar_pattern_cmp",
+            "bttext_pattern_cmp",
+            "bttextcmp",
+            "btnamecmp",
+            "btnametextcmp",
+            "bttextnamecmp",
+            "byteacmp",
+            "bitcmp",
+            "tsvector_cmp",
+            "uuid_cmp",
+            "network_cmp",
+        ],
+    ),
+    (
+        "needs the locale provider's tables",
+        &[
+            "casefold",
+            "initcap",
+            "nameiclike",
+            "nameicnlike",
+            "lower",
+            "texticlike",
+            "texticnlike",
+            "unicode_is_normalized",
+            "unicode_normalize_func",
+            "upper",
+        ],
+    ),
+    (
+        "calls hashint8, which isn't imported",
+        &[
+            "hashoid8",
+            "hashoid8extended",
+            "hashxid8",
+            "hashxid8extended",
+            "interval_hash",
+            "interval_hash_extended",
+            "pg_lsn_hash",
+            "pg_lsn_hash_extended",
+            "time_hash",
+            "time_hash_extended",
+            "timestamp_hash",
+            "timestamp_hash_extended",
+            "timestamptz_hash",
+            "timestamptz_hash_extended",
+            "timetz_hash",
+            "timetz_hash_extended",
+        ],
+    ),
+    (
+        "works on the state of an aggregate",
+        &[
+            "float4_accum",
+            "float8_accum",
+            "float8_avg",
+            "float8_combine",
+            "float8_corr",
+            "float8_covar_pop",
+            "float8_covar_samp",
+            "float8_regr_accum",
+            "float8_regr_avgx",
+            "float8_regr_avgy",
+            "float8_regr_combine",
+            "float8_regr_intercept",
+            "float8_regr_r2",
+            "float8_regr_slope",
+            "float8_regr_sxx",
+            "float8_regr_sxy",
+            "float8_regr_syy",
+            "float8_stddev_pop",
+            "float8_stddev_samp",
+            "float8_var_pop",
+            "float8_var_samp",
+            "int2_avg_accum",
+            "int4_avg_accum",
+            "int4_avg_combine",
+            "int8_avg",
+        ],
+    ),
+    ("reads the catalog", &["btvarstrequalimage"]),
+    (
+        "its code for each processor isn't imported",
+        &["crc32c_bytea"],
+    ),
+    (
+        "depends on the server's build: NULL without ICU",
+        &["icu_unicode_version"],
+    ),
 ];
-const HASHINT8: &str = "calls hashint8, which isn't imported";
-const LOCALE: &str = "needs the locale provider's tables";
-const SIGN: &str = "only the sign of memcmp's result is defined";
-const NOT_UTF8: &str = "not for UTF8";
-const LIBM: &str = "depends on libm";
 
 /// Functions of a text that don't look at its collation.
 const COLLATION_UNUSED: &[&str] = &[
@@ -205,6 +363,39 @@ const COLLATION_DETERMINISTIC: &[&str] = &[
     "textpos",
 ];
 
+/// The type of the values type `t` holds: an array's elements, the bounds of a
+/// range or of a multirange's; any other's is itself.
+fn element(catalog: &PgCatalog, t: PgTypeOid) -> PgTypeOid {
+    if let Some(e) = builtin_types(catalog).find(|e| e.typarray == Some(t)) {
+        return element(catalog, e.oid);
+    }
+    catalog
+        .pg_range()
+        .values()
+        .find(|r| r.rngtypid == t || r.rngmultitypid == Some(t))
+        .map_or(t, |r| r.rngsubtype)
+}
+
+/// The names of [`TYPES`] and of the arrays of them.
+fn carried_types(catalog: &PgCatalog) -> BTreeMap<PgTypeOid, &str> {
+    let arrays: HashSet<PgTypeOid> = builtin_types(catalog)
+        .filter(|t| TYPES.contains(&t.typname.as_str()))
+        .filter_map(|t| t.typarray)
+        .collect();
+    builtin_types(catalog)
+        .filter(|t| TYPES.contains(&t.typname.as_str()) || arrays.contains(&t.oid))
+        .map(|t| (t.oid, t.typname.as_str()))
+        .collect()
+}
+
+fn builtin_types(catalog: &PgCatalog) -> impl Iterator<Item = &PgType> {
+    const PG_CATALOG: u32 = 11;
+    catalog
+        .pg_type()
+        .values()
+        .filter(|t| t.typnamespace.get() == PG_CATALOG)
+}
+
 /// The text of `allowed.txt` for `catalog`, a clean one.
 pub fn allow_list(catalog: &PgCatalog) -> String {
     let stubs = include_str!("../../typedpg_pg_query/postgres/typedpg/stubs_functions.c");
@@ -216,14 +407,19 @@ pub fn allow_list(catalog: &PgCatalog) -> String {
                 .map(|(name, _)| name)
         })
         .collect();
-    let excluded: HashSet<&str> = EXCLUDED.iter().map(|(name, _)| *name).collect();
+    let excluded: HashSet<&str> = EXCLUDED
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    let types = carried_types(catalog);
     let type_name = |t| {
-        catalog
-            .get_type(t)
-            .map(|t| t.typname.as_str())
-            .filter(|t| TYPES.contains(t))
+        types
+            .get(&t)
+            .copied()
+            .filter(|t| !VALUE_UNKNOWN.contains(&t.trim_start_matches('_')))
     };
-    let collatable = |t: &str| ["text", "varchar", "bpchar"].contains(&t);
+    let collatable =
+        |t: &str| ["text", "varchar", "bpchar", "name"].contains(&t.trim_start_matches('_'));
 
     let mut lines = BTreeMap::new();
     for p in catalog.pg_proc().values() {
@@ -267,11 +463,23 @@ pub fn allow_list(catalog: &PgCatalog) -> String {
     }
 
     let mut out = String::from(
-        "# The functions the evaluator may run: pg_proc.oid, prosrc(arguments), result,\n\
-         # the collations it may run under (any, a deterministic one, or C only), and\n\
-         # its volatility.\n\
+        "# The types whose values the evaluator carries: `type`, pg_type.oid, its name,\n\
+         # and the type of the values it holds (an array's elements, a range's bounds),\n\
+         # or itself.\n\
+         # The functions it may run: pg_proc.oid, prosrc(arguments), result, the\n\
+         # collations it may run under (any, a deterministic one, or C only), and its\n\
+         # volatility.\n\
          # Generated by `cargo run -p typedpg_seed -- allowed`. Do not edit.\n",
     );
+    for (oid, name) in &types {
+        writeln!(
+            out,
+            "type {} {name} {}",
+            oid.get(),
+            element(catalog, *oid).get()
+        )
+        .expect("writing to a string");
+    }
     for line in lines.values() {
         writeln!(out, "{line}").expect("writing to a string");
     }

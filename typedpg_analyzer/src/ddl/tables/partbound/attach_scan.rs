@@ -803,7 +803,7 @@ fn long_list(
                 (None, ast::AConstValue::String(_)) => None,
                 (None, ast::AConstValue::Integer(_)) => int_width(oid::INT4),
                 (None, ast::AConstValue::Float(f)) => {
-                    let v = crate::literal_input::parse_pg_integer(&f.fval)?;
+                    let v = crate::eval::read_integer(&f.fval)?;
                     i64::try_from(v).ok()?;
                     int_width(oid::INT8)
                 }
@@ -933,8 +933,8 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
         ast::AConstValue::Integer(i) => Some(i128::from(i.ival)),
         // An integer literal past int4's range is an int8 constant;
         // one with a fraction or an exponent is numeric.
-        ast::AConstValue::Float(f) => f.fval.parse::<i128>().ok(),
-        ast::AConstValue::String(s) => crate::literal_input::parse_pg_integer(&s.sval),
+        ast::AConstValue::Float(f) => crate::eval::read_integer(&f.fval),
+        ast::AConstValue::String(s) => crate::eval::read_integer(&s.sval),
         _ => None,
     };
     // A cast to another type is compared with the column as is when both

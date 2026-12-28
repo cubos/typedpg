@@ -12,23 +12,11 @@
 //! Two families intentionally live elsewhere:
 //! - literal *input-syntax* messages (`malformed … literal`, out-of-range,
 //!   …) are owned by [`crate::literal_input`], next to the validators that
-//!   produce them — except the shared `invalid input syntax for type …`
-//!   template, defined here as [`invalid_input_syntax_for_type`];
+//!   produce them;
 //! - clause-coercion wording (`argument of WHERE must be type boolean …`)
 //!   is owned by [`crate::clause`], keyed by `ClauseKind`.
 
 use crate::error::{AnalyzeError, RawError, SourceSpan};
-
-/// `invalid input syntax for type T: "content"` — SQLSTATE 22P02
-/// (`invalid_text_representation`), PG's shared input-function template.
-/// `type_msg_name` is the *input function's* type-name string, which
-/// differs from `format_type` for the timestamp family (`timestamptz` →
-/// `timestamp with time zone`). Returns a plain `String`: the
-/// [`crate::literal_input`] validators compose their errors as strings and
-/// the caller attaches span/kind.
-pub(crate) fn invalid_input_syntax_for_type(type_msg_name: &str, content: &str) -> String {
-    format!("invalid input syntax for type {type_msg_name}: \"{content}\"")
-}
 
 /// PG's hint on `operator does not exist` (`op_error`).
 pub(crate) const NO_OPERATOR_MATCHES_HINT: &str = "No operator matches the given name and \

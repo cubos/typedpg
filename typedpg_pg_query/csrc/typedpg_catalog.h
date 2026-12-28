@@ -55,6 +55,30 @@ typedef struct TypedpgAttribute
 	Oid			attcollation;
 } TypedpgAttribute;
 
+/* A built-in range type (pg_range), its subtype ordered by the default btree
+ * operator class. */
+typedef struct TypedpgRange
+{
+	Oid			rngtypid;
+	Oid			rngsubtype;
+	Oid			rngmultitypid;
+	Oid			rngcanonical;
+	Oid			rngsubdiff;
+} TypedpgRange;
+
+/* The functions of a type's default btree operator class. */
+typedef struct TypedpgOrder
+{
+	Oid			type;
+	Oid			cmp;
+	Oid			eq;
+} TypedpgOrder;
+
+extern const TypedpgRange typedpg_builtin_ranges[];
+extern const int typedpg_builtin_nranges;
+extern const TypedpgOrder typedpg_builtin_orders[];
+extern const int typedpg_builtin_norders;
+
 typedef struct TypedpgCatalog
 {
 	void	   *ctx;

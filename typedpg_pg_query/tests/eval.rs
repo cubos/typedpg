@@ -261,3 +261,188 @@ fn the_numbers_of_a_date_or_time() {
     );
     assert_eq!(eval::internal(INT4, "1"), None);
 }
+
+fn parts(items: &[Option<&str>]) -> Vec<Option<String>> {
+    items.iter().map(|i| i.map(str::to_owned)).collect()
+}
+
+#[test]
+fn a_container_literal_is_split_into_its_parts() {
+    let array = eval::array_parts(b',', r#"[2:3]={{a b,"c,d"},{NULL,"NULL"}}"#);
+    assert!(array.is_some_and(|a| a.error.is_some()));
+    let array = eval::array_parts(b',', r#"{{a b,"c,d"},{NULL,"NULL"}}"#).unwrap();
+    assert_eq!(
+        array.items,
+        parts(&[Some("a b"), Some("c,d"), None, Some("NULL")])
+    );
+    assert_eq!(array.dimensions(), [(1, 2), (1, 2)]);
+    assert_eq!(array.error, None);
+    let box_like = eval::array_parts(b';', "[0:1]={(1,2),(3,4);x}").unwrap();
+    assert_eq!(box_like.items, parts(&[Some("(1,2),(3,4)"), Some("x")]));
+    assert_eq!(box_like.dimensions(), [(0, 2)]);
+    // What was read before the error is there.
+    let broken = eval::array_parts(b',', "{1,x").unwrap();
+    assert_eq!(broken.items, parts(&[Some("1")]));
+    assert_eq!(
+        broken.error.unwrap().message,
+        "malformed array literal: \"{1,x\""
+    );
+
+    let range = eval::range_parts("[a,\"b c\")").unwrap();
+    assert_eq!(range.items, parts(&[Some("a"), Some("b c")]));
+    assert_eq!(range.inclusive(), (true, false));
+    assert!(!range.is_empty_range());
+    assert_eq!(
+        eval::range_parts("(,5]").unwrap().items,
+        parts(&[None, Some("5")])
+    );
+    assert!(eval::range_parts(" empty ").unwrap().is_empty_range());
+    assert_eq!(
+        eval::multirange_parts("{[a,b), empty, (c,d]}")
+            .unwrap()
+            .items,
+        parts(&[Some("[a,b)"), Some("(c,d]")])
+    );
+
+    let record = eval::record_parts(3, r#"(1,,"x ""y""")"#).unwrap();
+    assert_eq!(record.items, parts(&[Some("1"), None, Some("x \"y\"")]));
+    assert_eq!(record.error, None);
+    let short = eval::record_parts(3, "(1,2)").unwrap();
+    assert_eq!(short.items, parts(&[Some("1"), Some("2")]));
+    assert_eq!(
+        short.error.unwrap().detail.as_deref(),
+        Some("Too few columns.")
+    );
+}
+
+#[test]
+fn literals_of_the_other_types() {
+    for (ty, text, printed) in [
+        (701, "0.1e1", "1"),
+        (701, "1e300", "1e+300"),
+        (700, "0.1", "0.1"),
+        (
+            2950,
+            "{A0EEBC99-9C0B4EF8-BB6D6BB9-BD380A11}",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        ),
+        (
+            3802,
+            r#"{"b": 1.0, "a": [null, "x"]}"#,
+            r#"{"a": [null, "x"], "b": 1.0}"#,
+        ),
+        (114, "[1, 2]", "[1, 2]"),
+        (4072, "$.a[*] ? (@ > 1)", "$.\"a\"[*]?(@ > 1)"),
+        (
+            4072,
+            "$ ? (@ like_regex \"^a\" flag \"i\")",
+            "$?(@ like_regex \"^a\" flag \"i\")",
+        ),
+        (869, "10.0.0.1/8", "10.0.0.1/8"),
+        (650, "10.1", "10.1.0.0/16"),
+        (829, "08002b010203", "08:00:2b:01:02:03"),
+        (1560, "xF", "1111"),
+        (600, " ( 1 , 2.50 ) ", "(1,2.5)"),
+        (603, "(1,2),(3,4)", "(3,4),(1,2)"),
+        (1007, "{1,NULL, 3}", "{1,NULL,3}"),
+        (1015, "{a,\"b c\"}", "{a,\"b c\"}"),
+        (1182, "{2024-1-2}", "{2024-01-02}"),
+        (3904, "[1,5]", "[1,6)"),
+        (3906, "(1.0,2.50]", "(1.0,2.50]"),
+        (3912, "(2024-01-01,)", "[2024-01-02,)"),
+        (4451, "{[1,2),[2,4)}", "{[1,4)}"),
+        (3614, "b:2 a 'c d':1A", "'a' 'b':2 'c d':1A"),
+        (3615, "a & !b | 'c d':*", "'a' & !'b' | 'c d':*"),
+        (17, "a\\001", "\\x6101"),
+        (3220, "16/B374D848", "16/B374D848"),
+        (27, "(0,1)", "(0,1)"),
+        (30, "1 2 3", "1 2 3"),
+        (1033, "=r/x", "?"),
+        (790, "$1,234.50", "?"),
+        (5038, "10:20:10,14", "10:20:10,14"),
+    ] {
+        let expected = match printed {
+            "?" => Outcome::Unknown,
+            _ => value(printed),
+        };
+        assert_eq!(input(ty, None, text), expected, "{ty} {text}");
+    }
+    for (ty, text, sqlstate, message) in [
+        (
+            701,
+            "1e999",
+            "22003",
+            "\"1e999\" is out of range for type double precision",
+        ),
+        (
+            2950,
+            "x",
+            "22P02",
+            "invalid input syntax for type uuid: \"x\"",
+        ),
+        (114, "{", "22P02", "invalid input syntax for type json"),
+        (
+            4072,
+            "$ ? (@ like_regex \"(\")",
+            "2201B",
+            "invalid regular expression: parentheses () not balanced",
+        ),
+        (
+            869,
+            "1.2.3",
+            "22P02",
+            "invalid input syntax for type inet: \"1.2.3\"",
+        ),
+        (
+            650,
+            "10.0.0.1/8",
+            "22P02",
+            "invalid cidr value: \"10.0.0.1/8\"",
+        ),
+        (1560, "102", "22P02", "\"2\" is not a valid binary digit"),
+        (
+            600,
+            "(1)",
+            "22P02",
+            "invalid input syntax for type point: \"(1)\"",
+        ),
+        (
+            1007,
+            "{1,x}",
+            "22P02",
+            "invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            3904,
+            "[2,1]",
+            "22000",
+            "range lower bound must be less than or equal to range upper bound",
+        ),
+        (3614, "'a", "42601", "syntax error in tsvector: \"'a\""),
+        (
+            790,
+            "abc",
+            "22P02",
+            "invalid input syntax for type money: \"abc\"",
+        ),
+        (1033, "x", "22P02", "unrecognized key word: \"x\""),
+    ] {
+        assert_eq!(
+            error(input(ty, None, text)),
+            state(sqlstate, message),
+            "{ty}"
+        );
+    }
+    let digits = |float_digits| Session {
+        float_digits,
+        ..Session::default()
+    };
+    assert_eq!(eval::output(&digits(0), 701, "0.1"), value("0.1"));
+    assert_eq!(eval::output(&digits(3), 701, "0.1"), value("0.1"));
+    assert_eq!(
+        eval::output(&digits(-5), 701, "1.23456789012"),
+        value("1.23456789")
+    );
+    assert_eq!(eval::regex_error("a(", 3).unwrap().sqlstate, "2201B");
+    assert_eq!(eval::regex_error("a+", 3), None);
+}

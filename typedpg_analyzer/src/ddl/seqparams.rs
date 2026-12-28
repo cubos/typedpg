@@ -105,9 +105,9 @@ pub(crate) fn numeric_arg(de: &typedpg_pg_query::ast::DefElem) -> Result<Option<
     };
     // int8in / pg_strtoint64: a syntax error, else out of range — however
     // many digits the value has.
-    crate::literal_input::validate_int(text, i128::from(i64::MIN), i128::from(i64::MAX), "bigint")
+    let value = crate::literal_input::value(crate::pg_catalog::oid::INT8, text)
         .map_err(DdlError::UnsupportedDdl)?;
-    Ok(crate::literal_input::parse_pg_integer(text))
+    Ok(value.and_then(|v| v.parse().ok()))
 }
 
 /// init_params: apply `options` to `current` (a new sequence when `None`).

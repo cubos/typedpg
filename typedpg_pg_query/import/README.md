@@ -11,12 +11,14 @@ The crate's `build.rs` compiles `import/FILES`, `postgres/typedpg/*.c`,
 `pl_comp.c` is compiled with `plpgsql_dumptree` renamed to
 `typedpg_plpgsql_dumptree` (`csrc/pg/plpgsql_dump.c`, a no-op), so a
 PL/pgSQL body's `#option dump` prints nothing to the analyzer's stdout; the
-imported source stays unmodified. Two more are compiled through a file of
+imported source stays unmodified. Five more are compiled through a file of
 [`csrc/wrapped/`](../csrc/wrapped) that includes them:
 `src/backend/utils/mmgr/aset.c` with `malloc` and `realloc` renamed to the
-evaluator's metered ones (`csrc/pg/eval.c`), and `src/timezone/localtime.c`
-with its functions guarded against the zones `csrc/pg/timezone.c` knows by name
-only. Nothing comes from libpg_query any more, and
+evaluator's metered ones (`csrc/pg/eval.c`); `src/timezone/localtime.c` with
+its functions guarded against the zones `csrc/pg/timezone.c` knows by name
+only; and `rangetypes.c`, `multirangetypes.c` and `rowtypes.c` of
+`src/backend/utils/adt/` with an entry point that splits a literal whatever the
+type of its parts (`csrc/parts.h`). Nothing comes from libpg_query any more, and
 the repository no longer carries it as a submodule.
 
 ## Prerequisites
@@ -162,7 +164,7 @@ the target triple.
 ## What gets imported
 
 - `postgres/VERSION`, `postgres/COPYRIGHT`.
-- The 90 files listed in [`FILES`](FILES), whole and unmodified, at their
+- The 138 files listed in [`FILES`](FILES), whole and unmodified, at their
   PostgreSQL paths under `src/backend/`, `src/common/`, `src/port/` and
   `src/pl/plpgsql/src/`.
 - The private and generated headers next to them (`gram.h`, `kwlist_d.h`,

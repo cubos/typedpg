@@ -588,10 +588,9 @@ fn typmod_strings(typmods: &[Option<Node>]) -> Result<Vec<String>, DdlError> {
 
 /// `ArrayGetIntegerTypmods`' `pg_strtoint32` of one modifier.
 fn typmod_integer(s: &str) -> Result<i32, DdlError> {
-    crate::literal_input::validate_int(s, i32::MIN.into(), i32::MAX.into(), "integer")
-        .map_err(DdlError::Parse)?;
-    crate::literal_input::parse_pg_integer(s)
-        .and_then(|v| i32::try_from(v).ok())
+    crate::literal_input::value(crate::pg_catalog::oid::INT4, s)
+        .map_err(DdlError::Parse)?
+        .and_then(|v| v.parse().ok())
         .ok_or_else(|| DdlError::Internal(format!("typmod {s:?} validated but unparsed")))
 }
 
@@ -744,12 +743,9 @@ fn assigned_bit_length(node: Option<&Node>) -> Option<usize> {
         typedpg_pg_query::ast::AConstValue::String(s) => s.sval.as_str(),
         _ => return None,
     };
-    crate::literal_input::validate_bit(text).ok()?;
-    Some(match text.as_bytes().first() {
-        Some(b'b' | b'B') => text.len() - 1,
-        Some(b'x' | b'X') => (text.len() - 1) * 4,
-        _ => text.len(),
-    })
+    crate::literal_input::value(VARBIT, text)
+        .ok()?
+        .map(|bits| bits.len())
 }
 
 /// The implicit (assignment) length coercion of `bit(n)` / `varbit(n)`

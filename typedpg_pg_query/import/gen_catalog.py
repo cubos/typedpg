@@ -1,5 +1,7 @@
-"""Turn the release's bootstrap catalog (postgres.bki) into C tables of the
-pg_type and pg_namespace rows, for the crate's syscache (csrc/pg/syscache.c).
+"""Turn the release's bootstrap catalog (postgres.bki) into C tables: the
+pg_type, pg_namespace and pg_collation rows, for the crate's syscache
+(csrc/pg/syscache.c), and the range types and the types' default btree
+functions, for its type cache (csrc/pg/type_cache.c).
 
 Usage: gen_catalog.py <src/include/catalog/postgres.bki>  (writes C to stdout)
 """
@@ -57,3 +59,23 @@ for r in coll:
           % (r['oid'], r['collname'], r['collnamespace'], r['collowner'], r['collprovider'],
              'true' if r['collisdeterministic'] == 't' else 'false', r['collencoding']))
 print('};\nconst int typedpg_builtin_ncollations = %d;' % len(coll))
+
+print('#include "typedpg_catalog.h"\n')
+ranges = table('pg_range')
+print('const TypedpgRange typedpg_builtin_ranges[] = {')
+for r in ranges:
+    print('\t{%s},' % ', '.join(c(r[k], 'num') for k in
+          ('rngtypid', 'rngsubtype', 'rngmultitypid', 'rngcanonical', 'rngsubdiff')))
+print('};\nconst int typedpg_builtin_nranges = %d;\n' % len(ranges))
+BTREE = '403'
+compare = {(r['amprocfamily'], r['amproclefttype'], r['amprocrighttype']): r['amproc']
+           for r in table('pg_amproc') if r['amprocnum'] == '1'}
+code = {r['oid']: r['oprcode'] for r in table('pg_operator')}
+equal = {(r['amopfamily'], r['amoplefttype'], r['amoprighttype']): code[r['amopopr']]
+         for r in table('pg_amop') if r['amopstrategy'] == '3' and r['amopmethod'] == BTREE}
+opclasses = [r for r in table('pg_opclass') if r['opcmethod'] == BTREE and r['opcdefault'] == 't']
+print('const TypedpgOrder typedpg_builtin_orders[] = {')
+for r in opclasses:
+    key = (r['opcfamily'], r['opcintype'], r['opcintype'])
+    print('\t{%s, %s, %s},' % (r['opcintype'], compare[key], equal[key]))
+print('};\nconst int typedpg_builtin_norders = %d;' % len(opclasses))

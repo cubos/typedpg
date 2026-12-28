@@ -23,30 +23,6 @@ use crate::pg_catalog::{PgCatalog, TypType, oid};
 const BOOLEAN_EQUAL: u32 = 91;
 const BOOLEAN_NOT_EQUAL: u32 = 85;
 
-/// The comparison function of a type's default btree operator class, which
-/// GREATEST and LEAST call.
-const COMPARISONS: &[(PgTypeOid, u32)] = &[
-    (oid::BOOL, 1693),
-    (oid::INT2, 350),
-    (oid::INT4, 351),
-    (oid::INT8, 842),
-    (oid::NUMERIC, 1769),
-    (oid::TEXT, 360),
-    (oid::BPCHAR, 1078),
-    (oid::DATE, 1092),
-    (oid::TIME, 1107),
-    (oid::TIMETZ, 1358),
-    (oid::TIMESTAMP, 2045),
-    (oid::TIMESTAMPTZ, 1314),
-    (oid::INTERVAL, 1315),
-];
-
-/// See [`COMPARISONS`].
-pub(super) fn comparison(t: PgTypeOid) -> Option<PgProcOid> {
-    let (_, proc) = COMPARISONS.iter().find(|(c, _)| *c == t)?;
-    Some(PgProcOid::from_raw(*proc))
-}
-
 pub(crate) struct Folder<'a> {
     interp: &'a PgCatalog,
     session: Session,
@@ -995,8 +971,8 @@ impl<'a> Folder<'a> {
                 // (The settings make the conversion a stable one.)
                 Some(_)
                     if self.plans
-                        && (super::depends_on_settings(source)
-                            || super::depends_on_settings(t)) =>
+                        && (super::session::converts_stably(source, false)
+                            || super::session::converts_stably(t, true)) =>
                 {
                     None
                 }

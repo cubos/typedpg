@@ -18,8 +18,13 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/typedpg-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 {
+	# (A source compiled through a file of csrc/wrapped/: that file.)
 	while IFS= read -r f; do
-		[ -n "$f" ] && printf '%s\n' "$pg/$f"
+		if [ -f "$crate/csrc/wrapped/${f##*/}" ]; then
+			printf '%s\n' "$crate/csrc/wrapped/${f##*/}"
+		elif [ -n "$f" ]; then
+			printf '%s\n' "$pg/$f"
+		fi
 	done <"$here/FILES"
 	find "$crate/csrc" -type f -name '*.c' ! -path '*/wrapped/*' | sort
 	find "$pg/typedpg" -type f -name '*.c' | sort

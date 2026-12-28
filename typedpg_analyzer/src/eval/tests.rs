@@ -23,7 +23,7 @@ fn shown(outcome: Outcome) -> String {
         Outcome::Value(_, v) => v,
         Outcome::Null => "NULL".to_owned(),
         Outcome::Unknown => "unknown".to_owned(),
-        Outcome::Error(e) => format!("{}: {}", e.sqlstate, e.message),
+        Outcome::Error(e) => format!("{}: {}", e.sqlstate, e.message()),
     }
 }
 
@@ -247,10 +247,16 @@ fn what_is_not_certain_is_unknown() {
         // libm.
         "ln(2.0)",
         "2.0 ^ 3.0",
+        "exp(2.0::float8)",
+        "2 ^ 0.5::float8",
         // Functions and types that aren't listed.
         "twice(2)",
-        "sqrt(2.0::float8)",
         "md5('a')",
+        // lc_monetary: a yen has no cents, and reads the first; a euro groups
+        // by dots; what isn't a digit may be a currency.
+        "'92233720368547758.08'::money",
+        "'1.2.3'::money",
+        "'(1,2]'::money",
         // A domain's CHECK may refuse the value.
         "50::small",
         // A budget.
@@ -523,6 +529,32 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             (LOCAL, "unknown"),
             (LOCAL_TIME, "unknown"),
             ("'2024-02-03'::date = '2024-2-3'", "true"),
+        ],
+    );
+    // Numbers and bytes are printed as the settings say.
+    const SUM: &str = "(0.1::float8 + 0.2::float8)::text";
+    const POINT: &str = "'(0.1,0.30000000000000004)'::point::text";
+    const BYTES: &str = r"'\x61ff'::bytea::text";
+    check(
+        "SET extra_float_digits = 0;",
+        &[
+            (SUM, "0.30000000000000004"),
+            (POINT, "(0.1,0.30000000000000004)"),
+            (BYTES, r"\x61ff"),
+        ],
+    );
+    check(
+        "ALTER DATABASE postgres SET extra_float_digits = 0;
+         ALTER DATABASE postgres SET bytea_output = 'escape';",
+        &[(SUM, "0.3"), (POINT, "(0.1,0.3)"), (BYTES, r"a\377")],
+    );
+    check(
+        "CREATE ROLE reporting;
+         ALTER ROLE reporting SET extra_float_digits = -2;",
+        &[
+            (SUM, "unknown"),
+            ("0.5::float8::text", "0.5"),
+            (BYTES, r"\x61ff"),
         ],
     );
     // The application may connect as this role.

@@ -739,15 +739,16 @@ fn pg_lsn_rejects_leading_whitespace() {
     db.analyze("SELECT 'FFFFFFFF/0'::pg_lsn AS v").unwrap();
 }
 
-/// cash_in accumulates the amount in int64 cents: one cent past either end
-/// (or a third decimal rounding past it) is out of range.
+/// cash_in accumulates the amount in the smallest unit of lc_monetary, an
+/// int64: past either end without a decimal, every locale refuses it. One cent
+/// past the end is an amount a yen reads.
 #[test]
 fn money_rejects_out_of_range_values() {
     let db = setup();
     for v in [
-        "92233720368547758.08",
-        "-92233720368547758.09",
-        "92233720368547758.075",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "9223372036854775807.5",
     ] {
         assert_first_line!(
             db.analyze(&format!("SELECT '{v}'::money")),

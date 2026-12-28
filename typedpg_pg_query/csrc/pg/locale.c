@@ -12,6 +12,7 @@
 #include "utils/pg_locale.h"
 
 extern void typedpg_unavailable(const char *name);
+extern bool typedpg_reading_literal(void);
 
 static struct pg_locale_struct c_locale = {
 	.deterministic = true,
@@ -22,7 +23,9 @@ static struct pg_locale_struct c_locale = {
 pg_locale_t
 pg_newlocale_from_collation(Oid collid)
 {
-	if (collid != C_COLLATION_OID)
+	/* jsonpath's input function compiles a like_regex pattern, which has the
+	 * same errors under any collation. */
+	if (collid != C_COLLATION_OID && !typedpg_reading_literal())
 		typedpg_unavailable("a collation other than C");
 	return &c_locale;
 }

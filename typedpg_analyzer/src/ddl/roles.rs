@@ -1249,6 +1249,8 @@ pub fn drop_role(
         interp.timezone.forget_role(id);
         interp.datestyle.forget_role(id);
         interp.intervalstyle.forget_role(id);
+        interp.float_digits.forget_role(id);
+        interp.bytea_escape.forget_role(id);
         interp.acls.forget_role(id);
     }
     Ok(())

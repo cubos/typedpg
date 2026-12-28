@@ -803,7 +803,7 @@ fn integer_value(interp: &PgCatalog, v: &ast::Node) -> Option<i128> {
     if let ast::Node::AConst(c) = v
         && let Some(ast::AConstValue::String(s)) = &c.val
     {
-        return crate::literal_input::parse_pg_integer(&s.sval);
+        return crate::eval::read_integer(&s.sval);
     }
     let (t, value) = crate::eval::constant(Some(v), interp).value()?;
     if t == crate::pg_catalog::oid::NUMERIC {
@@ -826,8 +826,10 @@ fn numeric_const(interp: &PgCatalog, v: &ast::Node) -> Option<NumericKey> {
     match v {
         ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
             ast::AConstValue::String(s) => {
-                crate::literal_input::validate_numeric(&s.sval).ok()?;
-                NumericKey::parse(&s.sval)
+                let session = crate::eval::Session::UNKNOWN;
+                let (_, value) =
+                    crate::eval::input(&session, oid::NUMERIC, None, &s.sval).value()?;
+                NumericKey::parse(&value)
             }
             ast::AConstValue::Integer(i) => Some(NumericKey::int(i.ival.into())),
             ast::AConstValue::Float(f) => NumericKey::parse(&f.fval),
@@ -900,7 +902,7 @@ fn float_const(interp: &PgCatalog, v: &ast::Node, single: bool) -> Option<f64> {
         ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
             ast::AConstValue::String(s) => from_text(&s.sval),
             ast::AConstValue::Integer(i) => from_int(i.ival.into()),
-            ast::AConstValue::Float(f) => match crate::literal_input::parse_pg_integer(&f.fval) {
+            ast::AConstValue::Float(f) => match crate::eval::read_integer(&f.fval) {
                 Some(i) => from_int(i),
                 None => from_text(&f.fval),
             },

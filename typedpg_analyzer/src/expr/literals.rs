@@ -20,7 +20,7 @@ pub(crate) fn infer_a_const(a_const: &ast::AConst) -> Result<ExprType, AnalyzeEr
         // 22P02. The lexer keeps the radix marker (`b101` / `x1F`), which is
         // exactly the form bit_in accepts.
         Some(ast::AConstValue::BitString(b)) => {
-            if let Err(msg) = crate::literal_input::validate_bit(&b.bsval) {
+            if let Err(msg) = crate::literal_input::value(BIT, &b.bsval) {
                 let span = crate::error::SourceSpan::from_node_token(a_const.location);
                 return Err(crate::error::RawError::invalid_literal(msg, span).finalize_implicit());
             }
@@ -38,7 +38,7 @@ pub(crate) fn infer_a_const(a_const: &ast::AConst) -> Result<ExprType, AnalyzeEr
             ..crate::refine::Refinement::FINITE
         },
         Some(ast::AConstValue::Float(f)) if type_oid != oid::NUMERIC => {
-            let int = crate::literal_input::parse_pg_integer(&f.fval);
+            let int = crate::eval::read_integer(&f.fval);
             crate::refine::Refinement {
                 values: int.map(|i| [i.to_string()].into()),
                 range: int.map(crate::refine::IntRange::exactly),
@@ -76,10 +76,10 @@ pub(crate) fn infer_a_const(a_const: &ast::AConst) -> Result<ExprType, AnalyzeEr
 /// prefixes and `_` digit separators, so `0x80000000` and `10_000_000_000`
 /// are `bigint` and `-0x80000000` (negation folds into the token) `integer`.
 fn fval_const_type(fval: &str) -> PgTypeOid {
-    match crate::literal_input::parse_pg_integer(fval) {
-        Some(v) if (i32::MIN as i128..=i32::MAX as i128).contains(&v) => oid::INT4,
-        Some(v) if (i64::MIN as i128..=i64::MAX as i128).contains(&v) => oid::INT8,
-        _ => oid::NUMERIC,
+    match crate::eval::read_integer(fval) {
+        Some(v) if i32::try_from(v).is_ok() => oid::INT4,
+        Some(_) => oid::INT8,
+        None => oid::NUMERIC,
     }
 }
 

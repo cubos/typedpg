@@ -903,11 +903,14 @@ fn array_literal_shape(
     if snapshot.array_type_of(elem) != Some(array_type) {
         return SubArrayShape::Unknown;
     }
-    let dims = crate::literal_input::array_delimiter(elem, snapshot)
-        .and_then(|delim| crate::array_input::array_dimensions(content, delim));
+    let dims = crate::literal_input::array_parts(content, elem, snapshot).map(|p| p.dimensions());
     match dims {
         Some(d) if d.is_empty() => SubArrayShape::Absent,
-        Some(d) => SubArrayShape::Dims(d),
+        Some(d) => SubArrayShape::Dims(
+            d.into_iter()
+                .map(|(lower, n)| (lower.into(), n.into()))
+                .collect(),
+        ),
         // A malformed literal fails on its own.
         None => SubArrayShape::Unknown,
     }

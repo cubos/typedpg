@@ -2732,7 +2732,7 @@ fn array_nonempty(n: Option<&ast::Node>, scope: &Scope, snapshot: &PgCatalog) ->
         Some(ast::Node::TypeCast(tc)) => array_nonempty(tc.arg.as_ref(), scope, snapshot),
         Some(ast::Node::AConst(c)) if !c.isnull => match c.val.as_ref() {
             Some(AConstValue::String(s)) => {
-                crate::array_input::array_dimensions(&s.sval, b',').is_some_and(|d| !d.is_empty())
+                crate::literal_input::some_array_parts(&s.sval).is_some_and(|a| !a.items.is_empty())
             }
             _ => false,
         },
@@ -3094,25 +3094,21 @@ pub(crate) fn array_constants(
             // `array_in`'s walk: each element de-quoted and de-escaped, as
             // the element type's input function gets it — what the same
             // text written as a string constant of that type is.
-            let delim = crate::literal_input::array_delimiter(t, snapshot)?;
             let mut out = Vec::new();
             let mut null = false;
-            crate::array_input::parse_array(&s.sval, delim, &mut |e| {
-                match e {
-                    None => null = true,
-                    Some(text) => {
-                        let v = Literal {
-                            text: text.to_owned(),
-                            kind: LitKind::String,
-                        };
-                        if !out.contains(&v) {
-                            out.push(v);
-                        }
-                    }
+            for e in crate::literal_input::array_parts(&s.sval, t, snapshot)?.items {
+                let Some(text) = e else {
+                    null = true;
+                    continue;
+                };
+                let v = Literal {
+                    text,
+                    kind: LitKind::String,
+                };
+                if !out.contains(&v) {
+                    out.push(v);
                 }
-                Ok(())
-            })
-            .ok()?;
+            }
             (drop_nulls || !null).then_some(out)
         }
         _ => None,

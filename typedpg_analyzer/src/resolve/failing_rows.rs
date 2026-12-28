@@ -43,7 +43,7 @@
 //! evaluation fails (sub-arrays that can't agree) are found here too.
 
 use super::*;
-use crate::range_input::{RangeShape, range_shape};
+use crate::eval::{RangeShape, range_shape};
 use typedpg_pg_query::NodeBox;
 use typedpg_pg_query::ast;
 
@@ -2760,7 +2760,7 @@ fn range_const(snapshot: &PgCatalog, n: Option<&ast::Node>) -> Option<(PgTypeOid
                 return None;
             };
             let t = crate::ddl::util::resolve_type_name(tc.type_name.as_ref()?, snapshot)?;
-            Some((t, range_shape(&content.sval, t, snapshot)?))
+            Some((t, range_shape(snapshot, t, &content.sval)?))
         }
         ast::Node::FuncCall(fc)
             if fc.agg_order.is_empty()
@@ -2841,7 +2841,7 @@ fn range_const(snapshot: &PgCatalog, n: Option<&ast::Node>) -> Option<(PgTypeOid
             };
             let (open, close) = flags.split_at(1);
             let content = format!("{open}{},{}{close}", quote(lower), quote(upper));
-            Some((range, range_shape(&content, range, snapshot)?))
+            Some((range, range_shape(snapshot, range, &content)?))
         }
         _ => None,
     }

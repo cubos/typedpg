@@ -1555,7 +1555,8 @@ pub fn checkpoint(
 /// a standby mode (the default) finds no recovery in progress, which is an
 /// error unless NO_THROW; PRIMARY_FLUSH waits for the WAL to be flushed.
 pub fn wait_for_lsn(stmt: &typedpg_pg_query::ast::WaitStmt) -> Result<(), DdlError> {
-    crate::literal_input::validate_pg_lsn(&stmt.lsn_literal).map_err(DdlError::Parse)?;
+    crate::literal_input::value(crate::pg_catalog::oid::PG_LSN, &stmt.lsn_literal)
+        .map_err(DdlError::Parse)?;
     let conflicting = || DdlError::Parse("conflicting or redundant options".into());
     let (mut mode, mut timeout, mut no_throw) = (None::<String>, false, None::<bool>);
     for opt in &stmt.options {

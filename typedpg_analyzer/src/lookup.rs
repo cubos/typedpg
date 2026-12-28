@@ -408,7 +408,7 @@ impl PgCatalog {
         if [oid::INT2, oid::INT4, oid::INT8].contains(&base) {
             let i = match v.kind {
                 LitKind::Integer => v.text.parse::<i128>().ok()?,
-                LitKind::String => crate::literal_input::parse_pg_integer(&v.text)?,
+                LitKind::String => crate::eval::read_integer(&v.text)?,
                 _ => return None,
             };
             let fits = match base {
@@ -1007,6 +1007,12 @@ impl PgCatalog {
     }
 
     // ── Internal-feature accessors (tests + internal feature) ───────────
+
+    /// `pg_range`, by the range type.
+    #[cfg(any(test, feature = "internal"))]
+    pub fn pg_range(&self) -> &std::collections::HashMap<PgTypeOid, crate::pg_catalog::PgRange> {
+        &self.pg_range
+    }
 
     #[cfg(any(test, feature = "internal"))]
     pub fn pg_type(&self) -> &std::collections::HashMap<PgTypeOid, PgType> {

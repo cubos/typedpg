@@ -46,8 +46,8 @@ impl OrdKind {
     }
 
     /// What the type's input function makes of `text` (an untyped
-    /// literal), when that doesn't depend on the session: `numeric_in` on
-    /// a plain decimal or a special value; `date_in` / `timestamp_in` /
+    /// literal), when that doesn't depend on the session: `numeric_in`;
+    /// `date_in` / `timestamp_in` /
     /// `timestamptz_in` on a date every `DateStyle` reads the same
     /// (year-first), `epoch` or `±infinity` — never `now`, `today`, … —
     /// and, for a `timestamptz`, only with an explicit zone (the session's
@@ -56,12 +56,20 @@ impl OrdKind {
     pub(crate) fn read(self, text: &str) -> Option<OrdPoint> {
         use crate::pg_catalog::oid;
         let t = match self {
-            OrdKind::Numeric => return read_numeric(text),
+            OrdKind::Numeric => oid::NUMERIC,
             OrdKind::Date => oid::DATE,
             OrdKind::Timestamp => oid::TIMESTAMP,
             OrdKind::TimestampTz => oid::TIMESTAMPTZ,
         };
         let (t, value) = eval::input(&eval::Session::UNKNOWN, t, None, text).value()?;
+        if t == oid::NUMERIC {
+            return Some(match value.as_str() {
+                "NaN" => OrdPoint::NaN,
+                "Infinity" => OrdPoint::Infinity,
+                "-Infinity" => OrdPoint::NegInfinity,
+                number => OrdPoint::Finite(Num::of(number)?),
+            });
+        }
         Some(match eval::point(t, &value)? {
             i128::MAX => OrdPoint::Infinity,
             i128::MIN => OrdPoint::NegInfinity,
@@ -74,23 +82,6 @@ impl OrdKind {
     fn datetime(self) -> bool {
         self != OrdKind::Numeric
     }
-}
-
-/// `numeric_in`: surrounding blanks, then a special value (`NaN`,
-/// `Infinity`, `inf`, signed but for `NaN`, any case) or a decimal
-/// (`1.50`, `.5`, `-2e3`). Not the forms PG 16 added (`0x1F`, `1_000`):
-/// they are left unread.
-fn read_numeric(text: &str) -> Option<OrdPoint> {
-    let blank = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c');
-    let s = text.trim_matches(blank);
-    let lower = s.to_ascii_lowercase();
-    match lower.as_str() {
-        "nan" => return Some(OrdPoint::NaN),
-        "infinity" | "+infinity" | "inf" | "+inf" => return Some(OrdPoint::Infinity),
-        "-infinity" | "-inf" => return Some(OrdPoint::NegInfinity),
-        _ => {}
-    }
-    Num::parse(s).map(OrdPoint::Finite)
 }
 
 /// The most fractional digits a [`Num`] keeps (so comparing two never
@@ -129,39 +120,21 @@ impl Num {
         (self.scale == 0).then_some(self.mantissa)
     }
 
-    /// A decimal as written (`1.5`, `.5`, `5.`, `-2.50`, `1e3`): `None`
-    /// for anything else, or more digits than an `i128` holds.
+    /// The number `s`, as `numeric_in` reads it: `None` for anything else, or
+    /// more digits than an `i128` holds.
     pub(crate) fn parse(s: &str) -> Option<Num> {
-        let (neg, s) = match s.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, s.strip_prefix('+').unwrap_or(s)),
-        };
-        let (digits, exp) = match s.find(['e', 'E']) {
-            Some(i) => {
-                let e = &s[i + 1..];
-                let unsigned = e.strip_prefix(['+', '-']).unwrap_or(e);
-                if unsigned.is_empty() || !unsigned.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                (&s[..i], e.parse::<i64>().ok()?)
-            }
-            None => (s, 0),
-        };
-        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
-        if int.is_empty() && frac.is_empty() {
-            return None;
-        }
-        let mut m: i128 = 0;
-        for c in int.chars().chain(frac.chars()) {
-            let d = c.to_digit(10)?;
-            m = m.checked_mul(10)?.checked_add(i128::from(d))?;
-        }
-        let mut scale = i64::try_from(frac.len()).ok()?.checked_sub(exp)?;
-        if scale < 0 {
-            m = m.checked_mul(10i128.checked_pow(u32::try_from(-scale).ok()?)?)?;
-            scale = 0;
-        }
-        Num::normalized(if neg { -m } else { m }, u32::try_from(scale).ok()?)
+        let numeric = crate::pg_catalog::oid::NUMERIC;
+        let (_, value) = eval::input(&eval::Session::UNKNOWN, numeric, None, s).value()?;
+        Num::of(&value)
+    }
+
+    /// A finite `numeric`'s value, as `numeric_out` writes it.
+    fn of(value: &str) -> Option<Num> {
+        let scale = value.split_once('.').map_or(0, |(_, frac)| frac.len());
+        Num::normalized(
+            value.replace('.', "").parse().ok()?,
+            u32::try_from(scale).ok()?,
+        )
     }
 
     fn normalized(mut mantissa: i128, mut scale: u32) -> Option<Num> {
@@ -450,8 +423,8 @@ mod tests {
         assert_eq!(n("1.50").to_string(), "1.5");
         assert_eq!(n("-0.025").to_string(), "-0.025");
         assert_eq!(n("12e1").to_string(), "120");
-        assert!(Num::parse("1_000").is_none());
-        assert!(Num::parse("0x1F").is_none());
+        assert_eq!(n("1_000"), n("1000"));
+        assert_eq!(n("0x1F"), n("31"));
         assert!(Num::parse("1e").is_none());
     }
 

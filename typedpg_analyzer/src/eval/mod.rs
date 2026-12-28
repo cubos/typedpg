@@ -67,33 +67,43 @@ impl Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Failure {
     sqlstate: String,
-    message: String,
+    primary: String,
+    detail: Option<String>,
 }
 
 impl Failure {
-    fn new(e: pg::EvalError) -> Failure {
-        // The detail says which limit: `numeric field overflow: a field
-        // with precision 4, scale 2 must round to …`.
-        let message = match e.detail.as_deref().map(|d| d.trim_end_matches('.')) {
-            Some(detail) if !detail.is_empty() => {
-                let (first, rest) =
-                    detail.split_at(detail.chars().next().map_or(0, char::len_utf8));
-                format!("{}: {}{rest}", e.message, first.to_lowercase())
-            }
-            _ => e.message,
-        };
+    pub(crate) fn new(e: pg::EvalError) -> Failure {
         Failure {
             sqlstate: e.sqlstate,
-            message,
+            primary: e.message,
+            detail: e.detail.filter(|d| !d.is_empty()),
         }
     }
 
-    pub(crate) fn message(&self) -> &str {
-        &self.message
+    /// The message and what its detail adds, which says which limit: `numeric
+    /// field overflow: a field with precision 4, scale 2 must round to …`.
+    pub(crate) fn message(&self) -> String {
+        match self.detail.as_deref().map(|d| d.trim_end_matches('.')) {
+            Some(detail) => {
+                let (first, rest) =
+                    detail.split_at(detail.chars().next().map_or(0, char::len_utf8));
+                format!("{}: {}{rest}", self.primary, first.to_lowercase())
+            }
+            None => self.primary.clone(),
+        }
+    }
+
+    /// The same of a literal's, whose message ends in its text: `malformed
+    /// array literal: "{" (Unexpected end of input.)`.
+    pub(crate) fn with_detail(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{} ({detail})", self.primary),
+            None => self.primary.clone(),
+        }
     }
 
     fn kind(&self) -> AnalyzeError {
-        let message = self.message.clone();
+        let message = self.message();
         match self.sqlstate.as_str() {
             "22003" => AnalyzeError::NumericValueOutOfRange(message),
             "22012" => AnalyzeError::DivisionByZero(message),
@@ -136,10 +146,16 @@ pub(crate) type Columns<'a> = dyn Fn(&ast::ColumnRef) -> Option<std::sync::Arc<a
 /// `text`, an untyped literal, read as a value of type `t` (its input
 /// function) under the type modifier `typmod` by `session`.
 pub(crate) fn input(session: &Session, t: PgTypeOid, typmod: Option<i32>, text: &str) -> Outcome {
-    if !allowed::carried(t) {
+    if !carries(t) {
         return Outcome::Unknown;
     }
     outcome(t, session.input(t, typmod, text))
+}
+
+/// Whether the literals of type `t` are read here: a built-in type's whose
+/// input function needs nothing of the catalog.
+pub(crate) fn carries(t: PgTypeOid) -> bool {
+    allowed::carried(t)
 }
 
 /// What the output function of type `t` prints for `value` in `session`.
@@ -467,28 +483,43 @@ pub(crate) fn case_equal(
     }
 }
 
+/// The number an integer as written is (`42`, `0x1F`, `1_000`), if an `int8`
+/// holds it.
+pub(crate) fn read_integer(text: &str) -> Option<i128> {
+    let (t, value) = input(&Session::UNKNOWN, oid::INT8, None, text).value()?;
+    integer(t, &value)
+}
+
+/// What a value of a range type holds, as far as its simplification cares
+/// (`range_contains_elem_support`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RangeShape {
+    /// `empty`, or bounds that canonicalize to it (`(1,2)` of an integer
+    /// range).
+    Empty,
+    /// No bound at all: `(,)`.
+    Unbounded,
+    /// Not empty, with at least one bound. (An `infinity` is a bound, only a
+    /// missing one is infinite: `RangeBound.infinite`.)
+    Bounded,
+}
+
+/// The shape of the literal `text` of the built-in range type `t`.
+pub(crate) fn range_shape(interp: &PgCatalog, t: PgTypeOid, text: &str) -> Option<RangeShape> {
+    let (_, value) = input(&Session::declared(interp), t, None, text).value()?;
+    Some(match value.as_str() {
+        "empty" => RangeShape::Empty,
+        "(,)" => RangeShape::Unbounded,
+        _ => RangeShape::Bounded,
+    })
+}
+
 /// How two values of type `t` compare, by its default operator class (under
 /// the C collation).
 pub(crate) fn compare(t: PgTypeOid, a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let args = [(t.get(), Some(a)), (t.get(), Some(b))];
-    match Session::UNKNOWN.call(fold::comparison(t)?.get(), oid::INT4, &args) {
+    match Session::UNKNOWN.call(pg::comparison(t.get())?, oid::INT4, &args) {
         pg::Outcome::Value(order) => Some(order.parse::<i32>().ok()?.cmp(&0)),
-        _ => None,
-    }
-}
-
-/// The value of type `t`, an integer or a `date`, that follows `value`.
-pub(crate) fn next(t: PgTypeOid, value: &str) -> Option<String> {
-    // int4pl, int8pl, date_pli.
-    let (func, one) = match t {
-        oid::INT4 => (177, oid::INT4),
-        oid::INT8 => (463, oid::INT8),
-        oid::DATE => (1141, oid::INT4),
-        _ => return None,
-    };
-    let args = [(t.get(), Some(value)), (one.get(), Some("1"))];
-    match Session::UNKNOWN.call(func, t, &args) {
-        pg::Outcome::Value(next) => Some(next),
         _ => None,
     }
 }

@@ -27,10 +27,22 @@ struct Allowed {
     volatility: ProVolatile,
 }
 
+const LIST: &str = include_str!("allowed.txt");
+
+/// The types whose values the evaluator carries, and the type of the values
+/// each holds.
+static CARRIED: LazyLock<HashMap<u32, u32>> = LazyLock::new(|| {
+    LIST.lines()
+        .filter_map(|l| {
+            let mut words = l.strip_prefix("type ")?.split(' ');
+            Some((words.next()?.parse().ok()?, words.nth(1)?.parse().ok()?))
+        })
+        .collect()
+});
+
 static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
-    include_str!("allowed.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
+    LIST.lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("type "))
         .map(|l| {
             let mut words = l.split(' ');
             let mut word = || words.next().expect("allowed.txt: five words a line");
@@ -129,30 +141,23 @@ pub(super) fn inlined(interp: &PgCatalog, proc: &PgProc) -> Option<(PgProcOid, C
     })
 }
 
-/// Whether `text` is a value of type `t` as the evaluator carries it: of a
-/// date or time, the text that reads the same under every setting (another is
-/// a literal nothing could read).
+/// Whether `text` is a value of type `t` as the evaluator carries it: the
+/// text its output function writes, a date or time in the form that reads the
+/// same under every setting. (Another is a literal nothing could read.)
 pub(super) fn readable(t: PgTypeOid, text: &str) -> bool {
     carried(t)
-        && (!super::depends_on_settings(t)
-            || pg::input(&pg::Session::default(), t.get(), None, text)
-                == pg::Outcome::Value(text.to_owned()))
+        && pg::input(&pg::Session::default(), t.get(), None, text)
+            == pg::Outcome::Value(text.to_owned())
 }
 
 /// Whether the evaluator carries the values of type `t`: its input and output
 /// functions are imported, and depend on nothing it isn't given.
 pub(super) fn carried(t: PgTypeOid) -> bool {
-    super::depends_on_settings(t)
-        || [
-            oid::BOOL,
-            oid::INT2,
-            oid::INT4,
-            oid::INT8,
-            oid::NUMERIC,
-            oid::TEXT,
-            oid::VARCHAR,
-            oid::BPCHAR,
-            oid::CHAR,
-        ]
-        .contains(&t)
+    CARRIED.contains_key(&t.get())
+}
+
+/// The type of the values type `t`, a carried one, holds: an array's elements,
+/// a range's or multirange's bounds; any other's is itself.
+pub(super) fn element(t: PgTypeOid) -> PgTypeOid {
+    CARRIED.get(&t.get()).map_or(t, |e| PgTypeOid::from_raw(*e))
 }

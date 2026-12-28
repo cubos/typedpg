@@ -685,27 +685,6 @@ impl Cooker<'_> {
         };
         let value = match text {
             None => None,
-            Some(s)
-                if [
-                    oid::INT2,
-                    oid::INT4,
-                    oid::INT8,
-                    oid::NUMERIC,
-                    oid::BOOL,
-                    oid::CHAR,
-                ]
-                .contains(&base) =>
-            {
-                Some(crate::eval::input(&self.session, base, None, s).value()?.1)
-            }
-            // Evaluating, not comparing what a migration stores: one the
-            // session doesn't give a certain value stays as written, which
-            // nothing evaluates.
-            Some(s) if self.relation.is_none() && crate::eval::depends_on_settings(base) => Some(
-                crate::eval::input(&self.session, base, None, s)
-                    .value()
-                    .map_or_else(|| s.to_owned(), |(_, v)| v),
-            ),
             // A reg* input function: the object it names, however it is
             // named (`'r'` and `'public.r'` are one `regclass` constant),
             // as its bound text — valid input still, which a deparse prints.
@@ -719,13 +698,19 @@ impl Cooker<'_> {
                         .unwrap_or_else(|| s.to_owned()),
                 )
             }
-            // A datetime value, read under the session's settings as PG
-            // reads it into its Const: its canonical text (a stored
-            // literal holds it already).
+            // Read under the session's settings as PG reads it into its Const.
+            // One it doesn't give a certain value stays as written, which
+            // nothing evaluates; so does a stored literal whose settings
+            // aren't known anymore.
             Some(s) => Some(
                 Some(s)
-                    .filter(|s| !self.interp.unsettled_datetime_literals.contains(*s))
-                    .and_then(|s| crate::ddl::const_output::canonical(self.interp, base, s))
+                    .filter(|s| {
+                        self.relation.is_none()
+                            || !self.interp.unsettled_datetime_literals.contains(*s)
+                    })
+                    .and_then(|s| {
+                        crate::ddl::const_output::canonical(self.interp, &self.session, base, s)
+                    })
                     .unwrap_or_else(|| s.to_owned()),
             ),
         };
@@ -2131,7 +2116,14 @@ impl<'a> Printer<'a> {
         // A datetime literal not in its canonical text: what it stores was
         // read under the settings of when it was written, not known here.
         let settled = !crate::ddl::const_output::depends_on_settings(self.interp, t)
-            || crate::ddl::const_output::canonical(self.interp, t, v).as_deref() == Some(v);
+            || crate::ddl::const_output::canonical(
+                self.interp,
+                &crate::eval::Session::declared(self.interp),
+                t,
+                v,
+            )
+            .as_deref()
+                == Some(v);
         let out = match crate::ddl::stored_exprs::reg_output(self.interp, t, v) {
             Some(out) => out,
             None if !settled => {

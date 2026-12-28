@@ -91,6 +91,8 @@ say "generating headers and parsers"
 make -j "$(nproc)" -s -C "$src/src/backend" generated-headers >/dev/null
 make -j "$(nproc)" -s -C "$src/src/backend/utils" fmgr-stamp >/dev/null
 make -j "$(nproc)" -s -C "$src/src/backend/parser" gram.c scan.c >/dev/null
+make -j "$(nproc)" -s -C "$src/src/backend/utils/adt" \
+	jsonpath_gram.c jsonpath_scan.c >/dev/null
 make -j "$(nproc)" -s -C "$src/src/common" kwlist_d.h >/dev/null
 make -j "$(nproc)" -s -C "$src/src/pl/plpgsql/src" \
 	pl_gram.c pl_gram.h plerrcodes.h \

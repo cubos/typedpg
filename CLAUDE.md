@@ -186,21 +186,29 @@ literal's value): ask it. What must hold:
   than C, a clock, a function a migration changed, a budget exceeded. An
   `Error` is one every execution raises, with PostgreSQL's SQLSTATE and
   message; one a condition may skip isn't certain.
+- **A literal is read by its type's input function.** `eval::input` reads those
+  of the built-in types, the containers of them included; `literal_input.rs`
+  only what the catalog has a say in: enums, domains, composites and the
+  containers of user types, which PostgreSQL's code splits into parts
+  (`typedpg_pg_query::eval::Parts`). `xml` and the reg* types have their own
+  modules; `money` depends on the server's locale, and only its errors are
+  known.
 - **What depends on the session names it.** `eval::Session` holds DateStyle,
-  IntervalStyle and TimeZone as the migrations declare them (`SET`, `ALTER
-  DATABASE | ROLE … SET`). Undeclared, an application's DateStyle and TimeZone
-  are unknown (`initdb` sets them after the machine's locale and zone); the
-  migrations' own session, and IntervalStyle, have PostgreSQL's defaults. A
-  zone whose offset changed over time, or a role's own different setting, is
-  unknown. A stable function runs only where the expression executes, never at
-  plan time.
+  IntervalStyle, TimeZone, `extra_float_digits` and `bytea_output` as the
+  migrations declare them (`SET`, `ALTER DATABASE | ROLE … SET`). Undeclared,
+  an application's DateStyle and TimeZone are unknown (`initdb` sets them after
+  the machine's locale and zone); the migrations' own session, and the other
+  settings, have PostgreSQL's defaults. A zone whose offset changed over time,
+  or a role's own different setting, is unknown. A stable function runs only
+  where the expression executes, never at plan time.
 - **A value travels as text every setting reads the same** (an ISO date, an
-  instant in UTC, an ISO 8601 interval). Only a literal being read and a text
-  being written go through the session's settings.
-- **Only listed functions run.** `src/eval/allowed.txt` is generated from the
-  seed and the imported sources: `cargo run -p typedpg_seed -- allowed` (no
-  Docker). To leave one out, add it to `EXCLUDED` in `typedpg_seed/src/lib.rs`
-  with the reason.
+  instant in UTC, an ISO 8601 interval, a float's shortest digits). Only a
+  literal being read and a text being written go through the session's
+  settings.
+- **Only listed functions run, over listed types.** `src/eval/allowed.txt` is
+  generated from the seed and the imported sources: `cargo run -p typedpg_seed
+  -- allowed` (no Docker). The types are `TYPES`; to leave a function out, add
+  it to `EXCLUDED` in `typedpg_seed/src/lib.rs` with the reason.
 - **A listed function is proven**: `tests/eval_oracle.rs` compares each with a
   real PostgreSQL over edge and random values, and fails for one no case gets
   a value from (`scripts/run-pg-sanity.sh eval_oracle`).

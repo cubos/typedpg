@@ -2460,13 +2460,8 @@ fn static_array_len(
         ast::Node::AConst(c) if !c.isnull => match &c.val {
             // (`box[]` literals are `;`-delimited.)
             Some(ast::AConstValue::String(sv)) if !sv.sval.contains(';') => {
-                let mut n: u64 = 0;
-                crate::array_input::parse_array(&sv.sval, b',', &mut |_| {
-                    n += 1;
-                    Ok(())
-                })
-                .ok()?;
-                Some(n)
+                let array = crate::literal_input::some_array_parts(&sv.sval)?;
+                u64::try_from(array.items.len()).ok()
             }
             _ => None,
         },

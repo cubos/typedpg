@@ -492,27 +492,10 @@ impl Exact {
     /// it, the cast failing anyway).
     pub(crate) fn read(self, text: &str) -> Option<String> {
         match self {
-            Exact::Int => {
-                crate::literal_input::parse_pg_integer(text.trim()).map(|i| i.to_string())
-            }
-            Exact::Bool => read_bool(text).map(|b| b.to_string()),
+            Exact::Int => crate::eval::read_integer(text).map(|i| i.to_string()),
+            Exact::Bool => crate::eval::boolean(text).map(|b| b.to_string()),
             Exact::Text => Some(text.to_owned()),
         }
-    }
-}
-
-/// `boolin` (bool.c, `parse_bool_with_len`): a case-insensitive prefix of
-/// `true` / `false` / `yes` / `no`, `on`, a prefix of `off` of two or more
-/// letters, `1` or `0`, surrounded by whitespace.
-fn read_bool(text: &str) -> Option<bool> {
-    let s = text.trim().to_ascii_lowercase();
-    let prefix = |word: &str, min: usize| s.len() >= min && word.starts_with(s.as_str());
-    if prefix("true", 1) || prefix("yes", 1) || s == "on" || s == "1" {
-        Some(true)
-    } else if prefix("false", 1) || prefix("no", 1) || prefix("off", 2) || s == "0" {
-        Some(false)
-    } else {
-        None
     }
 }
 

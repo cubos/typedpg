@@ -36,7 +36,6 @@
 //! ```
 
 mod analysis_diff;
-mod array_input;
 mod builtin_nullability;
 #[cfg(feature = "catalog_export")]
 pub mod catalog_export;
@@ -55,11 +54,9 @@ mod expr;
 mod functions;
 mod grouping;
 mod having;
-mod jsonpath_input;
 mod lexer;
 mod literal_input;
 mod lookup;
-mod network_input;
 mod node_key;
 mod nonnull;
 mod nullability;
@@ -79,13 +76,11 @@ pub use pg_sanity::support as pg_sanity_support;
 pub use pg_sanity::{
     CLAIM_VIOLATED, Divergence, DivergenceKind, LintProbe, LintProbeResult, SoundnessStats,
 };
-mod range_input;
 #[doc(hidden)]
 pub mod record;
 mod refine;
 mod refine_bounds;
 mod reg_input;
-mod regex_input;
 mod resolve;
 #[doc(hidden)]
 pub mod schema;
@@ -96,7 +91,6 @@ mod sql_text;
 mod stack;
 mod suggest;
 mod template;
-mod tsearch_input;
 mod type_facts;
 mod types;
 mod typmod;

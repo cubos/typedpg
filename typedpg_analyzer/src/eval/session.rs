@@ -1,11 +1,13 @@
 //! The settings what is evaluated runs under: `DateStyle`, `IntervalStyle`
 //! and `TimeZone`, which change how dates, times and intervals are read,
-//! printed and computed.
+//! printed and computed, and `extra_float_digits` and `bytea_output`, which
+//! change how floating-point numbers and bytes are printed.
 
 use typedpg_pg_query::eval as pg;
 use typedpg_pg_query::eval::{DateOrder, DateStyle, IntervalStyle};
 
-use crate::ddl::session::TimeZone;
+use super::allowed;
+use crate::ddl::session::{Guc, TimeZone};
 use crate::oid::PgTypeOid;
 use crate::pg_catalog::{PgCatalog, oid};
 
@@ -17,6 +19,8 @@ pub(crate) struct Session {
     interval: Option<IntervalStyle>,
     /// `None` too for a zone whose offset isn't known.
     timezone: Option<String>,
+    float_digits: Option<i32>,
+    bytea_escape: Option<bool>,
 }
 
 impl Session {
@@ -25,6 +29,8 @@ impl Session {
         date: None,
         interval: None,
         timezone: None,
+        float_digits: None,
+        bytea_escape: None,
     };
 
     /// The session that runs what is analyzed: the migrations' own while they
@@ -40,12 +46,19 @@ impl Session {
                 date: interp.datestyle.certain().copied().flatten(),
                 interval: interp.intervalstyle.certain().copied().flatten(),
                 timezone: interp.timezone.certain().and_then(zone),
+                float_digits: interp.float_digits.certain().copied().flatten(),
+                bytea_escape: interp.bytea_escape.certain().copied().flatten(),
             };
+        }
+        fn get<T: Clone + PartialEq>(guc: &Guc<Option<T>>) -> Option<T> {
+            guc.of_new_session().cloned().flatten()
         }
         Session {
             date: interp.datestyle.declared().copied().flatten(),
-            interval: interp.intervalstyle.of_new_session().copied().flatten(),
+            interval: get(&interp.intervalstyle),
             timezone: interp.timezone.declared().and_then(zone),
+            float_digits: get(&interp.float_digits),
+            bytea_escape: get(&interp.bytea_escape),
         }
     }
 
@@ -56,6 +69,8 @@ impl Session {
             date: interp.datestyle.get(),
             interval: interp.intervalstyle.get(),
             timezone: zone(&interp.timezone.get()),
+            float_digits: interp.float_digits.get(),
+            bytea_escape: interp.bytea_escape.get(),
         }
     }
 
@@ -71,34 +86,40 @@ impl Session {
         session
     }
 
-    /// What `f` gives under every value of the settings not known here:
-    /// nothing certain when they give different results, unless each is an error.
+    /// What `f` gives under the session's settings, and under every one of
+    /// `candidates` for those not known here: nothing certain when they give
+    /// different results, unless each is an error.
     fn under(
         &self,
-        dates: &[(DateStyle, DateOrder)],
-        intervals: &[IntervalStyle],
+        candidates: &Candidates,
         f: impl Fn(&pg::Session) -> pg::Outcome,
     ) -> pg::Outcome {
+        fn of<'a, T>(known: &'a Option<T>, candidates: &'a [T]) -> &'a [T] {
+            known.as_ref().map_or(candidates, std::slice::from_ref)
+        }
         let mut result = None;
-        for &(date_style, date_order) in self.date.as_ref().map_or(dates, std::slice::from_ref) {
-            for &interval_style in self
-                .interval
-                .as_ref()
-                .map_or(intervals, std::slice::from_ref)
-            {
-                let one = f(&pg::Session {
-                    date_style,
-                    date_order,
-                    interval_style,
-                    timezone: self.timezone.clone(),
-                });
-                match &result {
-                    None => result = Some(one),
-                    Some(other) if *other == one => {}
-                    // It fails whichever they are: with the message of
-                    // PostgreSQL's defaults, the first ones.
-                    Some(pg::Outcome::Error(_)) if matches!(one, pg::Outcome::Error(_)) => {}
-                    Some(_) => return pg::Outcome::Unknown,
+        for &(date_style, date_order) in of(&self.date, candidates.dates) {
+            for &interval_style in of(&self.interval, candidates.intervals) {
+                for &float_digits in of(&self.float_digits, candidates.float_digits) {
+                    for &bytea_escape in of(&self.bytea_escape, candidates.bytea_escape) {
+                        let one = f(&pg::Session {
+                            date_style,
+                            date_order,
+                            interval_style,
+                            timezone: self.timezone.clone(),
+                            float_digits,
+                            bytea_escape,
+                        });
+                        match &result {
+                            None => result = Some(one),
+                            Some(other) if *other == one => {}
+                            // It fails whichever they are: with the message of
+                            // PostgreSQL's defaults, the first ones.
+                            Some(pg::Outcome::Error(_)) if matches!(one, pg::Outcome::Error(_)) => {
+                            }
+                            Some(_) => return pg::Outcome::Unknown,
+                        }
+                    }
                 }
             }
         }
@@ -107,46 +128,50 @@ impl Session {
 
     /// `text` read by type `t`'s input function under `typmod`.
     pub(super) fn input(&self, t: PgTypeOid, typmod: Option<i32>, text: &str) -> pg::Outcome {
-        let (dates, intervals) = match t {
-            oid::INTERVAL => (
-                ANY_STYLE,
-                &[IntervalStyle::Postgres, IntervalStyle::SqlStandard][..],
-            ),
-            _ if depends_on_settings(t) => (
-                &[
+        let mut candidates = Candidates::ONE;
+        match allowed::element(t) {
+            oid::INTERVAL => {
+                candidates.intervals = &[IntervalStyle::Postgres, IntervalStyle::SqlStandard];
+            }
+            _ if depends_on_settings(t) => {
+                candidates.dates = &[
                     (DateStyle::Iso, DateOrder::Mdy),
                     (DateStyle::Iso, DateOrder::Dmy),
                     (DateStyle::Iso, DateOrder::Ymd),
-                ][..],
-                ANY_INTERVAL_STYLE,
-            ),
-            _ => (ANY_STYLE, ANY_INTERVAL_STYLE),
-        };
-        self.under(dates, intervals, |s| pg::input(s, t.get(), typmod, text))
+                ];
+            }
+            _ => {}
+        }
+        self.under(&candidates, |s| pg::input(s, t.get(), typmod, text))
     }
 
     /// `value`, of type `t`, printed by its output function.
     pub(super) fn output(&self, t: PgTypeOid, value: &str) -> pg::Outcome {
-        const DATES: &[(DateStyle, DateOrder)] = &[
-            (DateStyle::Iso, DateOrder::Mdy),
-            (DateStyle::Sql, DateOrder::Mdy),
-            (DateStyle::Sql, DateOrder::Dmy),
-            (DateStyle::Postgres, DateOrder::Mdy),
-            (DateStyle::Postgres, DateOrder::Dmy),
-            (DateStyle::German, DateOrder::Dmy),
-        ];
-        const INTERVALS: &[IntervalStyle] = &[
-            IntervalStyle::Postgres,
-            IntervalStyle::PostgresVerbose,
-            IntervalStyle::SqlStandard,
-            IntervalStyle::Iso8601,
-        ];
-        let (dates, intervals) = match t {
-            oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ => (DATES, ANY_INTERVAL_STYLE),
-            oid::INTERVAL => (ANY_STYLE, INTERVALS),
-            _ => (ANY_STYLE, ANY_INTERVAL_STYLE),
-        };
-        self.under(dates, intervals, |s| pg::output(s, t.get(), value))
+        let mut candidates = Candidates::ONE;
+        match allowed::element(t) {
+            oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ => {
+                candidates.dates = &[
+                    (DateStyle::Iso, DateOrder::Mdy),
+                    (DateStyle::Sql, DateOrder::Mdy),
+                    (DateStyle::Sql, DateOrder::Dmy),
+                    (DateStyle::Postgres, DateOrder::Mdy),
+                    (DateStyle::Postgres, DateOrder::Dmy),
+                    (DateStyle::German, DateOrder::Dmy),
+                ];
+            }
+            oid::INTERVAL => {
+                candidates.intervals = &[
+                    IntervalStyle::Postgres,
+                    IntervalStyle::PostgresVerbose,
+                    IntervalStyle::SqlStandard,
+                    IntervalStyle::Iso8601,
+                ];
+            }
+            oid::BYTEA => candidates.bytea_escape = &[false, true],
+            e if prints_floats(e) => candidates.float_digits = FLOAT_DIGITS,
+            _ => {}
+        }
+        self.under(&candidates, |s| pg::output(s, t.get(), value))
     }
 
     /// Function `func`, which depends on no other setting than `TimeZone`,
@@ -157,9 +182,7 @@ impl Session {
         ret: PgTypeOid,
         args: &[(u32, Option<&str>)],
     ) -> pg::Outcome {
-        self.under(ANY_STYLE, ANY_INTERVAL_STYLE, |s| {
-            pg::call(s, func, ret.get(), args)
-        })
+        self.under(&Candidates::ONE, |s| pg::call(s, func, ret.get(), args))
     }
 }
 
@@ -171,15 +194,61 @@ fn zone(setting: &TimeZone) -> Option<String> {
     }
 }
 
-/// Where the style makes no difference.
-const ANY_STYLE: &[(DateStyle, DateOrder)] = &[(DateStyle::Iso, DateOrder::Mdy)];
-const ANY_INTERVAL_STYLE: &[IntervalStyle] = &[IntervalStyle::Postgres];
+/// The values of each setting to evaluate under where it isn't known: one
+/// where it makes no difference, else one of each that does.
+struct Candidates {
+    dates: &'static [(DateStyle, DateOrder)],
+    intervals: &'static [IntervalStyle],
+    float_digits: &'static [i32],
+    bytea_escape: &'static [bool],
+}
 
-/// Whether the values of the built-in type `t` are read or printed under the
-/// session's settings.
+impl Candidates {
+    const ONE: Candidates = Candidates {
+        dates: &[(DateStyle::Iso, DateOrder::Mdy)],
+        intervals: &[IntervalStyle::Postgres],
+        float_digits: &[1],
+        bytea_escape: &[false],
+    };
+}
+
+/// `extra_float_digits`' range; the positive ones print the same.
+const FLOAT_DIGITS: &[i32] = &[
+    1, 0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15,
+];
+
+/// Whether type `t`'s output function prints `float8`s or `float4`s.
+fn prints_floats(t: PgTypeOid) -> bool {
+    [
+        oid::FLOAT4,
+        oid::FLOAT8,
+        oid::POINT,
+        oid::LSEG,
+        oid::PATH,
+        oid::BOX,
+        oid::POLYGON,
+        oid::LINE,
+        oid::CIRCLE,
+    ]
+    .contains(&t)
+}
+
+/// Whether the values of the built-in type `t` are read under the session's
+/// settings: a date or time, or an array or range of them.
 pub(crate) fn depends_on_settings(t: PgTypeOid) -> bool {
     matches!(
-        t,
+        allowed::element(t),
         oid::DATE | oid::TIME | oid::TIMETZ | oid::TIMESTAMP | oid::TIMESTAMPTZ | oid::INTERVAL
     )
+}
+
+/// Whether type `t`'s input function (`reads`) or its output function is a
+/// stable one, which only an execution runs.
+pub(super) fn converts_stably(t: PgTypeOid, reads: bool) -> bool {
+    allowed::element(t) != t
+        || match t {
+            oid::TIME | oid::TIMETZ => reads,
+            oid::MONEY | oid::ACLITEM => true,
+            _ => depends_on_settings(t),
+        }
 }

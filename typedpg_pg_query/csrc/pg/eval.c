@@ -27,22 +27,30 @@
  */
 #include "postgres.h"
 
+#include "catalog/pg_authid.h"
 #include "catalog/pg_collation.h"
 #include "fmgr.h"
+#include "regex/regex.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/miscnodes.h"
 #include "pgtime.h"
 #include "catalog/pg_type_d.h"
 #include "utils/builtins.h"
+#include "utils/bytea.h"
 #include "utils/date.h"
 #include "utils/datetime.h"
 #include "utils/elog.h"
+#include "utils/float.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/pg_locale.h"
 #include "utils/timestamp.h"
 
+#include "parts.h"
 #include "shim_internal.h"
 #include "timezone.h"
+#include "typedpg_catalog.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +71,13 @@ typedef enum ShimEvalOp
 	EVAL_CALL = 0,				/* function `func` over the arguments */
 	EVAL_INPUT = 1,				/* args[0]'s text read as `rettype` */
 	EVAL_OUTPUT = 2,			/* args[0] written by its output function */
-	EVAL_INTERNAL = 3			/* args[0], a date or time, as its numbers */
+	EVAL_INTERNAL = 3,			/* args[0], a date or time, as its numbers */
+	/* args[0]'s text split as a literal of a container type (parts.h) */
+	EVAL_ARRAY_PARTS = 4,		/* with the delimiter `func` */
+	EVAL_RANGE_PARTS = 5,
+	EVAL_MULTIRANGE_PARTS = 6,
+	EVAL_RECORD_PARTS = 7,		/* of `func` columns */
+	EVAL_REGEX = 8				/* args[0] compiled under the flags `func` */
 } ShimEvalOp;
 
 typedef enum ShimEvalStatus
@@ -86,6 +100,8 @@ typedef struct ShimEvalSession
 	int			date_order;		/* DATEORDER_YMD... */
 	int			interval_style; /* INTSTYLE_POSTGRES... */
 	const char *timezone;		/* NULL: not known */
+	int			float_digits;	/* extra_float_digits */
+	bool		bytea_escape;	/* bytea_output = escape */
 } ShimEvalSession;
 
 typedef struct ShimEvalResult
@@ -94,6 +110,7 @@ typedef struct ShimEvalResult
 	char		sqlstate[6];
 	char	   *text;			/* malloc'd: the value, or the error message */
 	char	   *detail;			/* malloc'd, or NULL */
+	char	   *parts;			/* malloc'd, or NULL: those read, an error or not */
 } ShimEvalResult;
 
 extern void typedpg_unavailable(const char *name);
@@ -130,26 +147,99 @@ typedpg_realloc(void *ptr, size_t size)
 }
 
 /*
- * The clock: "unavailable", but where a literal is read or a time of day is
- * given its zone, which use it without depending on it: 'today 25:00' is an
- * error any day, and a time without a zone takes the session's offset today,
- * the same any day when the session's zone has one.  What reads it is
- * evaluated at two instants (shim_eval()).
+ * What differs between servers and moments: the clock and the monetary locale.
+ * What reads one is evaluated in several worlds, and is certain when they all
+ * give the same: 'today 25:00' is an error any day, a time without a zone
+ * takes the session's offset today, and "abc" is no amount of money anywhere.
  */
-static const TimestampTz instants[] = {
-	INT64CONST(34401906123457),		/* 2001-02-03 04:05:06.123457 */
-	INT64CONST(721417109654321)		/* 2022-11-10 17:38:29.654321 */
+typedef struct World
+{
+	TimestampTz now;
+	struct lconv locale;
+} World;
+
+static const World worlds[] = {
+	{
+		INT64CONST(34401906123457), /* 2001-02-03 04:05:06.123457 */
+		{
+			.mon_decimal_point = ".", .mon_thousands_sep = ",", .mon_grouping = "\3",
+			.currency_symbol = "$", .positive_sign = "", .negative_sign = "-",
+			.frac_digits = 2, .p_cs_precedes = 1, .n_cs_precedes = 1,
+			.p_sign_posn = 1, .n_sign_posn = 1
+		}
+	},
+	{
+		INT64CONST(721417109654321),	/* 2022-11-10 17:38:29.654321 */
+		{
+			.mon_decimal_point = ",", .mon_thousands_sep = ".", .mon_grouping = "\3",
+			.currency_symbol = "R$", .positive_sign = "", .negative_sign = "-",
+			.frac_digits = 2, .p_cs_precedes = 1, .n_cs_precedes = 1,
+			.p_sep_by_space = 1, .n_sep_by_space = 1,
+			.p_sign_posn = 1, .n_sign_posn = 1
+		}
+	},
+	{
+		INT64CONST(1003968000000000),	/* 2031-10-25 00:00:00 */
+		{
+			.mon_decimal_point = "", .mon_thousands_sep = ",", .mon_grouping = "\3",
+			.currency_symbol = "\xef\xbf\xa5", .positive_sign = "", .negative_sign = "-",
+			.frac_digits = 0, .p_cs_precedes = 1, .n_cs_precedes = 1,
+			.p_sign_posn = 4, .n_sign_posn = 4
+		}
+	}
 };
-static const TimestampTz *clock_instant = NULL;
-static bool clock_read;
+static const World *world = &worlds[0];
+static bool world_read;
+
+/* Whether the clock may be read: by a literal, or by a time of day for its
+ * zone.  Nothing else that reads it has one answer. */
+static bool clock_allowed;
+/* The money literal being read. */
+static const char *money_literal;
+/* What the evaluation gives depends on something not known here. */
+static bool value_unknown;
 
 TimestampTz
 GetCurrentTransactionStartTimestamp(void)
 {
-	if (clock_instant == NULL)
+	if (!clock_allowed)
 		typedpg_unavailable("the clock");
-	clock_read = true;
-	return *clock_instant;
+	world_read = true;
+	return world->now;
+}
+
+/*
+ * A currency symbol may be about anything, before or after the amount: only
+ * where there is none, or no amount, does a literal read the same everywhere.
+ */
+struct lconv *
+PGLC_localeconv(void)
+{
+	if (money_literal && strpbrk(money_literal, "0123456789") &&
+		money_literal[strspn(money_literal, "0123456789+-.,() \t\n\r\v\f")] != '\0')
+		typedpg_unavailable("the currency symbol");
+	world_read = true;
+	return unconstify(struct lconv *, &world->locale);
+}
+
+/*
+ * The role an aclitem names: some role, if it exists.  An error met before one
+ * is looked for is certain; nothing is after.
+ */
+Oid
+typedpg_some_role(void)
+{
+	if (!evaluating)
+		return InvalidOid;
+	value_unknown = true;
+	return BOOTSTRAP_SUPERUSERID;
+}
+
+/* Whether the C collation stands for any other: a literal is read by it. */
+bool
+typedpg_reading_literal(void)
+{
+	return evaluating && clock_allowed;
 }
 
 /* CHECK_FOR_INTERRUPTS(), with InterruptPending set for the evaluation. */
@@ -187,13 +277,12 @@ read_value(Oid type, const char *text, int32 typmod)
 static Datum
 read_canonical(Oid type, const char *text)
 {
-	const TimestampTz *saved = clock_instant;
+	bool		saved = clock_allowed;
 	Datum		value;
 
-	if (clock_instant == NULL)
-		clock_instant = &instants[0];
+	clock_allowed = true;
 	value = read_value(type, text, -1);
-	clock_instant = saved;
+	clock_allowed = saved;
 	return value;
 }
 
@@ -208,23 +297,36 @@ write_value(Oid type, Datum value)
 }
 
 /*
- * A value in the text read_canonical() reads.  Rounding or a time zone may
- * take a date past the limits its input function has: it has no such text.
+ * A value in the text read_canonical() reads.  Functions build values their
+ * type's input function doesn't: a date past its limits, a circle of a
+ * negative radius, a box whose corners are the wrong way around.  They have no
+ * such text.
  */
 static char *
 write_canonical(Oid type, Datum value)
 {
-	bool		valid = true;
+	char	   *text = write_value(type, value);
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	Oid			input;
+	Oid			ioparam;
+	FmgrInfo	flinfo;
+	Datum		again;
+	bool		saved_allowed = clock_allowed;
+	bool		saved_read = world_read;
+	bool		same;
 
-	if (type == DATEOID)
-		valid = DATE_NOT_FINITE(DatumGetDateADT(value)) ||
-			IS_VALID_DATE(DatumGetDateADT(value));
-	else if (type == TIMESTAMPOID || type == TIMESTAMPTZOID)
-		valid = TIMESTAMP_NOT_FINITE(DatumGetTimestamp(value)) ||
-			IS_VALID_TIMESTAMP(DatumGetTimestamp(value));
-	if (!valid)
-		typedpg_unavailable("the text of a date out of range");
-	return write_value(type, value);
+	getTypeInputInfo(type, &input, &ioparam);
+	fmgr_info(input, &flinfo);
+	/* (time_in looks at the clock, for a zone the text doesn't have.) */
+	clock_allowed = true;
+	same = InputFunctionCallSafe(&flinfo, text, ioparam, -1, (Node *) &escontext,
+								 &again) &&
+		strcmp(text, write_value(type, again)) == 0;
+	clock_allowed = saved_allowed;
+	world_read = saved_read;
+	if (!same)
+		typedpg_unavailable("the text of the value");
+	return text;
 }
 
 /* The settings values are read and written under. */
@@ -234,6 +336,8 @@ canonical_settings(void)
 	DateStyle = USE_ISO_DATES;
 	DateOrder = DATEORDER_MDY;
 	IntervalStyle = INTSTYLE_ISO_8601;
+	extra_float_digits = 1;
+	bytea_output = BYTEA_OUTPUT_HEX;
 	session_timezone = pg_tzset("UTC");
 	ClearTimeZoneAbbrevCache();
 }
@@ -245,6 +349,8 @@ session_settings(const ShimEvalSession *session, pg_tz *zone)
 	DateStyle = session->date_style;
 	DateOrder = session->date_order;
 	IntervalStyle = session->interval_style;
+	extra_float_digits = session->float_digits;
+	bytea_output = session->bytea_escape ? BYTEA_OUTPUT_ESCAPE : BYTEA_OUTPUT_HEX;
 	session_timezone = zone;
 	ClearTimeZoneAbbrevCache();
 }
@@ -321,20 +427,44 @@ call_function(Oid func, Oid rettype, int nargs, const ShimEvalArg *args,
 	return fcinfo->isnull ? NULL : write_canonical(rettype, result);
 }
 
+/* The type of the values an array, range or multirange type holds. */
+static Oid
+element_type(Oid type)
+{
+	Oid			elem = get_element_type(type);
+
+	if (OidIsValid(elem))
+		return element_type(elem);
+	for (int i = 0; i < typedpg_builtin_nranges; i++)
+		if (typedpg_builtin_ranges[i].rngtypid == type ||
+			typedpg_builtin_ranges[i].rngmultitypid == type)
+			return typedpg_builtin_ranges[i].rngsubtype;
+	return type;
+}
+
 static char *
 evaluate(ShimEvalOp op, Oid func, Oid rettype, int32 typmod, int nargs,
-		 const ShimEvalArg *args, const ShimEvalSession *session, pg_tz *zone)
+		 const ShimEvalArg *args, const ShimEvalSession *session, pg_tz *zone,
+		 TypedpgParts *parts)
 {
 	char	   *text;
 	Datum		value;
+	Oid			elem;
 
 	switch (op)
 	{
 		case EVAL_INPUT:
 			session_settings(session, zone);
-			typedpg_offsets_discarded = rettype == DATEOID ||
-				rettype == TIMEOID || rettype == TIMESTAMPOID;
+			elem = element_type(rettype);
+			/* sscanf()'s %2x takes a lone "0x" or not, depending on the libc. */
+			if (elem == MACADDROID &&
+				(strstr(args[0].text, "0x") || strstr(args[0].text, "0X")))
+				typedpg_unavailable("the libc's sscanf");
+			typedpg_offsets_discarded = elem == DATEOID ||
+				elem == TIMEOID || elem == TIMESTAMPOID;
+			money_literal = elem == CASHOID ? args[0].text : NULL;
 			value = read_value(rettype, args[0].text, typmod);
+			money_literal = NULL;
 			typedpg_offsets_discarded = false;
 			canonical_settings();
 			return write_canonical(rettype, value);
@@ -347,6 +477,22 @@ evaluate(ShimEvalOp op, Oid func, Oid rettype, int32 typmod, int nargs,
 		case EVAL_INTERNAL:
 			return internal_value(args[0].type,
 								  read_canonical(args[0].type, args[0].text));
+		case EVAL_ARRAY_PARTS:
+			typedpg_array_parts(args[0].text, (char) func, parts);
+			return parts->shape;
+		case EVAL_RANGE_PARTS:
+			typedpg_range_parts(args[0].text, parts);
+			return parts->shape;
+		case EVAL_MULTIRANGE_PARTS:
+			typedpg_multirange_parts(args[0].text, parts);
+			return parts->shape;
+		case EVAL_RECORD_PARTS:
+			typedpg_record_parts(args[0].text, (int) func, parts);
+			return parts->shape;
+		case EVAL_REGEX:
+			RE_compile_and_cache(cstring_to_text(args[0].text), (int) func,
+								 C_COLLATION_OID);
+			return "";
 		default:
 			return call_function(func, rettype, nargs, args, session, zone);
 	}
@@ -362,22 +508,26 @@ uncertain(int sqlerrcode)
 		sqlerrcode == ERRCODE_STATEMENT_TOO_COMPLEX;
 }
 
-/* The result at `instant` (NULL: the clock is unavailable). */
+/* The result in the current world. */
 static ShimEvalResult
-evaluate_at(const TimestampTz *instant, ShimEvalOp op, Oid func, Oid rettype,
+evaluate_once(ShimEvalOp op, Oid func, Oid rettype,
 			int32 typmod, int nargs, const ShimEvalArg *args,
 			const ShimEvalSession *session)
 {
 	ShimEvalResult result = {0};
 	MemoryContext ctx;
+	TypedpgParts parts = {0};
 
 	shim_enter();
 	ctx = AllocSetContextCreate(TopMemoryContext, "typedpg eval",
 								ALLOCSET_DEFAULT_SIZES);
 	MemoryContextSwitchTo(ctx);
+	initStringInfo(&parts.items);
 	bytes_used = 0;
 	steps_used = 0;
-	clock_instant = instant;
+	clock_allowed = op == EVAL_INPUT || rettype == TIMETZOID;
+	money_literal = NULL;
+	value_unknown = false;
 	evaluating = true;
 	InterruptPending = true;
 	PG_TRY();
@@ -389,7 +539,8 @@ evaluate_at(const TimestampTz *instant, ShimEvalOp op, Oid func, Oid rettype,
 		canonical_settings();
 		zone = session->timezone ? typedpg_session_zone(session->timezone) :
 			typedpg_unknown_zone();
-		text = evaluate(op, func, rettype, typmod, nargs, args, session, zone);
+		text = evaluate(op, func, rettype, typmod, nargs, args, session, zone,
+						&parts);
 		result.status = text ? EVAL_VALUE : EVAL_NULL;
 		result.text = text ? strdup(text) : NULL;
 	}
@@ -402,7 +553,7 @@ evaluate_at(const TimestampTz *instant, ShimEvalOp op, Oid func, Oid rettype,
 		MemoryContextSwitchTo(ctx);
 		edata = CopyErrorData();
 		FlushErrorState();
-		if (uncertain(edata->sqlerrcode))
+		if (value_unknown || uncertain(edata->sqlerrcode))
 			result.status = EVAL_UNKNOWN;
 		else
 		{
@@ -416,7 +567,11 @@ evaluate_at(const TimestampTz *instant, ShimEvalOp op, Oid func, Oid rettype,
 	PG_END_TRY();
 	InterruptPending = false;
 	evaluating = false;
-	clock_instant = NULL;
+	clock_allowed = false;
+	if (result.status == EVAL_VALUE && value_unknown)
+		result.status = EVAL_UNKNOWN;
+	if (parts.items.len > 0)
+		result.parts = strdup(parts.items.data);
 	MemoryContextSwitchTo(TopMemoryContext);
 	MemoryContextDelete(ctx);
 	shim_leave();
@@ -428,6 +583,7 @@ shim_eval_free(ShimEvalResult result)
 {
 	free(result.text);
 	free(result.detail);
+	free(result.parts);
 }
 
 static bool
@@ -440,25 +596,37 @@ ShimEvalResult
 shim_eval(int op, Oid func, Oid rettype, int32 typmod, int nargs,
 		  const ShimEvalArg *args, const ShimEvalSession *session)
 {
-	bool		has_clock = op == EVAL_INPUT || rettype == TIMETZOID;
 	ShimEvalResult result;
-	ShimEvalResult again;
 
-	clock_read = false;
-	result = evaluate_at(has_clock ? &instants[0] : NULL, op, func, rettype,
-						 typmod, nargs, args, session);
-	if (!has_clock || !clock_read)
-		return result;
-	again = evaluate_at(&instants[1], op, func, rettype, typmod, nargs, args,
-						session);
-	if (result.status != again.status || !same_text(result.text, again.text))
+	world = &worlds[0];
+	world_read = false;
+	result = evaluate_once(op, func, rettype, typmod, nargs, args, session);
+	for (int i = 1; world_read && i < lengthof(worlds); i++)
 	{
-		shim_eval_free(result);
-		result = (ShimEvalResult) {.status = EVAL_UNKNOWN,
-								   .text = strdup("typedpg: the clock is not available")};
+		ShimEvalResult again;
+		bool		same;
+
+		world = &worlds[i];
+		again = evaluate_once(op, func, rettype, typmod, nargs, args, session);
+		same = result.status == again.status && same_text(result.text, again.text);
+		shim_eval_free(again);
+		if (!same)
+		{
+			shim_eval_free(result);
+			return (ShimEvalResult) {.status = EVAL_UNKNOWN};
+		}
 	}
-	shim_eval_free(again);
 	return result;
+}
+
+/* The comparison function of a built-in type's default btree operator class. */
+Oid
+shim_comparison(Oid type)
+{
+	for (int i = 0; i < typedpg_builtin_norders; i++)
+		if (typedpg_builtin_orders[i].type == type)
+			return typedpg_builtin_orders[i].cmp;
+	return InvalidOid;
 }
 
 /* Whether `prosrc` names a function of fmgr_builtins. */

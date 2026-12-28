@@ -59,7 +59,7 @@ pub enum IntervalStyle {
     Iso8601 = 3,
 }
 
-/// The settings of a session that dates, times and intervals depend on.
+/// The settings of a session that reading and printing values depends on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Session {
     pub date_style: DateStyle,
@@ -68,6 +68,10 @@ pub struct Session {
     /// `TimeZone`, as `SET` takes it. `None`, or a zone whose offset changed
     /// over time: what depends on it is [`Outcome::Unknown`].
     pub timezone: Option<String>,
+    /// `extra_float_digits`.
+    pub float_digits: i32,
+    /// `bytea_output` is `escape`, not `hex`.
+    pub bytea_escape: bool,
 }
 
 impl Default for Session {
@@ -78,6 +82,8 @@ impl Default for Session {
             date_order: DateOrder::Mdy,
             interval_style: IntervalStyle::Postgres,
             timezone: Some("UTC".to_owned()),
+            float_digits: 1,
+            bytea_escape: false,
         }
     }
 }
@@ -89,6 +95,8 @@ struct ShimEvalSession {
     date_order: c_int,
     interval_style: c_int,
     timezone: *const c_char,
+    float_digits: c_int,
+    bytea_escape: bool,
 }
 
 /// `ShimEvalArg` in csrc/pg/eval.c.
@@ -105,6 +113,7 @@ struct ShimEvalResult {
     sqlstate: [c_char; 6],
     text: *mut c_char,
     detail: *mut c_char,
+    parts: *mut c_char,
 }
 
 unsafe extern "C" {
@@ -118,6 +127,7 @@ unsafe extern "C" {
         session: *const ShimEvalSession,
     ) -> ShimEvalResult;
     fn shim_eval_free(result: ShimEvalResult);
+    fn shim_comparison(ty: u32) -> u32;
     fn shim_is_builtin(prosrc: *const c_char) -> bool;
 }
 
@@ -125,6 +135,11 @@ const CALL: c_int = 0;
 const INPUT: c_int = 1;
 const OUTPUT: c_int = 2;
 const INTERNAL: c_int = 3;
+const ARRAY_PARTS: c_int = 4;
+const RANGE_PARTS: c_int = 5;
+const MULTIRANGE_PARTS: c_int = 6;
+const RECORD_PARTS: c_int = 7;
+const REGEX: c_int = 8;
 
 /// Bytes of argument text one evaluation takes.
 const MAX_INPUT: usize = 1024 * 1024;
@@ -166,6 +181,109 @@ pub fn internal(ty: u32, value: &str) -> Option<Vec<i64>> {
     }
 }
 
+/// A container literal, split by its type's input function whatever the type of
+/// its elements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parts {
+    /// Its elements as written, unquoted, in order (`None`: NULL, or a bound a
+    /// range doesn't have).
+    pub items: Vec<Option<String>>,
+    /// The error in its structure, met after the `items`.
+    pub error: Option<EvalError>,
+    shape: Vec<i32>,
+}
+
+impl Parts {
+    /// The lower bound and length of each dimension of an array.
+    pub fn dimensions(&self) -> Vec<(i32, i32)> {
+        let (dimensions, _) = self.shape.as_chunks::<2>();
+        dimensions.iter().map(|&[lower, n]| (lower, n)).collect()
+    }
+
+    /// Whether a range is written `empty`.
+    pub fn is_empty_range(&self) -> bool {
+        self.shape.first() == Some(&1)
+    }
+
+    /// Whether a range includes its lower and its upper bound.
+    pub fn inclusive(&self) -> (bool, bool) {
+        (self.shape.get(1) == Some(&1), self.shape.get(2) == Some(&1))
+    }
+}
+
+/// The array literal `text`, its elements separated by `delimiter`. `None`:
+/// nothing certain.
+pub fn array_parts(delimiter: u8, text: &str) -> Option<Parts> {
+    parts(ARRAY_PARTS, u32::from(delimiter), text)
+}
+
+/// The range literal `text`: its lower and upper bounds.
+pub fn range_parts(text: &str) -> Option<Parts> {
+    parts(RANGE_PARTS, 0, text)
+}
+
+/// The multirange literal `text`: its ranges, but the `empty` ones.
+pub fn multirange_parts(text: &str) -> Option<Parts> {
+    parts(MULTIRANGE_PARTS, 0, text)
+}
+
+/// The literal `text` of a composite type of `columns` columns.
+pub fn record_parts(columns: usize, text: &str) -> Option<Parts> {
+    parts(RECORD_PARTS, u32::try_from(columns).ok()?, text)
+}
+
+fn parts(op: c_int, func: u32, text: &str) -> Option<Parts> {
+    // `text`, which the split ignores the type of.
+    const TEXT: u32 = 25;
+    let session = Session::default();
+    let (outcome, items) = run_parts(&session, op, func, TEXT, -1, &[(TEXT, Some(text))]);
+    let (shape, error) = match outcome {
+        Outcome::Value(shape) => (shape, None),
+        Outcome::Error(e) => (String::new(), Some(e)),
+        Outcome::Null | Outcome::Unknown => return None,
+    };
+    Some(Parts {
+        items: split_items(&items.unwrap_or_default())?,
+        error,
+        shape: shape.split(' ').filter_map(|n| n.parse().ok()).collect(),
+    })
+}
+
+/// `n;` for a NULL, else `<bytes>:<text>;` (csrc/parts.h).
+fn split_items(mut s: &str) -> Option<Vec<Option<String>>> {
+    let mut items = Vec::new();
+    while !s.is_empty() {
+        s = if let Some(rest) = s.strip_prefix("n;") {
+            items.push(None);
+            rest
+        } else {
+            let (len, rest) = s.split_once(':')?;
+            let (item, rest) = rest.split_at_checked(len.parse().ok()?)?;
+            items.push(Some(item.to_owned()));
+            rest.strip_prefix(';')?
+        };
+    }
+    Some(items)
+}
+
+/// The error compiling the regular expression `pattern` under the `REG_*`
+/// flags `flags` raises.
+pub fn regex_error(pattern: &str, flags: u32) -> Option<EvalError> {
+    const TEXT: u32 = 25;
+    let session = Session::default();
+    match run(&session, REGEX, flags, TEXT, -1, &[(TEXT, Some(pattern))]) {
+        Outcome::Error(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// The comparison function of the default btree operator class of the built-in
+/// type `ty`.
+pub fn comparison(ty: u32) -> Option<u32> {
+    // SAFETY: reads a static table.
+    Some(unsafe { shim_comparison(ty) }).filter(|f| *f != 0)
+}
+
 /// Whether `prosrc` names one of the release's built-in functions (what a
 /// `LANGUAGE internal` function may run), imported or not.
 pub fn is_builtin(prosrc: &str) -> bool {
@@ -181,10 +299,22 @@ fn run(
     typmod: i32,
     args: &[(u32, Option<&str>)],
 ) -> Outcome {
+    run_parts(session, op, func, ret, typmod, args).0
+}
+
+/// The outcome, and the parts a literal was split into.
+fn run_parts(
+    session: &Session,
+    op: c_int,
+    func: u32,
+    ret: u32,
+    typmod: i32,
+    args: &[(u32, Option<&str>)],
+) -> (Outcome, Option<String>) {
     // FUNC_MAX_ARGS.
     if args.len() > 100 || args.iter().filter_map(|a| a.1).map(str::len).sum::<usize>() > MAX_INPUT
     {
-        return Outcome::Unknown;
+        return (Outcome::Unknown, None);
     }
     // A NUL byte: no PostgreSQL text holds one.
     let Ok(texts) = args
@@ -192,7 +322,7 @@ fn run(
         .map(|(_, text)| text.map(CString::new).transpose())
         .collect::<Result<Vec<_>, _>>()
     else {
-        return Outcome::Unknown;
+        return (Outcome::Unknown, None);
     };
     let ffi: Vec<ShimEvalArg> = args
         .iter()
@@ -212,6 +342,8 @@ fn run(
         date_order: session.date_order as c_int,
         interval_style: session.interval_style as c_int,
         timezone: timezone.as_ref().map_or(std::ptr::null(), |z| z.as_ptr()),
+        float_digits: session.float_digits,
+        bytea_escape: session.bytea_escape,
     };
     let _guard = crate::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     crate::stack::with_stack(|| {
@@ -240,8 +372,9 @@ fn run(
             }),
             _ => Outcome::Unknown,
         };
+        let parts = string(result.parts).flatten();
         // SAFETY: freed once.
         unsafe { shim_eval_free(result) };
-        outcome
+        (outcome, parts)
     })
 }

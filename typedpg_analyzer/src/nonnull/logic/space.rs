@@ -203,9 +203,7 @@ impl Space {
     fn value(&self, l: &Literal) -> Option<Value> {
         match (self.kind, l.kind) {
             (SpaceKind::Int, LitKind::Integer) => l.text.parse().ok().map(Value::Int),
-            (SpaceKind::Int, LitKind::String) => {
-                crate::literal_input::parse_pg_integer(&l.text).map(Value::Int)
-            }
+            (SpaceKind::Int, LitKind::String) => crate::eval::read_integer(&l.text).map(Value::Int),
             // `i = 2.0` compares as numeric: `i` is 2. (`i < 2.5` says
             // nothing here.)
             (SpaceKind::Int, LitKind::Numeric) => Num::parse(&l.text)?.to_integer().map(Value::Int),

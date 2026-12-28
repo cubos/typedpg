@@ -27,6 +27,7 @@
 
 extern const FormData_pg_type typedpg_builtin_types[];
 extern const int typedpg_builtin_ntypes;
+extern Oid	typedpg_some_role(void);
 extern const FormData_pg_namespace typedpg_builtin_namespaces[];
 extern const int typedpg_builtin_nnamespaces;
 extern const FormData_pg_collation typedpg_builtin_collations[];
@@ -389,7 +390,11 @@ Oid
 GetSysCacheOid(SysCacheIdentifier cacheId, AttrNumber oidcol, Datum k1, Datum k2,
 			   Datum k3, Datum k4)
 {
-	HeapTuple	tup = lookup(cacheId, k1, k2, k3, k4);
+	HeapTuple	tup;
+
+	if (cacheId == AUTHNAME)
+		return typedpg_some_role();
+	tup = lookup(cacheId, k1, k2, k3, k4);
 
 	/* Every catalog this file serves keeps its oid first. */
 	if (tup == NULL || oidcol != 1)

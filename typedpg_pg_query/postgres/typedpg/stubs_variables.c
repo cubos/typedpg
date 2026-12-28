@@ -6,18 +6,23 @@
 #include "utils/guc.h"
 #include "access/xact.h"
 #include "storage/sinval.h"
+#include "storage/lwlock.h"
 #include "access/parallel.h"
 #include "executor/spi.h"
 #include "utils/resowner.h"
 Portal ActivePortal;
 TransactionId CheckXidAlive;
 ResourceOwner CurrentResourceOwner;
+LWLockPadded *MainLWLockArray;
 int MyXactFlags;
 uint64 SPI_processed;
 SPITupleTable *SPI_tuptable;
 uint64 SharedInvalidMessageCounter;
 const TupleTableSlotOps TTSOpsHeapTuple;
+TransamVariablesData *TransamVariables;
 bool bsysscan;
+double cpu_operator_cost;
+bool lo_compat_privileges;
 object_access_hook_type object_access_hook;
 bool syslogger_setup_done;
 bool trace_sort;

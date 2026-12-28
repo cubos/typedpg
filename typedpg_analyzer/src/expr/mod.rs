@@ -880,25 +880,21 @@ pub(crate) fn array_literal_elem_refine(
     elem: PgTypeOid,
     snapshot: &PgCatalog,
 ) -> crate::refine::Refinement {
-    let Some(delim) = crate::literal_input::array_delimiter(elem, snapshot) else {
+    let Some(array) = crate::literal_input::array_parts(content, elem, snapshot) else {
         return crate::refine::Refinement::NONE;
     };
-    let mut parts = Vec::new();
-    let parsed = crate::array_input::parse_array(content, delim, &mut |e| {
-        if let Some(text) = e {
-            parts.push(
-                crate::refine::Refinement::of_string_literal(text).converted(
-                    oid::UNKNOWN,
-                    elem,
-                    snapshot,
-                ),
-            );
-        }
-        Ok(())
-    });
-    if parsed.is_err() {
-        return crate::refine::Refinement::NONE;
-    }
+    let parts: Vec<_> = array
+        .items
+        .iter()
+        .flatten()
+        .map(|text| {
+            crate::refine::Refinement::of_string_literal(text).converted(
+                oid::UNKNOWN,
+                elem,
+                snapshot,
+            )
+        })
+        .collect();
     crate::refine::Refinement::either(&parts).and(&snapshot.domain_refinement(elem))
 }
 

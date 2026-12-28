@@ -37,8 +37,7 @@ pub(crate) mod oid {
     use crate::oid::PgTypeOid;
 
     pub const BOOL: PgTypeOid = PgTypeOid::from_raw(16);
-    /// `"char"`.
-    pub const CHAR: PgTypeOid = PgTypeOid::from_raw(18);
+    pub const BYTEA: PgTypeOid = PgTypeOid::from_raw(17);
     pub const NAME: PgTypeOid = PgTypeOid::from_raw(19);
     pub const INT8: PgTypeOid = PgTypeOid::from_raw(20);
     pub const INT2: PgTypeOid = PgTypeOid::from_raw(21);
@@ -50,8 +49,19 @@ pub(crate) mod oid {
     pub const XID: PgTypeOid = PgTypeOid::from_raw(28);
     pub const CID: PgTypeOid = PgTypeOid::from_raw(29);
     pub const OIDVECTOR: PgTypeOid = PgTypeOid::from_raw(30);
+    pub const POINT: PgTypeOid = PgTypeOid::from_raw(600);
+    pub const LSEG: PgTypeOid = PgTypeOid::from_raw(601);
+    pub const PATH: PgTypeOid = PgTypeOid::from_raw(602);
+    pub const BOX: PgTypeOid = PgTypeOid::from_raw(603);
+    pub const POLYGON: PgTypeOid = PgTypeOid::from_raw(604);
+    pub const LINE: PgTypeOid = PgTypeOid::from_raw(628);
+    pub const CIRCLE: PgTypeOid = PgTypeOid::from_raw(718);
+    pub const MONEY: PgTypeOid = PgTypeOid::from_raw(790);
     pub const INT2ARRAY: PgTypeOid = PgTypeOid::from_raw(1005);
+    pub const TEXTARRAY: PgTypeOid = PgTypeOid::from_raw(1009);
     pub const OIDARRAY: PgTypeOid = PgTypeOid::from_raw(1028);
+    pub const ACLITEM: PgTypeOid = PgTypeOid::from_raw(1033);
+    pub const XML: PgTypeOid = PgTypeOid::from_raw(142);
     pub const FLOAT4: PgTypeOid = PgTypeOid::from_raw(700);
     pub const FLOAT8: PgTypeOid = PgTypeOid::from_raw(701);
     pub const UNKNOWN: PgTypeOid = PgTypeOid::from_raw(705);
@@ -65,6 +75,7 @@ pub(crate) mod oid {
     pub const INTERVAL: PgTypeOid = PgTypeOid::from_raw(1186);
     pub const NUMERIC: PgTypeOid = PgTypeOid::from_raw(1700);
     pub const UUID: PgTypeOid = PgTypeOid::from_raw(2950);
+    pub const PG_LSN: PgTypeOid = PgTypeOid::from_raw(3220);
     pub const JSONB: PgTypeOid = PgTypeOid::from_raw(3802);
     pub const RECORD: PgTypeOid = PgTypeOid::from_raw(2249);
     /// `record[]` (`_record`): an array of anonymous records.
@@ -337,6 +348,10 @@ pub struct PgCatalog {
     /// `IntervalStyle`. `None`: not known here.
     pub(crate) intervalstyle:
         crate::ddl::session::Guc<Option<typedpg_pg_query::eval::IntervalStyle>>,
+    /// `extra_float_digits`. `None`: not known here.
+    pub(crate) float_digits: crate::ddl::session::Guc<Option<i32>>,
+    /// Whether `bytea_output` is `escape`. `None`: not known here.
+    pub(crate) bytea_escape: crate::ddl::session::Guc<Option<bool>>,
     /// The custom (placeholder, `prefix.name`) settings the migrations'
     /// session set, for `current_setting` in a body the analyzer runs.
     pub(crate) custom_settings: crate::ddl::session::CustomSettings,
@@ -1026,6 +1041,8 @@ impl PgCatalog {
             intervalstyle: crate::ddl::session::Guc::new(Some(
                 typedpg_pg_query::eval::IntervalStyle::Postgres,
             )),
+            float_digits: crate::ddl::session::Guc::new(Some(1)),
+            bytea_escape: crate::ddl::session::Guc::new(Some(false)),
             custom_settings: Default::default(),
             planner_settings_changed: false,
             inline_sql_bodies: Shared::default(),
