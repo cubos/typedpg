@@ -977,7 +977,11 @@ impl Cooker<'_> {
         }
         let arg = tc.arg.as_ref()?;
         if let Some((_, text)) = Self::untyped(arg) {
-            return self.literal(target, text);
+            // (A domain's coercion is the cast as written.)
+            return self.literal(target, text).map(|c| match c.kind {
+                Kind::Coerce(t, constant, _) => cast_to(t, *constant),
+                _ => c,
+            });
         }
         if let ast::Node::AArrayExpr(a) = arg {
             let elem = crate::expr::array_element_type(self.interp, target)?;
@@ -2452,6 +2456,7 @@ mod tests {
         db.apply_sql(
             "CREATE FUNCTION pos(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0';
              CREATE DOMAIN dbool AS bool;
+             CREATE DOMAIN short AS varchar(2);
              CREATE TABLE t (a int, b smallint, c varchar(10), d text, f bool, bd dbool);",
         )
         .unwrap();
@@ -2460,6 +2465,14 @@ mod tests {
             ("pos(b)", "pos((b)::integer)"),
             ("c = 'x'", "((c)::text = 'x'::text)"),
             ("bd AND f", "(bd AND f)"),
+            (
+                "d <> 'abc'::short",
+                "(d <> (('abc'::character varying)::short)::text)",
+            ),
+            (
+                "bd = 't'::dbool",
+                "((bd)::boolean = ((true)::dbool)::boolean)",
+            ),
             (
                 "COALESCE(a, b, 0) > 0",
                 "(COALESCE(a, (b)::integer, 0) > 0)",
