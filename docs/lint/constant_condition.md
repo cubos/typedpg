@@ -73,6 +73,8 @@ In a `WHERE` (of `SELECT`, `UPDATE`, `DELETE`), `ON`, `HAVING` or
   evaluated" when none does alone; a `CHECK` that says nothing of the column
   is never named;
 - `x = x` on a column that is never `NULL` (always true);
+- `x BETWEEN 10 AND 1`, whose lower bound is above its upper one (never
+  true): each a constant, compared as `x`'s type compares it;
 - `EXISTS` over a subquery that always returns a row, such as
   `EXISTS (SELECT count(*) FROM users)`.
 
@@ -87,6 +89,10 @@ reported.
 - `x = x` on a nullable column: it filters out the `NULL`s.
 - Columns of a table that has a `NOT VALID` `CHECK` constraint.
 - A column with a nondeterministic collation.
+- `BETWEEN SYMMETRIC`, which takes its bounds in any order; text bounds,
+  whose order is the database's collation's.
+- The whole `WHERE` of an `UPDATE` or `DELETE`, always true: the statement
+  writes every row, which [`unbounded_write`](unbounded_write.md) reports.
 - An enum compared with one of its labels, when the column can hold another.
 - The bare `ON true` of a join, e.g. `LEFT JOIN LATERAL (…) s ON true`.
 - Comparisons with a `NULL` literal ([`null_comparison`](null_comparison.md))
@@ -98,9 +104,7 @@ reported.
 
 - An always-true argument of an `AND` among others.
 - A `HAVING` without `GROUP BY`: removing it would change the result.
-- The `WHERE` of an `UPDATE` or `DELETE`: without it the statement writes
-  every row. The help says to drop it and allow
-  [`unbounded_write`](unbounded_write.md) if that is meant.
+- The `WHERE` of an `UPDATE` or `DELETE`.
 - `ON` and `FILTER` conditions.
 - Never-true conditions, and anything decided by constraints or other
   conditions rather than constants alone.
@@ -134,4 +138,4 @@ text. See [Configuring rules](README.md#configuring-rules).
 - [`redundant_null_check`](redundant_null_check.md): `IS [NOT] NULL` on a
   value never `NULL`.
 - [`unbounded_write`](unbounded_write.md): an `UPDATE` / `DELETE` without
-  `WHERE`.
+  `WHERE`, or whose `WHERE` is always true.

@@ -53,6 +53,9 @@ pub enum ConditionReason {
         known: String,
         source: Option<String>,
     },
+    /// A `BETWEEN` whose lower bound is above its upper one: no value is in
+    /// it.
+    InvertedBounds,
 }
 
 thread_local! {
@@ -325,6 +328,38 @@ pub(crate) fn note_in_list(
                 known,
                 source,
             },
+        })
+    })();
+    crate::pg_catalog::note_condition_fact(expr.location, fact);
+}
+
+/// Record whether no value is in `expr`, a `BETWEEN` of `low` and `high`
+/// (`x BETWEEN 10 AND 1`): `operators` are the built-in `>=` and `<=` it
+/// compares with, and each bound, converted to the type its own compares, is
+/// a constant.
+pub(crate) fn note_between(
+    expr: &ast::AExpr,
+    low: Option<&ast::Node>,
+    high: Option<&ast::Node>,
+    operators: Option<[crate::lookup::ResolvedOperator; 2]>,
+    snapshot: &PgCatalog,
+) {
+    use crate::eval::{Session, compared, executed, literal};
+    if !crate::pg_catalog::collecting_column_ref_bindings() || in_synthetic() || expr.location < 0 {
+        return;
+    }
+    let fact = (|| {
+        let [above, below] = operators?;
+        let bound = |n: Option<&ast::Node>, t: PgTypeOid| {
+            let session = Session::declared(snapshot);
+            let (t, value) = executed(n?, t, None, snapshot, session).value()?;
+            Some(literal(t, Some(&value)))
+        };
+        let low = bound(low, above.right_type_oid)?;
+        let high = bound(high, below.right_type_oid)?;
+        compared(Some(&low), ">", Some(&high), snapshot)?.then_some(ConditionFact {
+            value: false,
+            reason: ConditionReason::InvertedBounds,
         })
     })();
     crate::pg_catalog::note_condition_fact(expr.location, fact);

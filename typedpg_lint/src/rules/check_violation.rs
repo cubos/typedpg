@@ -8,9 +8,7 @@
 //!
 //! The analyzer already rejects an `INSERT` whose row it proves fails; this
 //! rule adds the writes it can't reject, because they may write no row (an
-//! `UPDATE`, an `ON CONFLICT DO UPDATE`), and the columns with a type
-//! modifier (`varchar(20)`, whose value is stored as written when it
-//! fits). Not reported when a BEFORE ROW trigger or a rule may change the
+//! `UPDATE`, an `ON CONFLICT DO UPDATE`). Not reported when a BEFORE ROW trigger or a rule may change the
 //! row, or the target is a view (see
 //! [`typedpg_analyzer::PgCatalog::assignment_violation`]).
 
@@ -216,9 +214,9 @@ mod tests {
                 "-5",
                 Some("orders_qty_check"),
             ),
-            // A varchar(n) column: the analyzer leaves it to the lint.
+            // A varchar(n) column.
             (
-                "INSERT INTO orders (id, status, code) VALUES (1, 'open', 'c')",
+                "UPDATE orders SET code = 'c' WHERE id = 1",
                 "'c'",
                 Some("orders_code_check"),
             ),

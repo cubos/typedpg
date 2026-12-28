@@ -5734,7 +5734,8 @@ mod tests {
         let old = "CREATE TABLE k (id integer PRIMARY KEY, kind text NOT NULL DEFAULT 'a',
                                    nick text);
                    CREATE TABLE u (x integer NOT NULL);";
-        let sql = "INSERT INTO k (id) VALUES ($id)";
+        // (A VALUES row a CHECK surely rejects, the analysis rejects outright.)
+        let sql = "INSERT INTO k (id) SELECT x FROM u";
         assert_eq!(
             only(&check(
                 &[old],
@@ -5761,7 +5762,7 @@ mod tests {
             only(&check(
                 &[checked],
                 &["ALTER TABLE c ALTER COLUMN kind SET DEFAULT 'c';"],
-                &["INSERT INTO c (id) VALUES ($id)"],
+                &["INSERT INTO c (id) SELECT generate_series(1, $n::int)"],
             )),
             "its INSERT into c leaves out column kind, written its new default, which CHECK \
              constraint \"c_kind_check\" now limits it to one of 'a', 'b': writing another value \
@@ -5779,8 +5780,7 @@ mod tests {
             only(&check(
                 &[old],
                 &["ALTER TABLE k ADD CONSTRAINT k_nick CHECK (nick IS NOT NULL) NOT VALID;"],
-                // (A VALUES row the analysis rejects outright.)
-                &["INSERT INTO k (id) SELECT x FROM u"],
+                &[sql],
             )),
             "its INSERT into k leaves out column nick, written its default, which CHECK \
              constraint \"k_nick\" now requires to be non-NULL, with a value that may be NULL: \

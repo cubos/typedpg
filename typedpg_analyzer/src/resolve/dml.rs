@@ -973,6 +973,9 @@ struct InsertTarget {
     /// The INSERT has an ON CONFLICT clause: a conflicting row is not
     /// inserted, so no view's WITH CHECK OPTION checks it.
     on_conflict: bool,
+    /// The columns whose value in the row checked is the one they store,
+    /// converted to their type (see [`stored_row`]).
+    converted: Vec<String>,
 }
 
 impl InsertTarget {
@@ -1119,6 +1122,7 @@ fn resolve_insert_target(
         overriding: Overriding::from_kind(ins.r#override),
         view_identity: view_identity_columns(snapshot, table_oid),
         on_conflict: ins.on_conflict_clause.is_some(),
+        converted: Vec::new(),
     })
 }
 
@@ -1503,6 +1507,10 @@ struct RowViolation {
 }
 
 impl RowViolation {
+    /// A stored generated column's expression failing: once the row is built
+    /// and its triggers ran, before its constraints (ExecInsert's
+    /// ExecComputeStoredGenerated).
+    const GENERATED: (bool, i16) = (true, i16::MIN + 2);
     /// A CHECK constraint's: after every column's NOT NULL
     /// (ExecConstraints).
     const CHECK: (bool, i16) = (true, i16::MAX - 2);
@@ -1589,17 +1597,322 @@ fn row_violation<'a>(
         };
         return row_violation(&base, &base_items, &known, snapshot, statement_target);
     }
+    let (stored, values, failures) = stored_row(tgt, items, known, snapshot);
+    let nodes: Vec<Option<ast::Node>> = values
+        .iter()
+        .map(|v| match v {
+            StoredValue::Is(text) => Some(constant(Some(text))),
+            StoredValue::Null => Some(constant(None)),
+            StoredValue::AsGiven(_) => None,
+        })
+        .collect();
+    let items: Vec<Option<&ast::Node>> = values
+        .iter()
+        .zip(&nodes)
+        .map(|(v, node)| match v {
+            StoredValue::AsGiven(i) => items[*i],
+            _ => node.as_ref(),
+        })
+        .collect();
+    let known = |i: usize| match &values[i] {
+        StoredValue::Is(_) => Known::Value(nodes[i].as_ref()),
+        StoredValue::Null => Known::Null,
+        StoredValue::AsGiven(given) => known(*given),
+    };
+    stored_row_violation(
+        &stored,
+        &items,
+        &known,
+        failures,
+        snapshot,
+        statement_target,
+    )
+}
+
+/// What a column of the row an INSERT stores holds.
+enum StoredValue {
+    /// This value of the column's type, as its output function writes it.
+    Is(String),
+    Null,
+    /// The value given at this position, whatever it is.
+    AsGiven(usize),
+}
+
+/// The row an INSERT of `items` into the table `tgt` stores, as far as the
+/// evaluator tells: each value given converted to its column's type, then the
+/// defaults and the generated columns the row leaves to the table — appended
+/// to the columns `tgt` names. Plus the errors evaluating them surely raises.
+fn stored_row<'a>(
+    tgt: &InsertTarget,
+    items: &[Option<&'a ast::Node>],
+    known: &dyn Fn(usize) -> Known<'a>,
+    snapshot: &PgCatalog,
+) -> (InsertTarget, Vec<StoredValue>, Vec<RowViolation>) {
+    use crate::eval::{Fact, Outcome, Session};
+    let mut row = InsertTarget {
+        oid: tgt.oid,
+        relname: tgt.relname.clone(),
+        nsname: tgt.nsname.clone(),
+        attrs: tgt.attrs.clone(),
+        col_names: Vec::new(),
+        col_indirection: tgt.col_indirection.clone(),
+        overriding: tgt.overriding,
+        view_identity: tgt.view_identity.clone(),
+        on_conflict: tgt.on_conflict,
+        converted: Vec::new(),
+    };
+    row.col_indirection.resize(items.len(), Vec::new());
+    let mut values = Vec::new();
+    let mut failures = Vec::new();
+    // A failure evaluating a value fails the row as it is built.
+    let mut fails = |order: (bool, i16), e: &crate::eval::Failure, at: Option<&ast::Node>| {
+        if super::executes() {
+            failures.push(RowViolation {
+                order,
+                error: e.at(at),
+            });
+        }
+    };
+    let evaluated = |v: &ast::Node, c: &crate::pg_catalog::PgAttribute| {
+        crate::eval::executed(
+            v,
+            snapshot.unwrap_domain(c.atttypid),
+            snapshot.effective_typmod(c.atttypid, c.atttypmod),
+            snapshot,
+            Session::declared(snapshot),
+        )
+    };
+    for (i, item) in items.iter().enumerate() {
+        let column = target_col_at(tgt, i);
+        row.col_names
+            .push(column.map(|c| c.attname.clone()).unwrap_or_default());
+        let plain = tgt.col_indirection.get(i).is_none_or(Vec::is_empty);
+        let outcome = match (column, known(i)) {
+            (Some(c), _) if !plain || tgt.discards(c) => Outcome::Unknown,
+            (Some(c), _) if is_set_to_default(*item) => match default_outcome(c, snapshot) {
+                Outcome::Error(e) => {
+                    fails((false, c.attnum), &e, None);
+                    Outcome::Unknown
+                }
+                // (A NULL one is told from the default itself.)
+                Outcome::Null => Outcome::Unknown,
+                outcome => outcome,
+            },
+            // The elements of an ARRAY are coerced to their domain one by one.
+            (_, Known::Value(Some(ast::Node::AArrayExpr(_)))) => Outcome::Unknown,
+            (Some(c), Known::Value(Some(v))) if stored_as_written(v, c, snapshot).is_some() => {
+                Outcome::Unknown
+            }
+            (Some(c), Known::Value(Some(v))) => match evaluated(v, c) {
+                Outcome::Error(e) => {
+                    fails((false, c.attnum), &e, Some(v));
+                    Outcome::Unknown
+                }
+                outcome => outcome,
+            },
+            _ => Outcome::Unknown,
+        };
+        values.push(match outcome {
+            Outcome::Value(_, text) => {
+                row.converted.push(row.col_names[i].clone());
+                StoredValue::Is(text)
+            }
+            Outcome::Null => StoredValue::Null,
+            Outcome::Error(_) | Outcome::Unknown => StoredValue::AsGiven(i),
+        });
+    }
+    let omitted = |c: &&crate::pg_catalog::PgAttribute, row: &InsertTarget| {
+        c.attnum > 0 && !row.col_names.contains(&c.attname)
+    };
+    for c in &tgt.attrs {
+        if !omitted(&c, &row) {
+            continue;
+        }
+        match default_outcome(c, snapshot) {
+            Outcome::Value(_, text) => {
+                row.col_names.push(c.attname.clone());
+                row.converted.push(c.attname.clone());
+                values.push(StoredValue::Is(text));
+            }
+            Outcome::Error(e) => fails((false, c.attnum), &e, None),
+            // (A NULL one is told from the default itself.)
+            Outcome::Null | Outcome::Unknown => {}
+        }
+    }
+    // The generated columns, over the rest of the row: computed once the
+    // triggers ran, by the expression of the relation the row lands in.
+    let table = snapshot
+        .pg_class
+        .get(&tgt.oid)
+        .is_some_and(|c| c.relkind == crate::pg_catalog::RelKind::Table);
+    let generated: Vec<&crate::pg_catalog::PgAttribute> = tgt
+        .attrs
+        .iter()
+        .filter(|c| table && c.attnum > 0 && c.attgenerated.is_some())
+        .collect();
+    if !generated.is_empty() && !before_row_trigger_rewrites(snapshot, tgt.oid, DmlEvent::Insert) {
+        let mut computed = Vec::new();
+        let fact = |name: &str| {
+            let given = row.col_names.iter().position(|c| c == name);
+            match given.map(|i| (i, &values[i])) {
+                Some((_, StoredValue::Is(text))) => Some(Fact::Value(text.clone())),
+                Some((_, StoredValue::Null)) => Some(Fact::Null),
+                Some((i, StoredValue::AsGiven(at))) if !is_set_to_default(items[*at]) => {
+                    let c = tgt.attrs.iter().find(|c| c.attname == name)?;
+                    if !row.col_indirection.get(i).is_none_or(Vec::is_empty) || tgt.discards(c) {
+                        return None;
+                    }
+                    match known(*at) {
+                        Known::Null => Some(Fact::Null),
+                        Known::Value(v) => stored_as_written(v?, c, snapshot).map(Fact::Value),
+                        Known::Unknown => None,
+                    }
+                }
+                _ => {
+                    let c = tgt.attrs.iter().find(|c| c.attname == name)?;
+                    null_default(c, snapshot).then_some(Fact::Null)
+                }
+            }
+        };
+        for c in generated {
+            let Some(crate::ddl::tables::check_inherit::StoredExpr::Written(e)) =
+                snapshot.attr_default_exprs.get(&(c.attrelid, c.attnum))
+            else {
+                continue;
+            };
+            let Some(e) = (**e).as_ref() else { continue };
+            let facts = |n: &ast::Node| match n {
+                ast::Node::ColumnRef(cr) => {
+                    fact(crate::expr::extract_string_fields(&cr.fields).last()?)
+                }
+                _ => None,
+            };
+            let outcome = crate::eval::over_row(e, &tgt.attrs, snapshot, |e| e.given(&facts));
+            computed.push((
+                c,
+                match outcome.unwrap_or(Outcome::Unknown) {
+                    Outcome::Value(t, text) => evaluated(&crate::eval::literal(t, Some(&text)), c),
+                    outcome => outcome,
+                },
+            ));
+        }
+        for (c, outcome) in computed {
+            let value = match outcome {
+                Outcome::Value(_, text) => StoredValue::Is(text),
+                Outcome::Null => StoredValue::Null,
+                Outcome::Error(e) => {
+                    // A virtual column is computed where it is read.
+                    if c.attgenerated == Some(crate::pg_catalog::AttGenerated::Stored) {
+                        fails(RowViolation::GENERATED, &e, None);
+                    }
+                    continue;
+                }
+                Outcome::Unknown => continue,
+            };
+            row.converted.push(c.attname.clone());
+            // (Set to DEFAULT, or left out.)
+            match row.col_names.iter().position(|name| *name == c.attname) {
+                Some(i) => values[i] = value,
+                None => {
+                    row.col_names.push(c.attname.clone());
+                    values.push(value);
+                }
+            }
+        }
+    }
+    row.col_indirection.resize(values.len(), Vec::new());
+    (row, values, failures)
+}
+
+/// The value column `c` stores for the literal `v`, when that is as it is
+/// written: nothing to evaluate.
+fn stored_as_written(
+    v: &ast::Node,
+    c: &crate::pg_catalog::PgAttribute,
+    snapshot: &PgCatalog,
+) -> Option<String> {
+    use ast::AConstValue;
+    let ast::Node::AConst(constant) = v else {
+        return None;
+    };
+    let base = snapshot.unwrap_domain(c.atttypid);
+    let value = match constant.val.as_ref()? {
+        AConstValue::Integer(i) if base == oid::INT4 => i.ival.to_string(),
+        AConstValue::String(s) if base == oid::TEXT => s.sval.clone(),
+        AConstValue::Boolean(b) if base == oid::BOOL => {
+            if b.boolval { "t" } else { "f" }.to_owned()
+        }
+        _ => return None,
+    };
+    let modified = snapshot.effective_typmod(c.atttypid, c.atttypmod).is_some();
+    (!modified).then_some(value)
+}
+
+/// The constant `value` as written: `'…'`, or NULL.
+fn constant(value: Option<&str>) -> ast::Node {
+    ast::Node::AConst(
+        ast::AConst {
+            val: value.map(|v| ast::AConstValue::String(ast::String { sval: v.to_owned() })),
+            isnull: value.is_none(),
+            location: -1,
+        }
+        .into(),
+    )
+}
+
+/// What the DEFAULT stored for column `c` gives its row: evaluated by the
+/// session the migrations declare, and converted to the column's type (a
+/// domain's checks aside). Unknown for a column that has none of its own, or
+/// whose value a sequence or a generation expression gives.
+fn default_outcome(
+    c: &crate::pg_catalog::PgAttribute,
+    snapshot: &PgCatalog,
+) -> crate::eval::Outcome {
+    use crate::eval::{Outcome, Session};
+    if c.attidentity.is_some() || c.attgenerated.is_some() || !c.atthasdef {
+        return Outcome::Unknown;
+    }
+    let Some(crate::ddl::tables::check_inherit::StoredExpr::Written(e)) =
+        snapshot.attr_default_exprs.get(&(c.attrelid, c.attnum))
+    else {
+        return Outcome::Unknown;
+    };
+    let Some(e) = (**e).as_ref() else {
+        return Outcome::Unknown;
+    };
+    crate::lookup::catalog_first(|| {
+        crate::eval::executed(
+            e,
+            snapshot.unwrap_domain(c.atttypid),
+            snapshot.effective_typmod(c.atttypid, c.atttypmod),
+            snapshot,
+            Session::declared(snapshot),
+        )
+    })
+}
+
+/// [`row_violation`] of the row `items` a table stores, `failures` the
+/// errors evaluating it raises.
+fn stored_row_violation<'a>(
+    tgt: &InsertTarget,
+    items: &[Option<&'a ast::Node>],
+    known: &dyn Fn(usize) -> Known<'a>,
+    failures: Vec<RowViolation>,
+    snapshot: &PgCatalog,
+    statement_target: crate::oid::PgClassOid,
+) -> Option<RowViolation> {
     let (lands_in, unrouted) = row_relation(tgt, items, known, snapshot, statement_target);
     // What a trigger's WHEN reads of NEW: the stored constants.
     let new_value = |name: &str| -> Option<Option<crate::nonnull::Literal>> {
         let c = tgt.attrs.iter().find(|c| c.attname == name)?;
         match row_value(tgt, items, known, snapshot, name)? {
             None => Some(None),
-            Some(v) => known_literal(v, c, snapshot).map(Some),
+            Some(v) => known_literal(v, c, tgt, snapshot).map(Some),
         }
     };
     let new_value: NewValue<'_> = Some(&new_value);
-    let mut violations: Vec<RowViolation> = unrouted.into_iter().collect();
+    let mut violations = failures;
+    violations.extend(unrouted);
     for (i, val) in items.iter().enumerate() {
         let Some(tc) = target_col_at(tgt, i) else {
             continue;
@@ -1748,6 +2061,7 @@ fn through_view<'a>(
         overriding: tgt.overriding,
         view_identity: view_identity_columns(snapshot, base_oid),
         on_conflict: tgt.on_conflict,
+        converted: Vec::new(),
     };
     Some((base, base_items, opaque))
 }
@@ -1920,7 +2234,7 @@ fn check_violation<'a>(
         let c = tgt.attrs.iter().find(|c| c.attname == name)?;
         match row_value(tgt, items, known, snapshot, name)? {
             None => Some(None),
-            Some(v) => known_literal(v, c, snapshot).map(Some),
+            Some(v) => known_literal(v, c, tgt, snapshot).map(Some),
         }
     };
     let no_preds = |_: &str| Vec::<ValPred>::new();
@@ -2019,8 +2333,12 @@ fn check_violation<'a>(
 fn known_literal(
     v: &ast::Node,
     c: &crate::pg_catalog::PgAttribute,
+    tgt: &InsertTarget,
     snapshot: &PgCatalog,
 ) -> Option<crate::nonnull::Literal> {
+    if tgt.converted.contains(&c.attname) {
+        return crate::nonnull::literal(Some(v));
+    }
     if snapshot.effective_typmod(c.atttypid, c.atttypmod).is_some() {
         return None;
     }
@@ -2290,7 +2608,12 @@ fn stored_default(c: &crate::pg_catalog::PgAttribute, snapshot: &PgCatalog) -> O
     else {
         return None;
     };
-    match null_under_casts((**e).as_ref(), snapshot)? {
+    let Some(under_casts) = null_under_casts((**e).as_ref(), snapshot) else {
+        // (`DEFAULT nullif(1, 1)`.)
+        return matches!(default_outcome(c, snapshot), crate::eval::Outcome::Null)
+            .then_some(NullCast::Null);
+    };
+    match under_casts {
         // cookDefault's coerce_to_target_type, to the column's type.
         (NullCast::Null, t) => null_coercion(
             t,

@@ -56,8 +56,7 @@ hold. `NOT VALID` constraints count: they check every new row.
 
 A plain `INSERT … VALUES` that violates a `CHECK` is usually a compile error
 already; the rule covers what can't be one: writes that may touch no row
-(`UPDATE`, `DO UPDATE`), and columns with a type modifier, e.g. `'xy'` into a
-`varchar(4) CHECK (code IN ('ab', 'cd'))` column.
+(`UPDATE`, `DO UPDATE`).
 
 ## Not reported
 

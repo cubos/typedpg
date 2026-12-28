@@ -147,6 +147,8 @@ mod arrays;
 mod collation;
 #[path = "query/conditions.rs"]
 mod conditions;
+#[path = "query/constant_queries.rs"]
+mod constant_queries;
 #[path = "query/full_text_search.rs"]
 mod full_text_search;
 #[path = "query/function_nullability.rs"]

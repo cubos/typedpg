@@ -1,7 +1,7 @@
 # `unbounded_write`
 
-An `UPDATE` or `DELETE` without a `WHERE` clause, or a `MERGE … ON true`
-that writes every matched row.
+An `UPDATE` or `DELETE` without a `WHERE` clause or with one that is always
+true, or a `MERGE … ON true` that writes every matched row.
 
 | Category | Level | Applies to | Fix |
 |---|---|---|---|
@@ -15,6 +15,7 @@ CREATE TABLE posts (id bigint PRIMARY KEY, user_id bigint REFERENCES users);
 
 UPDATE users SET deleted_at = now();
 WITH gone AS (DELETE FROM posts RETURNING id) SELECT count(*) AS n FROM gone;
+DELETE FROM posts WHERE id = id;
 ```
 
 ```
@@ -31,6 +32,13 @@ warning[suspicious/unbounded_write]: DELETE without WHERE removes every row of p
    ·               ─────────────────
    ╰────
   help: add a WHERE clause, or allow it with -- typedpg-lint: allow(unbounded_write)
+
+warning[suspicious/unbounded_write]: `id` is compared with itself and is never NULL here: DELETE with an always-true WHERE removes every row of posts
+   ╭─[queries.sql:6:19]
+ 6 │ DELETE FROM posts WHERE id = id;
+   ·                   ─────────────
+   ╰────
+  help: fix the condition; to write every row on purpose, allow it with -- typedpg-lint: allow(unbounded_write)
 ```
 
 ## Why
@@ -42,8 +50,13 @@ deliberate case visible in review.
 ## Reported when
 
 Any `UPDATE` or `DELETE` without `WHERE`, including one inside a CTE, on a
-table that may hold more than one row. Only the presence of `WHERE` is
-checked, not what it says.
+table that may hold more than one row.
+
+One whose whole `WHERE` is always true, as
+[`constant_condition`](constant_condition.md) proves it: an expression of
+constants (`WHERE true`, `WHERE 1 = 1`), `id = id` on a column that is never
+`NULL`, a comparison a `CHECK` constraint decides. `constant_condition`
+doesn't report it again.
 
 A `MERGE` with the literal `ON true` whose `WHEN MATCHED` clauses
 write every row they get: they end with an `UPDATE` or `DELETE` without an
@@ -56,9 +69,9 @@ the whole table silently; with several, PostgreSQL fails at run time. Its
 
 ## Not reported
 
-- Any `WHERE`, including `WHERE CURRENT OF`, `DELETE … USING … WHERE …`, and
-  conditions that are always true: `WHERE true` is reported by
-  [`constant_condition`](constant_condition.md) instead.
+- Any other `WHERE`, including `WHERE CURRENT OF` and `DELETE … USING …
+  WHERE …`. An always-true argument of an `AND` among others is
+  [`constant_condition`](constant_condition.md)'s.
 - A table that provably holds at most one row, written without `WHERE` by
   design: a primary key or unique key whose every column is `NOT NULL` and
   fixed to one value by a validated `CHECK` (`id boolean PRIMARY KEY CHECK
@@ -91,6 +104,6 @@ the query's text. See [Configuring rules](README.md#configuring-rules).
 
 ## Related
 
-- [`constant_condition`](constant_condition.md): a `WHERE` that is always
-  true.
+- [`constant_condition`](constant_condition.md): any other condition that is
+  always or never true.
 - [`self_assignment`](self_assignment.md): `SET a = a`.

@@ -1,6 +1,7 @@
 //! The `unbounded_write` rule: reports an `UPDATE` or `DELETE` without a
 //! `WHERE` clause, which writes every row of its table — including one
-//! inside a CTE. Only the presence of `WHERE` is read, not what it says.
+//! inside a CTE — or with one that is always true (`WHERE 1 = 1`, `id = id`
+//! on a column never NULL: what `constant_condition` proves of a condition).
 //!
 //! A `MERGE` whose `ON` is the literal `true` matches every row of its
 //! target with each source row: when its `WHEN MATCHED` clauses surely
@@ -20,6 +21,7 @@ use typedpg_analyzer::RelationRef;
 use typedpg_pg_query::NodeRef;
 use typedpg_pg_query::ast::{AConstValue, CmdType, MergeMatchKind, MergeStmt, Node, RangeVar};
 
+use super::constant_condition::{always_true, clause_span};
 use super::{location, only_partitioned, relation_end, table_name};
 use crate::{Ctx, RawFinding};
 
@@ -27,11 +29,19 @@ pub(super) fn findings(ctx: &Ctx<'_>) -> Vec<RawFinding> {
     let mut out = Vec::new();
     for (node, _) in ctx.tree.nodes() {
         match node {
-            NodeRef::UpdateStmt(stmt) if stmt.where_clause.is_none() => {
-                write_finding(ctx, &UPDATE, stmt.relation.as_deref(), &mut out);
+            NodeRef::UpdateStmt(stmt) => {
+                let relation = stmt.relation.as_deref();
+                match stmt.where_clause.as_ref() {
+                    None => write_finding(ctx, &UPDATE, relation, &mut out),
+                    Some(qual) => where_finding(ctx, &UPDATE, relation, qual, &mut out),
+                }
             }
-            NodeRef::DeleteStmt(stmt) if stmt.where_clause.is_none() => {
-                write_finding(ctx, &DELETE, stmt.relation.as_deref(), &mut out);
+            NodeRef::DeleteStmt(stmt) => {
+                let relation = stmt.relation.as_deref();
+                match stmt.where_clause.as_ref() {
+                    None => write_finding(ctx, &DELETE, relation, &mut out),
+                    Some(qual) => where_finding(ctx, &DELETE, relation, qual, &mut out),
+                }
             }
             NodeRef::MergeStmt(stmt) => {
                 if let Some(write) = merge_write(stmt) {
@@ -122,6 +132,62 @@ fn merge_write(merge: &MergeStmt) -> Option<&'static Write> {
     None
 }
 
+/// Whether an unbounded write of `relation` is reported: the table may hold
+/// more than one row, and the statement reaches them.
+pub(super) fn writes_every_row(ctx: &Ctx<'_>, relation: &RangeVar) -> bool {
+    // The table as the analyzer resolved the statement's target (a `WITH`
+    // query of the same name is no table).
+    let singleton = matches!(
+        ctx.view.relation_of(relation),
+        Some(RelationRef::Relation(oid))
+            if typedpg_analyzer::relation_holds_at_most_one_row(ctx.catalog, ctx.view, oid)
+    );
+    !singleton && !only_partitioned(ctx, relation)
+}
+
+/// The finding of `write`, an `UPDATE` or `DELETE` whose `WHERE` is `qual`:
+/// one always true bounds nothing.
+fn where_finding(
+    ctx: &Ctx<'_>,
+    write: &Write,
+    relation: Option<&RangeVar>,
+    qual: &Node,
+    out: &mut Vec<RawFinding>,
+) {
+    let Some(relation) = relation else {
+        return;
+    };
+    let Some(reason) = always_true(ctx, qual) else {
+        return;
+    };
+    if !writes_every_row(ctx, relation) {
+        return;
+    }
+    let Some((_, span)) = clause_span(ctx, qual, "WHERE") else {
+        return;
+    };
+    let why = if reason.is_empty() {
+        String::new()
+    } else {
+        format!("{reason}: ")
+    };
+    out.push(RawFinding {
+        span,
+        message: format!(
+            "{why}{} with an always-true WHERE {} every row of {}",
+            write.keyword,
+            write.verb,
+            table_name(relation)
+        ),
+        help: Some(
+            "fix the condition; to write every row on purpose, allow it with \
+             -- typedpg-lint: allow(unbounded_write)"
+                .to_owned(),
+        ),
+        fix: Vec::new(),
+    });
+}
+
 fn write_finding(
     ctx: &Ctx<'_>,
     write: &Write,
@@ -132,14 +198,7 @@ fn write_finding(
     let Some(relation) = relation else {
         return;
     };
-    // The table as the analyzer resolved the statement's target (a `WITH`
-    // query of the same name is no table).
-    if let Some(RelationRef::Relation(oid)) = ctx.view.relation_of(relation)
-        && typedpg_analyzer::relation_holds_at_most_one_row(ctx.catalog, ctx.view, oid)
-    {
-        return;
-    }
-    if only_partitioned(ctx, relation) {
+    if !writes_every_row(ctx, relation) {
         return;
     }
     let Some(relation_start) = location(relation.location) else {
@@ -225,6 +284,63 @@ mod tests {
             let findings = lint_rule(&db, sql, RULE);
             assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
             assert_eq!(findings[0].message, message, "{sql}");
+        }
+    }
+
+    /// A WHERE that is always true bounds nothing.
+    #[test]
+    fn an_always_true_where_is_none() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE TABLE users (id bigint PRIMARY KEY, name text, views int NOT NULL CHECK (views >= 0));
+             CREATE TABLE settings (id boolean PRIMARY KEY CHECK (id), v text);",
+        )
+        .unwrap();
+        for (sql, span, message) in [
+            (
+                "UPDATE users SET name = 'x' WHERE 1 = 1",
+                "WHERE 1 = 1",
+                "UPDATE with an always-true WHERE changes every row of users",
+            ),
+            (
+                "DELETE FROM users WHERE (length('ab') = 2) RETURNING id",
+                "WHERE (length('ab') = 2)",
+                "DELETE with an always-true WHERE removes every row of users",
+            ),
+            (
+                "DELETE FROM users WHERE id = id",
+                "WHERE id = id",
+                "`id` is compared with itself and is never NULL here: \
+                 DELETE with an always-true WHERE removes every row of users",
+            ),
+            (
+                "UPDATE users SET name = 'x' WHERE true AND views >= 0",
+                "WHERE true AND views >= 0",
+                "`views` is always at least 0 (CHECK constraint \"users_views_check\"): \
+                 UPDATE with an always-true WHERE changes every row of users",
+            ),
+            (
+                "WITH gone AS (DELETE FROM users WHERE true RETURNING id) SELECT count(*) FROM gone",
+                "WHERE true",
+                "DELETE with an always-true WHERE removes every row of users",
+            ),
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+            assert_eq!(&sql[findings[0].span.clone()], span, "{sql}");
+            assert_eq!(findings[0].message, message, "{sql}");
+        }
+        for sql in [
+            "UPDATE users SET name = 'x' WHERE 1 = 2",
+            // Not the rows whose name is NULL.
+            "DELETE FROM users WHERE name = name",
+            "DELETE FROM users WHERE id = $1 AND 1 = 1",
+            "DELETE FROM users WHERE $1",
+            "UPDATE settings SET v = 'x' WHERE true",
+            "-- typedpg-lint: allow(unbounded_write)\nDELETE FROM users WHERE true",
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
         }
     }
 

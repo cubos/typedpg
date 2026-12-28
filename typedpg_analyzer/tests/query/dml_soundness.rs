@@ -50,7 +50,7 @@ fn overriding_user_value_stores_the_sequence_value_not_the_given_one() {
                 &db,
                 &format!(
                     "INSERT INTO {table}(id, a) OVERRIDING USER VALUE \
-                     VALUES (-5, NULLIF(1, 1)) RETURNING id, a"
+                     VALUES (-5, NULLIF(1, (random() * 0)::int + 1)) RETURNING id, a"
                 )
             ),
             [false, true],
@@ -60,7 +60,7 @@ fn overriding_user_value_stores_the_sequence_value_not_the_given_one() {
     assert_eq!(
         nullable(
             &db,
-            "INSERT INTO idt(id, a) OVERRIDING USER VALUE SELECT -5, NULLIF(1, 1) \
+            "INSERT INTO idt(id, a) OVERRIDING USER VALUE SELECT -5, NULLIF(1, (random() * 0)::int + 1) \
              RETURNING id, a"
         ),
         [false, true]
@@ -69,7 +69,7 @@ fn overriding_user_value_stores_the_sequence_value_not_the_given_one() {
         nullable(
             &db,
             "MERGE INTO idt USING src ON false WHEN NOT MATCHED THEN \
-             INSERT (id, a) OVERRIDING USER VALUE VALUES (-5, NULLIF(1, 1)) RETURNING id, a"
+             INSERT (id, a) OVERRIDING USER VALUE VALUES (-5, NULLIF(1, (random() * 0)::int + 1)) RETURNING id, a"
         ),
         [false, true]
     );
@@ -78,14 +78,14 @@ fn overriding_user_value_stores_the_sequence_value_not_the_given_one() {
     assert_eq!(
         nullable(
             &db,
-            "INSERT INTO idt(id, a) VALUES (-5, NULLIF(1, 1)) RETURNING id, a"
+            "INSERT INTO idt(id, a) VALUES (-5, NULLIF(1, (random() * 0)::int + 1)) RETURNING id, a"
         ),
         [false, false]
     );
     assert_eq!(
         nullable(
             &db,
-            "INSERT INTO ida(id, a) OVERRIDING SYSTEM VALUE VALUES (-5, NULLIF(1, 1)) \
+            "INSERT INTO ida(id, a) OVERRIDING SYSTEM VALUE VALUES (-5, NULLIF(1, (random() * 0)::int + 1)) \
              RETURNING id, a"
         ),
         [false, false]
@@ -267,21 +267,24 @@ fn every_view_down_the_chain_supplies_its_defaults() {
     );
     // v1's default fills `a` for a row inserted through v2.
     assert_eq!(
-        nullable(&db, "INSERT INTO v2 VALUES (1, NULLIF(1, 1)) RETURNING b"),
+        nullable(
+            &db,
+            "INSERT INTO v2 VALUES (1, NULLIF(1, (random() * 0)::int + 1)) RETURNING b"
+        ),
         [true]
     );
     assert_eq!(
         nullable(
             &db,
-            "INSERT INTO v1(id, b) VALUES (1, NULLIF(1, 1)) RETURNING b"
+            "INSERT INTO v1(id, b) VALUES (1, NULLIF(1, (random() * 0)::int + 1)) RETURNING b"
         ),
         [true]
     );
     // No default anywhere: `a` is NULL, so the CHECK needs `b`.
     for sql in [
-        "INSERT INTO t(id, b) VALUES (1, NULLIF(1, 1)) RETURNING b",
-        "INSERT INTO w1(id, b) VALUES (1, NULLIF(1, 1)) RETURNING b",
-        "INSERT INTO w2(id, b) VALUES (1, NULLIF(1, 1)) RETURNING b",
+        "INSERT INTO t(id, b) VALUES (1, NULLIF(1, (random() * 0)::int + 1)) RETURNING b",
+        "INSERT INTO w1(id, b) VALUES (1, NULLIF(1, (random() * 0)::int + 1)) RETURNING b",
+        "INSERT INTO w2(id, b) VALUES (1, NULLIF(1, (random() * 0)::int + 1)) RETURNING b",
     ] {
         assert_eq!(nullable(&db, sql), [false], "{sql}");
     }
@@ -298,14 +301,14 @@ fn a_domain_typed_view_column_takes_the_domain_default() {
     assert_eq!(
         nullable(
             &db,
-            "INSERT INTO vdd(id, a) VALUES (2, NULLIF(1, 1)) RETURNING y, a"
+            "INSERT INTO vdd(id, a) VALUES (2, NULLIF(1, (random() * 0)::int + 1)) RETURNING y, a"
         ),
         [true, true]
     );
     assert_eq!(
         nullable(
             &db,
-            "INSERT INTO dd(id, a) VALUES (2, NULLIF(1, 1)) RETURNING y, a"
+            "INSERT INTO dd(id, a) VALUES (2, NULLIF(1, (random() * 0)::int + 1)) RETURNING y, a"
         ),
         [true, false]
     );
@@ -459,20 +462,20 @@ fn a_constant_a_typmod_coercion_changes_is_not_the_stored_value() {
          CREATE TABLE src (id int);",
     );
     for sql in [
-        "INSERT INTO n VALUES (15, NULLIF(1, 1)) RETURNING a",
-        "INSERT INTO nd(a) VALUES (NULLIF(1, 1)) RETURNING a",
-        "INSERT INTO vc VALUES ('ab ', NULLIF(1, 1)) RETURNING a",
+        "INSERT INTO n VALUES (15, NULLIF(1, (random() * 0)::int + 1)) RETURNING a",
+        "INSERT INTO nd(a) VALUES (NULLIF(1, (random() * 0)::int + 1)) RETURNING a",
+        "INSERT INTO vc VALUES ('ab ', NULLIF(1, (random() * 0)::int + 1)) RETURNING a",
         "UPDATE vc SET c = 'ab ' RETURNING a",
         "MERGE INTO vc USING src ON false WHEN NOT MATCHED THEN \
-         INSERT VALUES ('ab ', NULLIF(1, 1)) RETURNING a",
-        "INSERT INTO ts VALUES ('2020-01-01 00:00:00.4', NULLIF(1, 1)) RETURNING a",
+         INSERT VALUES ('ab ', NULLIF(1, (random() * 0)::int + 1)) RETURNING a",
+        "INSERT INTO ts VALUES ('2020-01-01 00:00:00.4', NULLIF(1, (random() * 0)::int + 1)) RETURNING a",
     ] {
         assert_eq!(nullable(&db, sql), [true], "{sql}");
     }
     // A constant the typmod keeps as written.
     for sql in [
-        "INSERT INTO n1 VALUES (15, NULLIF(1, 1)) RETURNING a",
-        "INSERT INTO vc5 VALUES ('ab', NULLIF(1, 1)) RETURNING a",
+        "INSERT INTO n1 VALUES (15, NULLIF(1, (random() * 0)::int + 1)) RETURNING a",
+        "INSERT INTO vc5 VALUES ('ab', NULLIF(1, (random() * 0)::int + 1)) RETURNING a",
         "UPDATE vc5 SET c = 'ab' RETURNING a",
     ] {
         assert_eq!(nullable(&db, sql), [false], "{sql}");

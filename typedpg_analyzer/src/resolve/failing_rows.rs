@@ -97,8 +97,10 @@ fn check_rows(
             .or(r.projection)
             .or(r.fail_after.map(|(_, f)| f))
     }) {
-        Some(f) if f.unsupported => Err(AnalyzeError::FeatureNotSupported(f.message)),
-        Some(f) => Err(AnalyzeError::Invalid(f.message)),
+        Some(f) => Err(match f.raised {
+            Some(error) => error.at(None),
+            None => AnalyzeError::Invalid(f.message),
+        }),
         None => Ok(()),
     }
 }
@@ -172,9 +174,9 @@ struct Failure {
     /// parallel worker: an Append over it is no Parallel Append, and runs
     /// its children in order.
     domain: bool,
-    /// A feature_not_supported error (SQLSTATE 0A000), not one of the
-    /// codes [`AnalyzeError::Invalid`] stands for.
-    unsupported: bool,
+    /// The error itself, where it is none of those
+    /// [`AnalyzeError::Invalid`] stands for.
+    raised: Option<crate::eval::Failure>,
 }
 
 /// The errors reading some of a query's rows surely raises.
@@ -1660,6 +1662,9 @@ impl Level<'_> {
             }
             _ => {}
         }
+        if let Some(f) = self.executed_error(n) {
+            return Some(f);
+        }
         if !self.standalone {
             return None;
         }
@@ -1679,7 +1684,26 @@ impl Level<'_> {
         infer().err().map(|e| Failure {
             message: e.to_string(),
             domain: false,
-            unsupported: false,
+            raised: None,
+        })
+    }
+
+    /// The error only executing `n` raises, over constants: a stable
+    /// function's or conversion's (`'x'::text::date`). What planning raises is
+    /// the query's analysis' to report.
+    fn executed_error(&self, n: Option<&ast::Node>) -> Option<Failure> {
+        use crate::eval::{constant_in, executed_in};
+        let error = executed_in(n, self.snapshot, &|r| self.column(r)).error()?;
+        if constant_in(n, self.snapshot, &|r| self.column(r))
+            .error()
+            .is_some()
+        {
+            return None;
+        }
+        Some(Failure {
+            message: error.message(),
+            domain: false,
+            raised: Some(error),
         })
     }
 
@@ -1898,10 +1922,11 @@ impl Level<'_> {
 
     /// `NULL::d` of a domain `d` rejecting it.
     fn null_cast(&self, tc: &ast::TypeCast) -> Option<Failure> {
-        if !matches!(
-            tc.arg.as_ref(),
-            Some(ast::Node::AConst(c)) if c.isnull
-        ) {
+        let null = match tc.arg.as_ref() {
+            Some(ast::Node::AConst(c)) => c.isnull,
+            arg => self.value(arg) == Some(Value::Null),
+        };
+        if !null {
             return None;
         }
         let target = crate::ddl::util::resolve_type_name(tc.type_name.as_ref()?, self.snapshot)?;
@@ -1909,11 +1934,11 @@ impl Level<'_> {
         Some(Failure {
             message,
             domain: true,
-            unsupported: false,
+            raised: None,
         })
     }
 
-    /// `0::d` — a non-NULL literal cast to a domain `d` one of whose
+    /// `0::d` or `(1 - 1)::d` — a non-NULL constant cast to a domain `d` one of whose
     /// CHECKs is FALSE for it. The planner doesn't fold the CoerceToDomain
     /// (eval_const_expressions keeps it while the domain has constraints),
     /// so it fails when evaluated (ExecEvalConstraintCheck), not when
@@ -1929,7 +1954,8 @@ impl Level<'_> {
         let message = match tc.arg.as_ref()? {
             ast::Node::AArrayExpr(arr) => array_elements_domain_error(arr, target, self.snapshot)?,
             arg if type_name.array_bounds.is_empty() => {
-                let literal = crate::nonnull::literal(Some(arg))?;
+                let literal =
+                    crate::nonnull::literal(Some(arg)).or_else(|| self.converted(arg, target))?;
                 self.snapshot
                     .domain_value_violation_at_execution(target, &literal)?
             }
@@ -1938,7 +1964,31 @@ impl Level<'_> {
         Some(Failure {
             message,
             domain: true,
-            unsupported: false,
+            raised: None,
+        })
+    }
+
+    /// The constant `arg` is, once cast to the base type of the domain
+    /// `target`.
+    fn converted(&self, arg: &ast::Node, target: PgTypeOid) -> Option<crate::nonnull::Literal> {
+        if self.snapshot.effective_typmod(target, None).is_some() {
+            return None;
+        }
+        let Value::Of(t, value) = self.value(Some(arg))? else {
+            return None;
+        };
+        let base = self.snapshot.unwrap_domain(target);
+        let (_, text) = crate::eval::executed(
+            &crate::eval::literal(t, Some(&value)),
+            base,
+            None,
+            self.snapshot,
+            crate::eval::Session::declared(self.snapshot),
+        )
+        .value()?;
+        Some(crate::nonnull::Literal {
+            text,
+            kind: crate::nonnull::LitKind::String,
         })
     }
 
@@ -1978,10 +2028,11 @@ impl Level<'_> {
             return None;
         }
         let p = self.snapshot.pg_proc.get(&f.oid)?;
+        let message = format!("function {} does not allow RESPECT/IGNORE NULLS", p.proname);
         Some(Failure {
-            message: format!("function {} does not allow RESPECT/IGNORE NULLS", p.proname),
+            message: message.clone(),
             domain: false,
-            unsupported: true,
+            raised: Some(crate::eval::Failure::unsupported(message)),
         })
     }
 

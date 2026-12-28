@@ -816,21 +816,23 @@ fn analyze_select_here(
     // Aggregate ownership and parseCheckAggregates — which PG runs after
     // everything above.
     grouping::finish_select_level(sel, &scope, &targets, snapshot)?;
+    // No row, no NULL.
+    if yields_no_row(sel, &null_ctx, snapshot) {
+        for (i, c) in columns.iter_mut().enumerate() {
+            c.nullable &= matches!(
+                targets.get(i),
+                Some(ExpandedTarget::Expr(rt))
+                    if super::type_resolution::annotation_nullability(&rt.name) == Some(true)
+            );
+        }
+    }
     // The planner's: a FULL JOIN no merge or hash join implements.
     check_full_joins(&null_ctx, Some(sel), snapshot)?;
 
-    // Every row comes from one WHERE passed — unless an aggregate query
-    // without GROUP BY (or with an empty grouping set) makes a row of an
-    // empty input.
-    if let Some(facts) = correlated {
-        let rows_from_where = if sel.group_clause.is_empty() {
-            sel.having_clause.is_none() && !grouping::level_info(sel).is_none_or(|l| l.has_aggs)
-        } else {
-            !null_ctx.has_empty_grouping_set
-        };
-        if rows_from_where {
-            crate::nonnull::deposit_correlation(sel, facts);
-        }
+    if let Some(facts) = correlated
+        && rows_from_where(sel, &null_ctx)
+    {
+        crate::nonnull::deposit_correlation(sel, facts);
     }
     if let Some(facts) = own_facts {
         let rows_from_where = sel.group_clause.is_empty()
@@ -887,6 +889,32 @@ fn analyze_select_here(
     set_planned_top(sel, &scope, &mut columns, snapshot);
     set_level_summary(summary);
     Ok((columns, None))
+}
+
+/// Whether `sel` surely yields no row: its HAVING is never TRUE, or its WHERE
+/// where each row comes from one it passed.
+fn yields_no_row(
+    sel: &ast::SelectStmt,
+    null_ctx: &NullabilityContext,
+    snapshot: &PgCatalog,
+) -> bool {
+    let never = |condition: &Option<ast::Node>| {
+        condition.is_some()
+            && crate::eval::truth(condition.as_ref(), snapshot, &|_| None)
+                .is_some_and(|value| value != Some(true))
+    };
+    never(&sel.having_clause) || never(&sel.where_clause) && rows_from_where(sel, null_ctx)
+}
+
+/// Whether every row of `sel` comes from one its WHERE passed: not where an
+/// aggregate query without GROUP BY, or with an empty grouping set, makes a
+/// row of an empty input.
+fn rows_from_where(sel: &ast::SelectStmt, null_ctx: &NullabilityContext) -> bool {
+    if sel.group_clause.is_empty() {
+        sel.having_clause.is_none() && !grouping::level_info(sel).is_none_or(|l| l.has_aggs)
+    } else {
+        !null_ctx.has_empty_grouping_set
+    }
 }
 
 /// See [`super::LevelSummary::removable_scan`]: whether a SubqueryScan

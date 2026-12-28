@@ -934,7 +934,7 @@ fn insert_row_routing_uncertain_is_accepted() {
     db.apply_sql(
         "CREATE TABLE nodef (a int, b text) PARTITION BY LIST (a);
          CREATE TABLE nodef_1 PARTITION OF nodef FOR VALUES IN (1);
-         CREATE TABLE keydef (a int DEFAULT 2, b text) PARTITION BY LIST (a);
+         CREATE TABLE keydef (a int DEFAULT (random() * 10)::int, b text) PARTITION BY LIST (a);
          CREATE TABLE keydef_1 PARTITION OF keydef FOR VALUES IN (1);
          CREATE TABLE hashed (a int) PARTITION BY HASH (a);
          CREATE TABLE hashed_0 PARTITION OF hashed FOR VALUES WITH (MODULUS 2, REMAINDER 0);
@@ -969,7 +969,7 @@ fn insert_row_routing_uncertain_is_accepted() {
         "INSERT INTO dk VALUES (5)",
         // A timestamptz literal reads in the session's time zone.
         "INSERT INTO tz VALUES ('2025-02-01')",
-        // A key left to a non-NULL default.
+        // A key left to a default that is not a constant.
         "INSERT INTO keydef (b) VALUES ('x')",
         // INSERT … SELECT: the rows come from the query.
         "INSERT INTO nodef SELECT 2, 'x' FROM nodef",

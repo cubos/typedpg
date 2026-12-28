@@ -697,27 +697,24 @@ pub(crate) fn infer_case(
     // (the ELSE too): past a condition that may fold, nothing is certainly
     // folded.
     let mut may_be_skipped = false;
-    // The same from literal constants alone: code these certainly drop is
-    // never checked. (A simple CASE compares the test expression, so its
-    // WHENs are no literals.)
+    // The same from constants alone: code these certainly drop is never
+    // checked.
     let mut literal_stopped = false;
     let mut literal_when: Vec<(bool, bool)> = Vec::new();
-    if expr.arg.is_none() {
-        for arg in &expr.args {
-            let Some(ast::Node::CaseWhen(when)) = arg.as_ref() else {
-                continue;
-            };
-            let cond = when
-                .expr
-                .as_ref()
-                .and_then(|c| super::plan_fold::certainly_true(Some(c), snapshot));
-            let cond_dropped = literal_stopped;
-            let result_dropped = literal_stopped || matches!(cond, Some(false));
-            if cond == Some(true) {
-                literal_stopped = true;
-            }
-            literal_when.push((cond_dropped, result_dropped));
+    for arg in &expr.args {
+        let Some(ast::Node::CaseWhen(when)) = arg.as_ref() else {
+            continue;
+        };
+        let cond = when.expr.as_ref().and_then(|c| match &expr.arg {
+            Some(test) => crate::eval::case_equal(Some(test), Some(c), snapshot),
+            None => super::plan_fold::certainly_true(Some(c), snapshot),
+        });
+        let cond_dropped = literal_stopped;
+        let result_dropped = literal_stopped || matches!(cond, Some(false));
+        if cond == Some(true) {
+            literal_stopped = true;
         }
+        literal_when.push((cond_dropped, result_dropped));
     }
     let literal_else_dropped = literal_stopped;
     let mut literal_index = 0;

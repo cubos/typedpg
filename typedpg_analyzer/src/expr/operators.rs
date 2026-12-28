@@ -363,6 +363,19 @@ fn handle_between(
     if let Some(ops) = ops.into_iter().collect::<Option<Vec<_>>>() {
         ctx.note_cooked_between(expr, ops);
     }
+    if kind == Kind::AexprBetween && crate::pg_catalog::collecting_column_ref_bindings() {
+        let value = infer_expr(a.as_ref(), ctx, params, TypeGoal::NONE)?.type_oid;
+        let operator = |op, bound: &Option<ast::Node>, params: &mut ParamCollector| {
+            let bound = infer_expr(bound.as_ref(), ctx, params, TypeGoal::NONE).ok()?;
+            ctx.snapshot
+                .find_operator(op, Some(value), bound.type_oid)
+                .filter(|op| is_builtin_operator(ctx.snapshot, op))
+        };
+        let operators = operator(">=", b, params)
+            .zip(operator("<=", c, params))
+            .map(|(above, below)| [above, below]);
+        crate::condition::note_between(expr, b.as_ref(), c.as_ref(), operators, ctx.snapshot);
+    }
     Ok(Some(ExprType::scalar(oid::BOOL, nullable)))
 }
 

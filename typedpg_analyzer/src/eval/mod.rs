@@ -99,6 +99,15 @@ impl Failure {
         }
     }
 
+    /// A feature PostgreSQL doesn't support, in its words.
+    pub(crate) fn unsupported(message: String) -> Failure {
+        Failure {
+            sqlstate: "0A000".to_owned(),
+            primary: message,
+            detail: None,
+        }
+    }
+
     /// The message and what its detail adds, which says which limit: `numeric
     /// field overflow: a field with precision 4, scale 2 must round to …`.
     pub(crate) fn message(&self) -> String {

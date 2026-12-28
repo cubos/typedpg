@@ -418,6 +418,10 @@ fn is_constant(e: &ast::Node) -> bool {
     match e {
         ast::Node::AConst(_) => true,
         ast::Node::TypeCast(tc) => tc.arg.as_ref().is_some_and(is_constant),
+        // An expression that reads nothing is what the evaluator finds it is.
+        ast::Node::AExpr(_) | ast::Node::FuncCall(_) | ast::Node::CoalesceExpr(_) => {
+            !crate::expr::reads_input(e)
+        }
         _ => false,
     }
 }

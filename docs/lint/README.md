@@ -18,7 +18,7 @@ Rules over the SQL of each query (`sql!` in Rust, `sql` / `.sql` files in TypeSc
 | Rule | Category | Default | Reports |
 |---|---|---|---|
 | [`null_comparison`](null_comparison.md) | correctness | error | A comparison with a `NULL` literal, which is never true. |
-| [`unbounded_write`](unbounded_write.md) | suspicious | warning | An `UPDATE` or `DELETE` without a `WHERE` clause. |
+| [`unbounded_write`](unbounded_write.md) | suspicious | warning | An `UPDATE` or `DELETE` without a `WHERE` clause, or with one that is always true. |
 | [`not_in_nullable`](not_in_nullable.md) | correctness | error | `NOT IN (SELECT …)` that returns no rows because a side may be NULL. |
 | [`redundant_null_check`](redundant_null_check.md) | redundant | info | `IS [NOT] NULL` or `COALESCE` on a value that is never NULL. |
 | [`limit_without_order`](limit_without_order.md) | correctness | error | `LIMIT`, `OFFSET` or `DISTINCT ON` without `ORDER BY`, which picks arbitrary rows. |

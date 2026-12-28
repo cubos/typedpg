@@ -10,7 +10,7 @@
 //! - a fix: the fixed query must return the same rows, row count and table
 //!   contents as the original, or fail with the same SQLSTATE;
 //! - a claim that a value or condition is something wherever it is
-//!   evaluated (`redundant_null_check`, `constant_condition`,
+//!   evaluated (`redundant_null_check`, `constant_condition`, `unbounded_write`'s WHERE,
 //!   `unreachable_case_branch`, `redundant_count_argument`, `null_comparison`): the
 //!   expression is wrapped in a `pg_temp.typedpg_lint_*` assertion that
 //!   raises when the claim is broken;
@@ -386,6 +386,9 @@ fn claims(ctx: &Ctx<'_>, record: &Record) -> Vec<LintProbe> {
             // where this is evaluated, so this condition is never true").
             let value = message.contains("condition is always true");
             condition_assert(ctx, span, value, rule)
+        }
+        Rule::UnboundedWrite if message.contains("always-true WHERE") => {
+            condition_assert(ctx, span, true, rule)
         }
         Rule::RedundantNullCheck => redundant_null_check(ctx, record),
         Rule::UnreachableCaseBranch => unreachable_case_branch(ctx, record),

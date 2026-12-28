@@ -18,13 +18,16 @@
 //!   earlier `AND` argument, an enclosing `WHERE`): `status = 'actve'` when
 //!   `status` is one of `'active'`, `'inactive'`; `n < 0` under `CHECK (n >=
 //!   0)`; `a = 2` after `a = 1 AND`; `x = x` on a column never NULL. See
-//!   [`typedpg_analyzer::QueryView::condition_fact`]. An `EXISTS` whose
+//!   [`typedpg_analyzer::QueryView::condition_fact`]. A `BETWEEN` whose
+//!   lower bound is above its upper one is never true. An `EXISTS` whose
 //!   subquery always returns a row (an aggregate without `GROUP BY`, no
 //!   `FROM`, `VALUES`) is always true. The message says what decides it.
 //!
 //! A `CASE WHEN` condition decided as a whole is
 //! `unreachable_case_branch`'s finding (the branch, or the ones after it,
 //! is never taken); this rule reports the decided parts of one that isn't.
+//! An always-true whole `WHERE` of an `UPDATE` or `DELETE` is
+//! `unbounded_write`'s: the statement writes every row.
 //! Comparisons with a `NULL` literal are `null_comparison`'s, and `IS [NOT]
 //! NULL` tests `redundant_null_check`'s.
 //!
@@ -46,8 +49,8 @@ use std::collections::HashSet;
 use typedpg_analyzer::{ConditionReason, ProKind};
 use typedpg_pg_query::NodeRef;
 use typedpg_pg_query::ast::{
-    AConstValue, AExprKind, BoolExprType, CaseWhen, LimitOption, Node, Node as N, SelectStmt,
-    SetOperation, SubLinkType,
+    AConstValue, AExprKind, BoolExprType, CaseWhen, LimitOption, Node, Node as N, RangeVar,
+    SelectStmt, SetOperation, SubLinkType,
 };
 
 use super::{condition_span, ends_condition, leftmost_start, node_span, operator_name, scan_until};
@@ -66,8 +69,6 @@ enum Clause {
     On,
     /// An aggregate's `FILTER (WHERE …)`.
     Filter,
-    /// A `CASE WHEN` condition.
-    When,
 }
 
 impl Clause {
@@ -76,7 +77,6 @@ impl Clause {
             Clause::Where | Clause::WriteWhere | Clause::Filter => "WHERE",
             Clause::Having { .. } => "HAVING",
             Clause::On => "ON",
-            Clause::When => "WHEN",
         }
     }
 }
@@ -98,20 +98,12 @@ pub(super) fn findings(ctx: &Ctx<'_>) -> Vec<RawFinding> {
                 );
             }
             NodeRef::UpdateStmt(stmt) => {
-                condition(
-                    ctx,
-                    stmt.where_clause.as_ref(),
-                    Clause::WriteWhere,
-                    &mut out,
-                );
+                let qual = stmt.where_clause.as_ref();
+                write_condition(ctx, stmt.relation.as_deref(), qual, &mut out);
             }
             NodeRef::DeleteStmt(stmt) => {
-                condition(
-                    ctx,
-                    stmt.where_clause.as_ref(),
-                    Clause::WriteWhere,
-                    &mut out,
-                );
+                let qual = stmt.where_clause.as_ref();
+                write_condition(ctx, stmt.relation.as_deref(), qual, &mut out);
             }
             NodeRef::JoinExpr(join) => {
                 condition(ctx, join.quals.as_ref(), Clause::On, &mut out);
@@ -128,13 +120,37 @@ pub(super) fn findings(ctx: &Ctx<'_>) -> Vec<RawFinding> {
                     && ctx.view.case_when_reached(when.location) != Some(false)
                     && ctx.view.case_when_passed(when.location) != Some(false)
                 {
-                    semantic(ctx, expr, Clause::When, &HashSet::new(), &mut out);
+                    semantic(ctx, expr, &HashSet::new(), &mut out);
                 }
             }
             _ => {}
         }
     }
     out
+}
+
+/// The `WHERE` of an `UPDATE` or `DELETE` of `relation`. One always true as a
+/// whole is `unbounded_write`'s: the statement writes every row.
+fn write_condition(
+    ctx: &Ctx<'_>,
+    relation: Option<&RangeVar>,
+    qual: Option<&Node>,
+    out: &mut Vec<RawFinding>,
+) {
+    let unbounded = qual.is_some_and(|q| always_true(ctx, q).is_some())
+        && relation.is_some_and(|r| super::unbounded_write::writes_every_row(ctx, r));
+    if !unbounded {
+        condition(ctx, qual, Clause::WriteWhere, out);
+    }
+}
+
+/// Why the condition `qual` is always true, when it is: in words, or `""`
+/// for one the planner folds.
+pub(super) fn always_true(ctx: &Ctx<'_>, qual: &Node) -> Option<String> {
+    match condition_value(ctx, qual)? {
+        (true, reason) => Some(reason.unwrap_or_default()),
+        (false, _) => None,
+    }
 }
 
 /// The `WHEN`s of searched `CASE`s (`CASE WHEN cond …`), not of simple
@@ -182,7 +198,7 @@ fn condition(ctx: &Ctx<'_>, qual: Option<&Node>, clause: Clause, out: &mut Vec<R
                 out.push(finding(span, value, clause, Vec::new()));
             }
         }
-        semantic(ctx, qual, clause, &reported, out);
+        semantic(ctx, qual, &reported, out);
         return;
     }
     let value = constant(qual);
@@ -194,25 +210,13 @@ fn condition(ctx: &Ctx<'_>, qual: Option<&Node>, clause: Clause, out: &mut Vec<R
         return;
     }
     let Some(value) = value else {
-        semantic(ctx, qual, clause, &reported, out);
+        semantic(ctx, qual, &reported, out);
         return;
     };
-    let Some(start) = leftmost_start(qual) else {
+    let Some((keyword, span)) = clause_span(ctx, qual, clause.keyword()) else {
         return;
     };
-    // The clause's keyword, before the condition and any parentheses
-    // around it.
-    let keyword = ctx
-        .tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, token)| token.end <= start)
-        .rfind(|(_, token)| ctx.sql[token.start..token.end].eq_ignore_ascii_case(clause.keyword()));
-    // Scanned from the keyword, so parentheses around the condition are
-    // part of it.
-    let from = keyword.map_or(start, |(_, token)| token.end);
-    let (end, _) = scan_until(ctx, from, ends_condition);
-    let span = keyword.map_or(start, |(_, token)| token.start)..end.max(start + 1);
+    let end = span.end;
     // A parameter only the condition reads (in a branch the folding drops)
     // would leave the statement's parameters.
     let removable = value
@@ -220,18 +224,42 @@ fn condition(ctx: &Ctx<'_>, qual: Option<&Node>, clause: Clause, out: &mut Vec<R
         && match clause {
             Clause::Where => true,
             Clause::Having { grouped } => grouped,
-            Clause::WriteWhere | Clause::On | Clause::Filter | Clause::When => false,
+            Clause::WriteWhere | Clause::On | Clause::Filter => false,
         };
     let fix = match keyword {
         // From the end of the token before the keyword: ` WHERE true` goes,
         // what follows stays.
-        Some((index, _)) if removable && index > 0 => vec![SqlEdit {
+        Some(index) if removable && index > 0 => vec![SqlEdit {
             range: ctx.tokens[index - 1].end..end,
             text: String::new(),
         }],
         _ => Vec::new(),
     };
     out.push(finding(span, value, clause, fix));
+}
+
+/// The span of the clause whose condition is `qual`, from its `keyword` on,
+/// and the token the keyword is (none found: the condition's alone).
+pub(super) fn clause_span(
+    ctx: &Ctx<'_>,
+    qual: &Node,
+    keyword: &str,
+) -> Option<(Option<usize>, std::ops::Range<usize>)> {
+    let start = leftmost_start(qual)?;
+    // The keyword before the condition and any parentheses around it.
+    let index = ctx
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.end <= start)
+        .rfind(|(_, token)| ctx.sql[token.start..token.end].eq_ignore_ascii_case(keyword))
+        .map(|(index, _)| index);
+    // Scanned from the keyword, so parentheses around the condition are
+    // part of it.
+    let (from, scanned) =
+        index.map_or((start, start), |i| (ctx.tokens[i].start, ctx.tokens[i].end));
+    let (end, _) = scan_until(ctx, scanned, ends_condition);
+    Some((index, from..end.max(start + 1)))
 }
 
 /// Whether `node` reads a parameter anywhere.
@@ -245,7 +273,6 @@ fn reads_parameter(node: NodeRef<'_>) -> bool {
 fn semantic(
     ctx: &Ctx<'_>,
     qual: &Node,
-    clause: Clause,
     reported: &HashSet<*const Node>,
     out: &mut Vec<RawFinding>,
 ) {
@@ -269,13 +296,12 @@ fn semantic(
         let Some(span) = condition_span(ctx, node, whole) else {
             continue;
         };
-        let help = match (value, clause) {
-            (true, Clause::WriteWhere) => {
-                "remove it; to write every row on purpose, drop the WHERE and allow it with \
-                 -- typedpg-lint: allow(unbounded_write)"
+        let help = match value {
+            true => "remove it, or fix what it was meant to test",
+            false if matches!(node, N::AExpr(e) if e.kind == AExprKind::AexprBetween) => {
+                "swap the bounds, or write BETWEEN SYMMETRIC, which takes them in any order"
             }
-            (true, _) => "remove it, or fix what it was meant to test",
-            (false, _) => "fix the condition (a mistyped value?), or remove it",
+            false => "fix the condition (a mistyped value?), or remove it",
         };
         out.push(RawFinding {
             span,
@@ -293,13 +319,31 @@ fn semantic(
 /// `node`: always true (`true`) or never true, and why, in words.
 fn leaf_value(ctx: &Ctx<'_>, node: &Node) -> Option<(bool, String)> {
     match node {
-        N::AExpr(expr) if matches!(expr.kind, AExprKind::AexprOp | AExprKind::AexprIn) => {
+        N::AExpr(expr)
+            if matches!(
+                expr.kind,
+                AExprKind::AexprOp | AExprKind::AexprIn | AExprKind::AexprBetween
+            ) =>
+        {
             // A comparison with a NULL literal is `null_comparison`'s.
             if compares_with_null(ctx, node) {
                 return None;
             }
             let fact = ctx.view.condition_fact(expr.location)?;
             let reason = match &fact.reason {
+                ConditionReason::InvertedBounds => {
+                    let Some(N::List(bounds)) = expr.rexpr.as_ref() else {
+                        return None;
+                    };
+                    let [Some(low), Some(high)] = bounds.items.as_slice() else {
+                        return None;
+                    };
+                    format!(
+                        "BETWEEN's lower bound {} is above its upper bound {}",
+                        operand_text(ctx, low)?,
+                        operand_text(ctx, high)?
+                    )
+                }
                 ConditionReason::SelfComparison => {
                     let subject = operand_text(ctx, expr.lexpr.as_ref()?)?;
                     if fact.value {
@@ -570,19 +614,17 @@ fn finding(
 ) -> RawFinding {
     let (message, help) = if value {
         let help = match clause {
-            Clause::WriteWhere => {
-                "remove it; to write every row on purpose, drop the WHERE and allow it with \
-                 -- typedpg-lint: allow(unbounded_write)"
-            }
             Clause::On => "remove it, or use a CROSS JOIN",
-            Clause::Where | Clause::Having { .. } | Clause::Filter | Clause::When => "remove it",
+            Clause::Where | Clause::Having { .. } | Clause::WriteWhere | Clause::Filter => {
+                "remove it"
+            }
         };
         ("condition is always true: it filters nothing", help)
     } else {
         let help = match clause {
             Clause::On => "the join matches no row: check the condition",
             Clause::Having { .. } => "no group passes it: check the condition",
-            Clause::Where | Clause::WriteWhere | Clause::Filter | Clause::When => {
+            Clause::Where | Clause::WriteWhere | Clause::Filter => {
                 "no row passes it: check the condition"
             }
         };
@@ -649,9 +691,9 @@ mod tests {
             "SELECT id FROM users WHERE name = 'x' AND 1 = 1",
             // A HAVING without GROUP BY groups the query.
             "SELECT 1 FROM users HAVING true",
-            // UPDATE / DELETE: without WHERE, unbounded_write reports.
-            "UPDATE users SET name = 'x' WHERE true",
-            "DELETE FROM users WHERE 1 = 1",
+            // An UPDATE's or DELETE's.
+            "UPDATE users SET name = 'x' WHERE id = 1 AND 1 = 1",
+            "DELETE FROM users WHERE 1 = 2",
             // A JOIN's ON.
             "SELECT u.id FROM users u JOIN users v ON 1 = 1",
             // The folded-away branch reads the statement's only parameter.
@@ -661,6 +703,93 @@ mod tests {
             assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
             assert!(findings[0].fix.is_empty(), "{sql}: {findings:?}");
         }
+    }
+
+    /// An UPDATE or DELETE writing every row is `unbounded_write`'s.
+    #[test]
+    fn a_write_whose_where_is_always_true_is_reported_once() {
+        let db = catalog();
+        for sql in [
+            "UPDATE users SET name = 'x' WHERE true",
+            "DELETE FROM users WHERE 1 = 1",
+            "DELETE FROM users WHERE id = id",
+        ] {
+            assert_eq!(lint_rule(&db, sql, RULE).len(), 0, "{sql}");
+            let findings = lint_rule(&db, sql, Rule::UnboundedWrite);
+            assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_between_with_inverted_bounds_is_reported() {
+        let mut db = PgCatalog::new().unwrap();
+        db.apply_sql(
+            "CREATE DOMAIN score AS int;
+             CREATE TABLE t (n int, m numeric, f float8, r float4, d date, s text, c score);",
+        )
+        .unwrap();
+        for (sql, span, message) in [
+            (
+                "SELECT n FROM t WHERE n BETWEEN 10 AND 1",
+                "n BETWEEN 10 AND 1",
+                "BETWEEN's lower bound `10` is above its upper bound `1`, \
+                 so this condition is never true",
+            ),
+            (
+                "SELECT n FROM t WHERE m > 0 AND d BETWEEN '2024-12-31' AND '2024-01-01'",
+                "d BETWEEN '2024-12-31' AND '2024-01-01'",
+                "BETWEEN's lower bound `'2024-12-31'` is above its upper bound `'2024-01-01'`, \
+                 so this condition is never true",
+            ),
+            (
+                "DELETE FROM t WHERE m BETWEEN 5 + 5 AND 9.99",
+                "m BETWEEN 5 + 5 AND 9.99",
+                "BETWEEN's lower bound `5 + 5` is above its upper bound `9.99`, \
+                 so this condition is never true",
+            ),
+            (
+                "SELECT n FROM t WHERE c BETWEEN '10' AND '9' OR n = 1",
+                "c BETWEEN '10' AND '9'",
+                "BETWEEN's lower bound `'10'` is above its upper bound `'9'`, \
+                 so this condition is never true",
+            ),
+            (
+                "SELECT n FROM t WHERE $1 BETWEEN 10 AND 1",
+                "$1 BETWEEN 10 AND 1",
+                "BETWEEN's lower bound `10` is above its upper bound `1`, \
+                 so this condition is never true",
+            ),
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+            assert_eq!(&sql[findings[0].span.clone()], span, "{sql}");
+            assert_eq!(findings[0].message, message, "{sql}");
+            assert_eq!(
+                findings[0].help.as_deref(),
+                Some("swap the bounds, or write BETWEEN SYMMETRIC, which takes them in any order"),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT n FROM t WHERE n BETWEEN 1 AND 10",
+            "SELECT n FROM t WHERE n BETWEEN 1 AND 1",
+            "SELECT n FROM t WHERE n BETWEEN SYMMETRIC 10 AND 1",
+            // TRUE of every value but NULL.
+            "SELECT n FROM t WHERE n NOT BETWEEN 10 AND 1",
+            "SELECT n FROM t WHERE n BETWEEN $1 AND 1",
+            "SELECT n FROM t WHERE n BETWEEN n AND 1",
+            // The same `real` / `double precision`.
+            "SELECT n FROM t WHERE f BETWEEN 1.00000000000000000002 AND 1.00000000000000000001",
+            // In the database's collation, whichever it is.
+            "SELECT n FROM t WHERE s BETWEEN 'b' AND 'A'",
+        ] {
+            let findings = lint_rule(&db, sql, RULE);
+            assert!(findings.is_empty(), "{sql}: {findings:?}");
+        }
+        // A WHEN decided as a whole is unreachable_case_branch's.
+        let sql = "SELECT CASE WHEN n BETWEEN 10 AND 1 THEN 1 ELSE 2 END FROM t";
+        assert_eq!(lint_rule(&db, sql, RULE).len(), 0);
+        assert_eq!(lint_rule(&db, sql, Rule::UnreachableCaseBranch).len(), 1);
     }
 
     #[test]

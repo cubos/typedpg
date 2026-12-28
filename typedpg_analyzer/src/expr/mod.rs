@@ -1903,7 +1903,9 @@ fn infer_expr_unlocated(
                 .and_then(|t| check_folding(node, ctx).map(|()| t))
                 .and_then(|t| check_io_coercion(cast, ctx).map(|()| t)),
         },
-        ast::Node::FuncCall(func) => infer_func_call(func, ctx, params),
+        ast::Node::FuncCall(func) => {
+            infer_func_call(func, ctx, params).and_then(|t| of_constants(node, t, ctx))
+        }
         // `name => value` only occurs as a function-call argument; its type is
         // the value's. The enclosing call resolves the name.
         ast::Node::NamedArgExpr(na) => match &na.arg {
@@ -1923,7 +1925,7 @@ fn infer_expr_unlocated(
             Ok(ExprType::scalar(oid::INT4, false))
         }
         ast::Node::AExpr(expr) => {
-            infer_a_expr(expr, ctx, params).and_then(|t| check_folding(node, ctx).map(|()| t))
+            infer_a_expr(expr, ctx, params).and_then(|t| of_constants(node, t, ctx))
         }
         ast::Node::BoolExpr(expr) => infer_bool_expr(expr, ctx, params),
         ast::Node::NullTest(t) => {
@@ -3059,9 +3061,36 @@ pub(crate) fn capture_plan_time_errors<R>(f: impl FnOnce() -> R) -> (R, Vec<Plan
     (out, errors)
 }
 
-/// The error the planner raises folding the constants of `node` (a cast
-/// or an operator, its operands already checked), under
-/// [`with_plan_time_checks`]: `40000::int2`, `2147483647 + 1`, `1 / 0`
+/// `t`, the type of the operator or call `node`: over constants it is what
+/// they give, an error (see [`check_folding`]) or a value that isn't NULL.
+fn of_constants(
+    node: Option<&ast::Node>,
+    mut t: ExprType,
+    ctx: Ctx<'_>,
+) -> Result<ExprType, AnalyzeError> {
+    check_folding(node, ctx)?;
+    if t.nullable && node.is_some_and(|n| !reads_input(n)) {
+        t.nullable = crate::eval::executed_in(node, ctx.snapshot, &|_| None)
+            .value()
+            .is_none();
+    }
+    Ok(t)
+}
+
+/// Whether `node` reads a column, a parameter or a subquery.
+pub(crate) fn reads_input(node: &ast::Node) -> bool {
+    use typedpg_pg_query::NodeRef;
+    node.nodes().any(|(n, ..)| {
+        matches!(
+            n,
+            NodeRef::ColumnRef(_) | NodeRef::ParamRef(_) | NodeRef::SubLink(_)
+        )
+    })
+}
+
+/// The error the planner raises folding the constants of `node` (a cast, an
+/// operator or a call, its operands already checked), under
+/// [`with_plan_time_checks`]: `40000::int2`, `1 / 0`, `sqrt(-1::numeric)`
 /// fail every execution (see [`crate::eval`]).
 fn check_folding(node: Option<&ast::Node>, ctx: Ctx<'_>) -> Result<(), AnalyzeError> {
     if plan_time_checks()
