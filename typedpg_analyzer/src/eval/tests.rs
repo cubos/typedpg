@@ -423,6 +423,7 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
     };
     const NOON: &str = "'2024-02-03 12:00+00'::timestamptz::text";
     const LOCAL: &str = "'2024-02-03 12:00'::timestamptz = '2024-02-03 15:00+00'";
+    const LOCAL_TIME: &str = "'12:00'::timetz::text";
     // `initdb` writes DateStyle and TimeZone after the machine's locale and
     // zone: only what is the same under all of them is certain.
     check(
@@ -438,6 +439,8 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             ("interval '1 day ago'::text", "-1 days"),
             (NOON, "unknown"),
             (LOCAL, "unknown"),
+            (LOCAL_TIME, "unknown"),
+            ("'12:00-03'::timetz::text", "12:00:00-03"),
             (
                 "'2024-02-03 12:00+00'::timestamptz = '2024-02-03 15:00+03'",
                 "true",
@@ -458,6 +461,7 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             ("interval '1 day ago'::text", "-1 0:00:00"),
             (NOON, "03/02/2024 09:00:00 -03"),
             (LOCAL, "true"),
+            (LOCAL_TIME, "12:00:00-03"),
         ],
     );
     // The migrations' own session isn't the application's.
@@ -486,6 +490,7 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
         &[
             (NOON, "unknown"),
             (LOCAL, "unknown"),
+            (LOCAL_TIME, "unknown"),
             ("'2024-02-03'::date = '2024-2-3'", "true"),
         ],
     );
@@ -526,4 +531,14 @@ fn migrations_are_not_sure_of_the_settings_they_declared() {
     let set = format!("{declared} SET datestyle = 'ISO, DMY';");
     assert!(bounds(&set, mdy.0, mdy.1));
     assert!(!bounds(&set, dmy.0, dmy.1));
+    // Set in part, the rest is what the session started with.
+    for set in [
+        "SET datestyle = 'SQL';",
+        "SET datestyle = 'DEFAULT';",
+        "SELECT set_config('datestyle', 'SQL', false);",
+    ] {
+        let set = format!("{declared} {set}");
+        assert!(bounds(&set, mdy.0, mdy.1), "{set}");
+        assert!(bounds(&set, dmy.0, dmy.1), "{set}");
+    }
 }

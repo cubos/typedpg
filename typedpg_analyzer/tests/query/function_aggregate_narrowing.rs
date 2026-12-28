@@ -370,6 +370,8 @@ fn having_false_over_no_rows_proves_rows() {
         "max(a) IS NULL",
         "count(*) > 0 OR true",
         "rank(1) WITHIN GROUP (ORDER BY a) > 0",
+        // Its offset is the server's TimeZone.
+        "count(*) > 0 OR '12:00'::timetz::text <> '12:00:00+00'",
     ] {
         assert_nullable(
             &db,

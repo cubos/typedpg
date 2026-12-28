@@ -1180,7 +1180,12 @@ impl TimeSetting {
             let (current, default) = if new {
                 (None, None)
             } else {
-                (interp.datestyle.get(), Some(DEFAULT_DATESTYLE))
+                // What an earlier migration declared for new sessions may
+                // be what this one started with, and resets to.
+                (
+                    interp.datestyle.certain().copied().flatten(),
+                    interp.datestyle.reset_value().copied().flatten(),
+                )
             };
             TimeSetting::DateStyle(value.map(|v| parse_datestyle(v?, current, default)))
         } else {
@@ -1351,6 +1356,17 @@ impl<T: Clone + PartialEq> Guc<T> {
                 .all(|v| *v == self.default)
                 .then_some(&self.default)
         })
+    }
+
+    /// What `RESET` gives the migrations' session, if certain (see
+    /// [`Guc::certain`]).
+    pub(crate) fn reset_value(&self) -> Option<&T> {
+        [&self.database, &self.all_roles]
+            .into_iter()
+            .flatten()
+            .chain(self.roles.values())
+            .all(|v| *v == self.default)
+            .then_some(&self.default)
     }
 
     /// The value declared for an application's session; `None` too when a

@@ -1000,6 +1000,8 @@ impl<'a> Folder<'a> {
                 {
                     None
                 }
+                // (A literal no setting-free reading was found for.)
+                Some(v) if !allowed::readable(source, v) => None,
                 Some(v) => match super::output(&self.session, source, v) {
                     Some(text) => self.settle(t, self.session.input(t, None, &text))?,
                     None => None,
