@@ -1478,6 +1478,8 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
             WHERE coalesce(b, '\\x61'::bytea)::text <> '\\x61';
         CREATE VIEW a_day AS SELECT at FROM printed
             WHERE coalesce(at, '2024-01-01 00:00+00')::date <> '2024-01-01';
+        CREATE VIEW a_zoneless AS SELECT at FROM printed
+            WHERE coalesce(at, '2024-01-01 00:00') <> '2024-01-01 00:00+00';
         CREATE VIEW a_date AS SELECT day FROM printed
             WHERE coalesce(day, '2024-02-20')::text <> '2024-02-20';
         CREATE VIEW a_case AS
@@ -1510,6 +1512,7 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
         "SELECT f FROM a_float",
         "SELECT b FROM a_bytea",
         "SELECT at FROM a_day",
+        "SELECT at FROM a_zoneless",
         "SELECT day FROM a_date",
         "SELECT x FROM a_case",
         "SELECT i FROM kept",

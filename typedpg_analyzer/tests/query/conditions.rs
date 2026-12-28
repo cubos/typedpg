@@ -231,6 +231,13 @@ fn a_views_literal_is_read_in_the_servers_zone() {
              WHERE coalesce(at, '2024-01-01 00:00') <> '2024-01-01 00:00+00';";
     for (set, nullable) in [("", true), ("SET TimeZone = 'UTC';", false)] {
         let mut db = PgCatalog::new().unwrap();
+        if nullable {
+            // The mirror's server is one of a known zone, under which it has
+            // read the literal it prints: its query proves more than what is
+            // known of every server. `eval_oracle.rs` runs such views on
+            // servers of other zones.
+            db.skip_pg_sanity();
+        }
         db.apply_sql(&format!("{set} {view}")).unwrap();
         let query = db.analyze("SELECT at FROM v").unwrap();
         assert_eq!(query.columns[0].nullable, nullable, "{set}");
