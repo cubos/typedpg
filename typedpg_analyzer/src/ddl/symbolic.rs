@@ -403,10 +403,21 @@ impl Reads<'_> {
                     }
                     None => None,
                 },
-                Node::FuncCall(call) => match self.call(call) {
-                    Some(value) => Some(value),
-                    None => return,
-                },
+                Node::FuncCall(call) => {
+                    // An aggregate, a window function or one that returns a
+                    // set isn't simple either (exec_simple_check_plan).
+                    let interp = self.scope.interp();
+                    if call.over.is_some()
+                        || crate::resolve::walk::is_aggregate_call(call, interp)
+                        || crate::resolve::walk::is_srf_call(call, interp)
+                    {
+                        self.simple = false;
+                    }
+                    match self.call(call) {
+                        Some(value) => Some(value),
+                        None => return,
+                    }
+                }
                 _ => return,
             };
             match read.and_then(|r| self.value(&r)) {

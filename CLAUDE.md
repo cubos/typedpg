@@ -213,9 +213,10 @@ literal's value): ask it. What must hold:
   (a column being NULL, each value it may hold). `tests/query/conditions.rs`
   holds the same conditions evaluated in each place.
 - **A PL/pgSQL expression goes through `eval::plpgsql`**, each variable a
-  parameter with the values it may hold. PostgreSQL plans one without a
-  sub-select once for any values: a constant part that fails raises whatever
-  they are (`v > 0 AND 1/0 = 1`). With a sub-select that isn't certain.
+  parameter with the values it may hold. PostgreSQL plans a simple one once
+  for any values: a constant part that fails raises whatever they are (`v > 0
+  AND 1/0 = 1`). With a sub-select, an aggregate or a window function that
+  isn't certain.
 - **A value travels as text every setting reads the same** (an ISO date, an
   instant in UTC, an ISO 8601 interval, a float's shortest digits). Only a
   literal being read and a text being written go through the session's

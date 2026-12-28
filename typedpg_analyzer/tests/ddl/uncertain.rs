@@ -2646,7 +2646,7 @@ fn a_constant_part_of_an_expression_fails_whatever_the_variables_are() {
 }
 
 #[test]
-fn an_expression_with_a_sub_select_fails_only_where_it_is_evaluated() {
+fn an_expression_that_is_not_simple_fails_only_where_it_is_evaluated() {
     // It isn't simple (exec_simple_check_plan): the plan cache plans it for the
     // variables' values.
     for (name, body) in [
@@ -2662,6 +2662,15 @@ fn an_expression_with_a_sub_select_fails_only_where_it_is_evaluated() {
             "sub_exists",
             "IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'sub_nobody')
                 OR (v > 0 AND 1 / 0 = 1) THEN NULL; END IF;",
+        ),
+        // Nor is one with an aggregate or a window function.
+        (
+            "aggregate_if",
+            "IF v > 0 AND 1 / 0 = 1 AND count(*) > 0 THEN NULL; END IF;",
+        ),
+        (
+            "window_if",
+            "IF v > 0 AND 1 / 0 = 1 AND row_number() OVER () > 0 THEN NULL; END IF;",
         ),
     ] {
         let sql =
