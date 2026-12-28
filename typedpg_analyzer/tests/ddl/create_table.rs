@@ -3406,3 +3406,73 @@ fn interval_bounds_are_read_under_their_fields() {
         "empty range bound specified for partition \"t1\"",
     );
 }
+
+/// What a migration runs is planned in its own session, whose settings are
+/// known; a materialized view's query, filled there, is filled again elsewhere.
+#[test]
+fn what_a_migration_runs_knows_its_own_settings() {
+    const THIRD: &str = "(1.0::float8 / 3)::text";
+    const BYTES: &str = r"('\x61'::bytea)::text";
+    let not_an_integer = r#"invalid input syntax for type integer: "0.33333"#;
+    let zero = format!(r"1 / (CASE WHEN {BYTES} = '\x61' THEN 0 ELSE 1 END)");
+    for (sql, message) in [
+        (
+            format!("CREATE TABLE made AS SELECT {zero} AS x"),
+            "division by zero",
+        ),
+        (
+            format!("CREATE MATERIALIZED VIEW made AS SELECT {zero} AS x"),
+            "division by zero",
+        ),
+        (
+            format!("INSERT INTO t VALUES ({THIRD}::int)"),
+            not_an_integer,
+        ),
+        (format!("UPDATE t SET v = {THIRD}::int"), not_an_integer),
+        (
+            format!("ALTER TABLE t ADD COLUMN w int DEFAULT ({THIRD}::int)"),
+            not_an_integer,
+        ),
+        (
+            format!("CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({THIRD}::int)"),
+            not_an_integer,
+        ),
+        (
+            format!("INSERT INTO short VALUES ({THIRD})"),
+            "value too long for type character varying(3)",
+        ),
+        (
+            format!(
+                "CREATE TABLE q1 PARTITION OF q FOR VALUES IN ({THIRD});
+                 CREATE TABLE q2 PARTITION OF q
+                     FOR VALUES IN ('0.3333333333333333', '0.333333333333333')"
+            ),
+            r#"partition "q2" would overlap partition "q1""#,
+        ),
+    ] {
+        for set in ["", "SET extra_float_digits = 0;"] {
+            let schema = format!(
+                "{set} CREATE TABLE t (v int); INSERT INTO t VALUES (1);
+                 CREATE TABLE short (v varchar(3));
+                 CREATE TABLE p (a int) PARTITION BY LIST (a);
+                 CREATE TABLE q (a text) PARTITION BY LIST (a);"
+            );
+            let err = try_apply(&[("0001.sql", &schema), ("0002.sql", &sql)])
+                .expect_err(&sql)
+                .to_string();
+            assert!(err.contains(message), "{set} {sql}\n  got: {err}");
+        }
+    }
+    // The planner of whoever reads or refreshes them decides.
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(&format!(
+        "CREATE VIEW v AS SELECT CASE WHEN {THIRD} = '0.3333333333333333' THEN 1 END AS x;
+         CREATE MATERIALIZED VIEW m AS
+             SELECT CASE WHEN {THIRD} = '0.3333333333333333' THEN 1 END AS x;"
+    ))
+    .unwrap();
+    for relation in ["v", "m"] {
+        let query = db.analyze(&format!("SELECT x FROM {relation}")).unwrap();
+        assert!(query.columns[0].nullable, "{relation}");
+    }
+}

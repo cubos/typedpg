@@ -401,6 +401,18 @@ fn create_relation_as(
         })?,
         None => ResolvedView::default(),
     };
+    // A REFRESH fills it again, in a session of its own.
+    if kind == RelKind::MaterializedView
+        && !into.skip_data
+        && let Some(query) = query
+        && resolved.columns.iter().any(|c| c.not_null)
+    {
+        let refreshed =
+            crate::resolve::without_execution(|| resolve_view_now(interp, query, &aliases, false))?;
+        for (column, refreshed) in resolved.columns.iter_mut().zip(&refreshed.columns) {
+            column.not_null &= refreshed.not_null;
+        }
+    }
     // transformCreateTableAsStmt: a materialized view outlives the session
     // and is refreshed from its query.
     if kind == RelKind::MaterializedView {

@@ -1484,6 +1484,8 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
             WHERE coalesce(day, '2024-02-20')::text <> '2024-02-20';
         CREATE VIEW a_case AS
             SELECT CASE WHEN interval '1 day'::text = '1 day' THEN 1 END AS x;
+        CREATE MATERIALIZED VIEW kept_float AS
+            SELECT CASE WHEN (1.0::float8 / 3)::text = '0.3333333333333333' THEN 1 END AS x;
         CREATE VIEW having_float AS SELECT max(f) AS m FROM printed
             HAVING coalesce(max(f), 1.0::float8 / 3)::text <> '0.3333333333333333';
         CREATE VIEW having_interval AS SELECT max(i) AS m FROM printed
@@ -1538,6 +1540,7 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
         "SELECT day FROM a_date",
         "SELECT x FROM a_case",
         "SELECT i FROM kept",
+        "SELECT * FROM kept_float",
         "SELECT * FROM having_float",
         "SELECT * FROM having_interval",
         "SELECT * FROM having_bytea",
@@ -1573,7 +1576,9 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
                 let _ = client.batch_execute(row);
             }
             client
-                .batch_execute("REFRESH MATERIALIZED VIEW kept")
+                .batch_execute(
+                    "REFRESH MATERIALIZED VIEW kept; REFRESH MATERIALIZED VIEW kept_float",
+                )
                 .expect("refreshed");
             for (query, null) in QUERIES.iter().zip(&mut null_somewhere) {
                 let messages = client.simple_query(query).expect(query);
