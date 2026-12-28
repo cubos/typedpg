@@ -540,7 +540,12 @@ impl Cooker<'_> {
         target: PgTypeOid,
         typmod: Option<i32>,
     ) -> Cooked {
-        let c = self.arg(node, Some(target));
+        let c = match Self::untyped(node) {
+            Some((_, text)) if typmod.is_some() && target == oid::INTERVAL => self
+                .literal_under(target, typmod, text)
+                .unwrap_or_else(|| self.raw(node)),
+            _ => self.arg(node, Some(target)),
+        };
         // (A domain's own type modifier is part of the coercion to it.)
         match typmod.filter(|_| self.interp.unwrap_domain(target) == target) {
             Some(typmod) if c.ty.is_some_and(|t| t.typmod != Some(typmod)) => Cooked {
@@ -651,7 +656,33 @@ impl Cooker<'_> {
     /// value). A domain's constant is its base type's, coerced to the
     /// domain (coerce_type → coerce_to_domain).
     fn literal(&self, t: PgTypeOid, text: Option<&str>) -> Option<Cooked> {
+        self.literal_under(t, None, text)
+    }
+
+    /// [`Self::literal`], read under the type modifier it is coerced to:
+    /// `interval_in` reads a number without a unit as the modifier's last
+    /// field (`interval '1' year` is a year), which the length coercion of
+    /// the value read without it can't give back (coerce_type hands
+    /// `interval` its modifier, or its domain's, for that; an array of them
+    /// gets none).
+    fn literal_under(
+        &self,
+        t: PgTypeOid,
+        typmod: Option<i32>,
+        text: Option<&str>,
+    ) -> Option<Cooked> {
         let base = self.interp.unwrap_domain(t);
+        let typmod = typmod.or_else(|| self.interp.effective_typmod(t, None));
+        let read;
+        let text = match (text, typmod) {
+            (Some(s), Some(_)) if base == oid::INTERVAL => {
+                read = crate::eval::input(&self.session, base, typmod, s)
+                    .value()?
+                    .1;
+                Some(read.as_str())
+            }
+            _ => text,
+        };
         let value = match text {
             None => None,
             Some(s)
@@ -1105,7 +1136,7 @@ impl Cooker<'_> {
         let typmod = crate::typmod::encode(self.interp, target, tn).ok()??;
         let arg = tc.arg.as_ref()?;
         let base = match Self::untyped(arg) {
-            Some((_, text)) => self.literal(target, text)?,
+            Some((_, text)) => self.literal_under(target, Some(typmod), text)?,
             None => {
                 let c = self.cook(arg);
                 let t = c.ty?;

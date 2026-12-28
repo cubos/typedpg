@@ -3354,3 +3354,55 @@ fn date_and_interval_bounds_are_read_as_the_server_reads_them() {
         bound_rejected(setup, &bound(b), message);
     }
 }
+
+/// interval_in reads a number without a unit as the last field of the
+/// literal's type modifier — the cast's, the column's or the domain's.
+#[test]
+fn interval_bounds_are_read_under_their_fields() {
+    let list = |columns: &str, first: &str| {
+        format!(
+            "CREATE DOMAIN years AS interval year;
+             CREATE TABLE p ({columns}) PARTITION BY LIST (i);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({first});"
+        )
+    };
+    let second = |b: &str| format!("CREATE TABLE p2 PARTITION OF p FOR VALUES IN ({b});");
+    let overlap = "partition \"p2\" would overlap partition \"p1\"";
+    let (year, minutes) = ("interval '1' year", "interval '1:02' minute to second");
+    for (columns, first, other, same) in [
+        ("i interval", year, "interval '0'", "interval '1 year'"),
+        (
+            "i interval",
+            minutes,
+            "interval '1 hour 2 minutes'",
+            "interval '1 minute 2 seconds'",
+        ),
+        (
+            "i interval",
+            "interval '1' year to month",
+            "'1 year'",
+            "'1 mon'",
+        ),
+        ("i interval year", "'1'", "'0'", "'1 year'"),
+        ("i years", "'1'", "'0'", "'1 year'"),
+        ("i interval", "'1'::years", "'0'", "'1 year'"),
+    ] {
+        bound_accepted(&list(columns, first), &second(other));
+        bound_rejected(&list(columns, first), &second(same), overlap);
+    }
+    let range = "CREATE TABLE t (i interval) PARTITION BY RANGE (i);";
+    let bound = |b: &str| format!("CREATE TABLE t1 PARTITION OF t FOR VALUES {b};");
+    bound_accepted(
+        range,
+        &bound("FROM (interval '1' year) TO (interval '2' year)"),
+    );
+    bound_accepted(
+        range,
+        &bound("FROM (interval '1' month) TO (interval '2' year)"),
+    );
+    bound_rejected(
+        range,
+        &bound("FROM (interval '2' year) TO (interval '1' year)"),
+        "empty range bound specified for partition \"t1\"",
+    );
+}

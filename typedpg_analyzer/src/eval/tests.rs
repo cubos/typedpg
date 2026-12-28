@@ -450,6 +450,7 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             (NAMED, "unknown"),
             (NAMED_TIME, "unknown"),
             (TRUNCATED, "unknown"),
+            ("('12:00+00'::timetz AT LOCAL)::text", "unknown"),
             (
                 "('2024-02-03 12:00+00'::timestamptz AT TIME ZONE '+0530')::text",
                 "unknown",
@@ -478,6 +479,7 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             (LOCAL_TIME, "12:00:00-03"),
             (NAMED, "true"),
             (NAMED_TIME, "09:00:00-03"),
+            ("('12:00+00'::timetz AT LOCAL)::text", "09:00:00-03"),
         ],
     );
     check(

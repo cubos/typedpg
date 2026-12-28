@@ -11,6 +11,7 @@
 #define pg_interpret_timezone_abbrev known_interpret_timezone_abbrev
 #define pg_timezone_abbrev_is_known known_timezone_abbrev_is_known
 #define pg_get_timezone_offset known_get_timezone_offset
+#define pg_get_timezone_name known_get_timezone_name
 
 #include "../../postgres/src/timezone/localtime.c"
 
@@ -19,6 +20,7 @@
 #undef pg_interpret_timezone_abbrev
 #undef pg_timezone_abbrev_is_known
 #undef pg_get_timezone_offset
+#undef pg_get_timezone_name
 
 #include "timezone.h"
 
@@ -71,4 +73,13 @@ pg_get_timezone_offset(const pg_tz *tz, long int *gmtoff)
 		return false;
 	tz = typedpg_need_offsets(tz);
 	return known_get_timezone_offset(tz, gmtoff);
+}
+
+const char *
+pg_get_timezone_name(pg_tz *tz)
+{
+	/* The zone nothing declares has a name, which isn't known here. */
+	if (typedpg_is_unknown_zone(tz))
+		typedpg_unavailable("the time zone database");
+	return known_get_timezone_name(tz);
 }

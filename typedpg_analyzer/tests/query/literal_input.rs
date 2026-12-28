@@ -1583,6 +1583,47 @@ fn interval_cast_literal_uses_the_written_field_restriction() {
         .unwrap();
 }
 
+/// The value read under the restriction decides what a comparison gives, and
+/// so what is NULL.
+#[test]
+fn interval_literals_are_compared_as_read_under_their_fields() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE DOMAIN years AS interval year;
+         CREATE TABLE t (a int);",
+    )
+    .unwrap();
+    for (sql, nullable) in [
+        (
+            "SELECT CASE WHEN interval '1' year = interval '0' THEN 1 END AS x",
+            true,
+        ),
+        (
+            "SELECT CASE WHEN interval '1:02' minute to second = interval '1 hour 2 minutes' \
+             THEN 1 END AS x",
+            true,
+        ),
+        (
+            "SELECT max(a) AS m FROM t HAVING count(*) > 0 OR interval '1' year <> interval '0'",
+            true,
+        ),
+        (
+            "SELECT CASE WHEN interval '1' year = interval '12 months' THEN 1 END AS x",
+            false,
+        ),
+        (
+            "SELECT CASE WHEN '1'::years = interval '1 year' THEN 1 END AS x",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            db.analyze(sql).unwrap().columns[0].nullable,
+            nullable,
+            "{sql}"
+        );
+    }
+}
+
 /// AdjustIntervalForTypmod rounds the time to the typmod's precision,
 /// which overflows next to the int64 limit.
 #[test]
