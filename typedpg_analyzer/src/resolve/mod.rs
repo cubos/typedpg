@@ -1769,9 +1769,7 @@ pub(crate) fn planned_only<R>(f: impl FnOnce() -> R) -> R {
         Execution::NotRun => Execution::NotRun,
         _ => Execution::Planned,
     };
-    if mode == Execution::Planned {
-        crate::privileges::note_planned_statement();
-    }
+    let _planned = (mode == Execution::Planned).then(crate::privileges::note_planned_statement);
     with_execution(mode, f)
 }
 

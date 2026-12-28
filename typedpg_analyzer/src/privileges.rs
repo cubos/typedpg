@@ -812,14 +812,34 @@ thread_local! {
     /// The statement being collected is only planned (`EXPLAIN` without
     /// `ANALYZE`, see [`crate::resolve::planned_only`]). Kept until the
     /// statement's collection ends: the level outputs it gathers are
-    /// flushed after the planned analysis returns.
+    /// flushed after the planned analysis returns. Without a collection,
+    /// it ends with that analysis (see [`PlannedStatementGuard`]).
     static PLANNED_STATEMENT: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Puts [`PLANNED_STATEMENT`] back, however the planned analysis ends, when
+/// no [`collect`] encloses it to do so once its outputs are flushed: the
+/// next statement analyzed on this thread is not planned with this one.
+#[must_use = "dropping it ends the planned statement"]
+pub(crate) struct PlannedStatementGuard {
+    /// The mode to restore; `None` inside a [`collect`], which restores it.
+    outer: Option<bool>,
+}
+
+impl Drop for PlannedStatementGuard {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer {
+            PLANNED_STATEMENT.with(|c| c.set(outer));
+        }
+    }
+}
+
 /// Note that the statement being analyzed is planned only
-/// ([`crate::resolve::planned_only`]): nothing it runs is evaluated.
-pub(crate) fn note_planned_statement() {
-    PLANNED_STATEMENT.with(|c| c.set(true));
+/// ([`crate::resolve::planned_only`]): nothing it runs is evaluated. Hold
+/// the guard while it is analyzed.
+pub(crate) fn note_planned_statement() -> PlannedStatementGuard {
+    let outer = PLANNED_STATEMENT.with(|c| c.replace(true));
+    let collecting = COLLECTOR.with(|c| c.borrow().is_some());
     // The collectors were created before the analysis reached `EXPLAIN`, as
     // one of a running statement. The mode is the statement's, not a part's:
     // a requirement that reaches the collector from an output bucket (whose
@@ -832,6 +852,9 @@ pub(crate) fn note_planned_statement() {
                 req.executes = false;
             }
         });
+    }
+    PlannedStatementGuard {
+        outer: (!collecting).then_some(outer),
     }
 }
 
@@ -8521,6 +8544,28 @@ mod unwind_guards {
         let ((), req) = collect(|| note_sequence(PgClassOid::from_raw(42), 1));
         assert_eq!(req.sequences, vec![(PgClassOid::from_raw(42), 1)]);
         assert!(req.schemas.is_empty());
+    }
+
+    #[test]
+    fn a_planned_statement_does_not_outlive_its_analysis() {
+        let planned = || PLANNED_STATEMENT.with(Cell::get);
+        // Collected or not, nested or not, and however it ends.
+        crate::resolve::planned_only(|| {
+            crate::resolve::planned_only(|| assert!(planned()));
+            assert!(planned());
+        });
+        assert!(!planned());
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            crate::resolve::planned_only(|| panic!("boom"));
+        }));
+        assert!(!planned());
+        let ((), req) = collect(|| {
+            crate::resolve::planned_only(|| ());
+            // The outputs flushed when the collection ends are planned too.
+            assert!(planned());
+        });
+        assert!(!req.executes);
+        assert!(!planned());
     }
 
     #[test]
