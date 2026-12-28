@@ -13,7 +13,7 @@ use crate::pg_catalog::{PgCatalog, TypType, oid};
 /// The text wanted of a date or time constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Style {
-    /// The output function's, under the session's settings.
+    /// The output function's, under the migrations' session's settings.
     Session,
     /// The one that reads as the same value under every setting.
     Canonical,
@@ -184,7 +184,7 @@ fn text_of(interp: &PgCatalog, t: PgTypeOid, v: &str, style: Style) -> Option<St
 /// The text of the date or time `value`.
 fn datetime_text(interp: &PgCatalog, t: PgTypeOid, value: String, style: Style) -> Option<String> {
     match style {
-        Style::Session => eval::output(&Session::of(interp), t, &value),
+        Style::Session => eval::output(&Session::of_migrations(interp), t, &value),
         Style::Canonical => Some(value),
     }
 }

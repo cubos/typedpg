@@ -31,27 +31,23 @@ impl Session {
     /// are applied, else one the database starts (`ALTER DATABASE ... SET`).
     /// A setting nothing sets has PostgreSQL's default.
     pub(crate) fn of(interp: &PgCatalog) -> Session {
-        let timezone = if interp.in_migration {
-            Some(interp.timezone.get())
-        } else {
-            interp.timezone.of_new_session().cloned()
-        };
+        if interp.in_migration {
+            return Session::of_migrations(interp);
+        }
         Session {
-            date: if interp.in_migration {
-                interp.datestyle.get()
-            } else {
-                interp.datestyle.of_new_session().copied().flatten()
-            },
-            interval: if interp.in_migration {
-                interp.intervalstyle.get()
-            } else {
-                interp.intervalstyle.of_new_session().copied().flatten()
-            },
-            timezone: match timezone {
-                Some(TimeZone::Default) => Some("UTC".to_owned()),
-                Some(TimeZone::Set(zone)) => Some(zone),
-                Some(TimeZone::Unknown) | None => None,
-            },
+            date: interp.datestyle.of_new_session().copied().flatten(),
+            interval: interp.intervalstyle.of_new_session().copied().flatten(),
+            timezone: interp.timezone.of_new_session().and_then(zone),
+        }
+    }
+
+    /// The migrations' own session, whose settings a stored expression is
+    /// printed under.
+    pub(crate) fn of_migrations(interp: &PgCatalog) -> Session {
+        Session {
+            date: interp.datestyle.get(),
+            interval: interp.intervalstyle.get(),
+            timezone: zone(&interp.timezone.get()),
         }
     }
 
@@ -152,6 +148,15 @@ impl Session {
         self.under(ANY_STYLE, ANY_INTERVAL_STYLE, |s| {
             pg::call(s, func, ret.get(), args)
         })
+    }
+}
+
+/// The zone the setting names, if known.
+fn zone(setting: &TimeZone) -> Option<String> {
+    match setting {
+        TimeZone::Default => Some("UTC".to_owned()),
+        TimeZone::Set(zone) => Some(zone.clone()),
+        TimeZone::Unknown => None,
     }
 }
 
