@@ -363,7 +363,7 @@ impl ClauseSet {
             subjects.into_inner(),
             false,
         )
-        .with_grounds(grounds.into_inner());
+        .with_grounds(grounds.into_inner(), attrs);
         // A row no value can be (an enum column given no label of it) is
         // rejected before any constraint is evaluated.
         let nothing = RelationChecks {

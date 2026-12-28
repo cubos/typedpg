@@ -11,7 +11,9 @@
 use typedpg_pg_query::ast::{self, DefElem, DefineStmt, ObjectType, TypeName};
 
 use crate::oid::{PgProcOid, PgTypeOid};
-use crate::pg_catalog::{AggKind, DepType, PgAggregate, PgProc, ProKind, ProVolatile, TypType};
+use crate::pg_catalog::{
+    AggKind, DepType, PgAggregate, PgProc, ProKind, ProVolatile, TypType, oid,
+};
 
 use super::DdlError;
 use super::depend::ObjectAddress;
@@ -21,7 +23,6 @@ use super::util::{
 };
 use crate::pg_catalog::PgCatalog;
 
-const ANY: PgTypeOid = PgTypeOid::from_raw(2276);
 const INTERNAL: PgTypeOid = PgTypeOid::from_raw(2281);
 const BYTEA: PgTypeOid = PgTypeOid::from_raw(17);
 
@@ -311,7 +312,7 @@ pub fn define_aggregate(interp: &mut PgCatalog, stmt: &DefineStmt) -> Result<(),
     {
         return invalid("cannot determine transition data type");
     }
-    if kind != AggKind::Normal && variadic.is_some_and(|v| v != ANY) {
+    if kind != AggKind::Normal && variadic.is_some_and(|v| v != oid::ANY) {
         return Err(DdlError::UnsupportedDdl(
             "a variadic ordered-set aggregate must use VARIADIC type ANY".into(),
         ));
@@ -638,7 +639,7 @@ fn lookup_agg_function(
             signature()
         )));
     }
-    if variadic == Some(ANY) && resolved.provariadic != Some(ANY) {
+    if variadic == Some(oid::ANY) && resolved.provariadic != Some(oid::ANY) {
         return Err(DdlError::UnsupportedDdl(format!(
             "function {} must accept VARIADIC ANY to be used in this aggregate",
             signature()

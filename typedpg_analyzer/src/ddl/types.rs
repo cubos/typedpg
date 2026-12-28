@@ -582,19 +582,15 @@ fn check_domain_check_expression(
             super::util::format_type_for_message(interp, result.type_oid)
         )));
     }
-    let value_col = scope
-        .sources
-        .first()
-        .map(|s| (s.alias.clone(), "value".to_owned()))
-        .unwrap_or_default();
-    let rejects_null = crate::nonnull::subst::Subst {
-        null: &value_col,
-        scope: &scope,
-        log: &log,
-        snapshot: interp,
-    }
-    .eval(expr)
-        == crate::nonnull::subst::Val::Bool(false);
+    let rejects_null = expr.is_some_and(|expr| {
+        crate::eval::over_scope(expr, &scope, interp, |e| {
+            let null = |n: &ast::Node| {
+                matches!(n, ast::Node::ColumnRef(_)).then_some(crate::eval::Fact::Null)
+            };
+            e.is(&null, false)
+        })
+        .unwrap_or(false)
+    });
     let null_free_elements = crate::nonnull::checks::null_free_arrays(expr, &log)
         .iter()
         .any(|c| c == "value");

@@ -145,6 +145,8 @@ mod aggregate_filter;
 mod arrays;
 #[path = "query/collation.rs"]
 mod collation;
+#[path = "query/conditions.rs"]
+mod conditions;
 #[path = "query/full_text_search.rs"]
 mod full_text_search;
 #[path = "query/function_nullability.rs"]

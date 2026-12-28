@@ -86,6 +86,8 @@ fn constants_give_what_postgresql_gives() {
         ("-7 % 2", "-1"),
         ("2147483647::int8 + 1", "2147483648"),
         ("abs(-5)", "5"),
+        ("upper('ção i' COLLATE \"C\")", "çãO I"),
+        ("lower('ABC')", "abc"),
         ("gcd(12, 18)", "6"),
         ("5 # 3", "6"),
         ("1 << 40", "256"),
@@ -131,6 +133,12 @@ fn constants_give_what_postgresql_gives() {
         ("1 NOT IN (2, 3)", "t"),
         ("2 BETWEEN 1 AND 3", "t"),
         ("2 = ANY (ARRAY[1, 2])", "t"),
+        ("2 = ANY ('{1,2}')", "t"),
+        ("2 <> ALL ('{1,NULL}'::int[])", "NULL"),
+        ("NULL::int = ANY ('{}')", "f"),
+        ("2 = ANY (NULL::int[])", "NULL"),
+        ("date '2024-01-02' = ANY ('{2024-01-02}')", "t"),
+        ("num_nulls(1, NULL, 'a')", "1"),
         ("'yes'::bool", "t"),
         ("1::bool", "t"),
         // Dates and times, in the form every setting reads the same.
@@ -239,7 +247,6 @@ fn what_is_not_certain_is_unknown() {
         // The database's collation isn't known: it orders and maps case.
         "'b' > 'B'",
         "upper('i')",
-        "upper('i' COLLATE \"C\")",
         "'b' COLLATE \"en_US\" > 'B' COLLATE \"en_US\"",
         // Stable: an execution's to run, under its DateStyle.
         "'2024-01-02'::date::text",
@@ -618,4 +625,28 @@ fn migrations_are_not_sure_of_the_settings_they_declared() {
         assert!(bounds(&set, mdy.0, mdy.1), "{set}");
         assert!(bounds(&set, dmy.0, dmy.1), "{set}");
     }
+}
+
+/// A stable function is an execution's: the planner folds none.
+#[test]
+fn an_execution_runs_stable_functions() {
+    let constants = [
+        ("concat('a', NULL, 1, true)", "a1t"),
+        ("concat_ws('-', 'a', NULL, 2.50)", "a-2.50"),
+        ("format('%s is %L', 'x', 'it''s')", "x is 'it''s'"),
+        ("format('%2$s%1$s%%', 1, date '2024-01-02')", "2024-01-021%"),
+        ("format('%s')", "22023: too few arguments for format()"),
+    ];
+    let mut db = PgCatalog::new().unwrap();
+    db.skip_pg_sanity();
+    // (Whose value depends on no setting but for the date.)
+    db.apply_sql("ALTER DATABASE postgres SET datestyle = 'ISO, MDY';")
+        .unwrap();
+    for (sql, expected) in constants {
+        assert_eq!(evaluated(&db, sql), "unknown", "{sql}");
+        let outcome = executed(&expression(sql), oid::TEXT, None, &db, Session::of(&db));
+        assert_eq!(shown(outcome), expected, "{sql}");
+    }
+    #[cfg(feature = "pg_sanity")]
+    check_on_server(&constants);
 }

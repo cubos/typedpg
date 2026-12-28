@@ -5,13 +5,34 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use typedpg_pg_query::ast;
 
-use crate::nonnull::{Col, Facts, Literal, ValPred};
+use crate::nonnull::{Col, Facts, LitKind, Literal, ValPred};
 use crate::oid::PgTypeOid;
-use crate::pg_catalog::PgCatalog;
+use crate::pg_catalog::{PgAttribute, PgCatalog, oid};
 
 use super::lit::{Clause, Lit, Truth, TruthSet};
 use super::read::{Ground, MAX_ARMS, Subject};
 use super::space::Space;
+
+/// The value `value` of type `t` as a literal; `None` for a type literals
+/// aren't compared in.
+fn literal_of(t: PgTypeOid, value: String) -> Option<Literal> {
+    Some(match t {
+        oid::BOOL => Literal::boolean(value == "t"),
+        oid::INT2 | oid::INT4 | oid::INT8 => Literal {
+            text: value,
+            kind: LitKind::Integer,
+        },
+        oid::NUMERIC => Literal {
+            text: value,
+            kind: LitKind::Numeric,
+        },
+        oid::TEXT | oid::VARCHAR => Literal {
+            text: value,
+            kind: LitKind::String,
+        },
+        _ => return None,
+    })
+}
 
 /// The CHECK constraints of one relation (and the ones PG implies).
 #[derive(Debug, Clone, Default)]
@@ -32,6 +53,8 @@ pub(crate) struct ClauseSet {
     /// The opaque atoms that can be evaluated once the columns they read
     /// hold a few known values, by key (see [`Self::ground_atoms`]).
     pub(in crate::nonnull) grounds: HashMap<String, Ground>,
+    /// The columns those read.
+    pub(in crate::nonnull) ground_attrs: Vec<PgAttribute>,
 }
 
 /// What [`ClauseSet::derive`] returned for a FROM entry, with every
@@ -207,16 +230,19 @@ impl ClauseSet {
             typeof_of,
             derived: DeriveMemo::default(),
             grounds: HashMap::new(),
+            ground_attrs: Vec::new(),
         }
     }
 
-    /// This clause set with the atoms of `grounds` evaluable (see
-    /// [`Self::ground_atoms`]).
+    /// This clause set with the atoms of `grounds`, over the columns `attrs`,
+    /// evaluable (see [`Self::ground_atoms`]).
     pub(in crate::nonnull) fn with_grounds(
         mut self,
         grounds: HashMap<String, Ground>,
+        attrs: &[PgAttribute],
     ) -> ClauseSet {
         self.grounds = grounds;
+        self.ground_attrs = attrs.to_vec();
         self
     }
     /// The constraints over the columns of a relation exposing column `c`
@@ -274,24 +300,9 @@ impl ClauseSet {
                 .map(|s| (s.name(), s))
                 .collect(),
             derived: DeriveMemo::default(),
-            // Its atoms keep their keys, its subjects take their new names;
-            // their columns are renamed.
-            grounds: self
-                .grounds
-                .iter()
-                .map(|(key, g)| {
-                    let refs = g
-                        .refs
-                        .iter()
-                        .map(|(fields, n)| (fields.clone(), column(n)))
-                        .collect();
-                    let key = match self.subjects.get(key) {
-                        Some(subject) => subject.renamed(&column).name(),
-                        None => key.clone(),
-                    };
-                    (key, Ground { refs, ..g.clone() })
-                })
-                .collect(),
+            // (Those of one row's question, never renamed.)
+            grounds: HashMap::new(),
+            ground_attrs: Vec::new(),
         }
     }
 
@@ -312,14 +323,6 @@ impl ClauseSet {
         };
         self.clauses.iter_mut().for_each(tag);
         self.expr_clauses.iter_mut().for_each(tag);
-        let subjects = &self.subjects;
-        self.grounds = std::mem::take(&mut self.grounds)
-            .into_iter()
-            .map(|(key, g)| match subjects.contains_key(&key) {
-                true => (key, g),
-                false => (format!("{key}\u{4}{row}"), g),
-            })
-            .collect();
         self.derived = DeriveMemo::default();
         self
     }
@@ -334,7 +337,6 @@ impl ClauseSet {
         self.spaces.extend(other.spaces);
         self.subjects.extend(other.subjects);
         self.typeof_of.extend(other.typeof_of);
-        self.grounds.extend(other.grounds);
         self.derived = DeriveMemo::default();
         self
     }
@@ -586,13 +588,11 @@ impl ClauseSet {
     /// known of it leaves ([`Space::candidates_of`] of its predicates), or
     /// NULL — only NULL when known so, NULL besides unless known non-NULL.
     /// Over every combination of them (at most [`MAX_COMBINATIONS`]) the
-    /// leaf is evaluated as PostgreSQL would
-    /// ([`crate::nonnull::subst::Eval`], over a stored expression: by the
-    /// routines its calls resolved to, nothing resolved by name), and the
-    /// truth values it takes are what the atom can be. One combination it
+    /// leaf is evaluated as PostgreSQL would ([`crate::eval::over_row`]), and
+    /// the truth values it takes are what the atom can be. One combination it
     /// can't evaluate leaves the atom alone. Whether something was learned.
     fn ground_atoms(&self, k: &Knowledge<'_>, s: &mut Solved, snapshot: &PgCatalog) -> bool {
-        use crate::nonnull::subst::{Eval, Val};
+        use crate::eval::{Fact, Outcome};
         let mut changed = false;
         'atoms: for (key, ground) in &self.grounds {
             // An expression subject's value, rather than an atom's truth.
@@ -604,13 +604,13 @@ impl ClauseSet {
             if !subject && known.is_empty() {
                 continue;
             }
-            let mut choices: Vec<(&str, Vec<Val>)> = Vec::new();
+            let mut choices: Vec<(&str, Vec<Fact>)> = Vec::new();
             for (_, name) in &ground.refs {
                 if choices.iter().any(|(n, _)| n == name) {
                     continue;
                 }
                 let vals = if (k.null)(name) || s.null.contains(name) {
-                    vec![Val::Null]
+                    vec![Fact::Null]
                 } else {
                     let space = self.space_ref(name);
                     let Some(candidates) = space.candidates_of(&self.preds_of(name, k, s)) else {
@@ -618,13 +618,13 @@ impl ClauseSet {
                     };
                     let Some(mut vals) = candidates
                         .iter()
-                        .map(|l| space.ground_value(l))
-                        .collect::<Option<Vec<Val>>>()
+                        .map(|l| Some(Fact::Value(space.ground_value(l)?)))
+                        .collect::<Option<Vec<Fact>>>()
                     else {
                         continue 'atoms;
                     };
                     if !self.non_null(name, k, s) {
-                        vals.push(Val::Null);
+                        vals.push(Fact::Null);
                     }
                     vals
                 };
@@ -637,80 +637,50 @@ impl ClauseSet {
             {
                 continue;
             }
-            let mut found = TruthSet::NONE;
-            let mut values: Vec<Literal> = Vec::new();
-            let (mut null, mut non_null) = (false, false);
-            let mut index = vec![0usize; choices.len()];
-            loop {
-                let column = |node: &ast::Node| -> Val {
-                    let ast::Node::ColumnRef(c) = node else {
-                        return Val::Unknown;
-                    };
-                    let fields = crate::expr::extract_string_fields(&c.fields);
-                    let Some((_, name)) = ground.refs.iter().find(|(f, _)| *f == fields) else {
-                        return Val::Unknown;
-                    };
-                    choices
-                        .iter()
-                        .zip(&index)
-                        .find(|((n, _), _)| n == name)
-                        .map_or(Val::Unknown, |((_, vals), &i)| vals[i].clone())
-                };
-                let value = Eval {
-                    column: &column,
-                    trust: &ground.trust,
-                    snapshot,
-                    stored: true,
-                }
-                .eval(Some(&ground.node));
-                if subject {
-                    let literal = match value {
-                        Val::Null => None,
-                        Val::Int(i) => Some(Literal {
-                            text: i.to_string(),
-                            kind: crate::nonnull::LitKind::Integer,
-                        }),
-                        Val::Text(t) => Some(Literal {
-                            text: t,
-                            kind: crate::nonnull::LitKind::String,
-                        }),
-                        Val::Bool(b) => Some(Literal::boolean(b)),
-                        _ => continue 'atoms,
-                    };
-                    match literal {
-                        None => null = true,
-                        Some(l) => {
-                            non_null = true;
-                            if !values.contains(&l) {
-                                values.push(l);
-                            }
+            let combinations = choices.iter().map(|(_, vals)| vals.len()).product();
+            // The leaf over each combination, `None` where one can't be told.
+            let outcomes = crate::eval::over_row(&ground.node, &self.ground_attrs, snapshot, |e| {
+                (0..combinations)
+                    .map(|mut n| {
+                        let row: Vec<(&str, &Fact)> = choices
+                            .iter()
+                            .map(|(name, vals)| {
+                                let fact = &vals[n % vals.len()];
+                                n /= vals.len();
+                                (*name, fact)
+                            })
+                            .collect();
+                        let outcome = e.given(&|node| {
+                            let ast::Node::ColumnRef(c) = node else {
+                                return None;
+                            };
+                            let fields = crate::expr::extract_string_fields(&c.fields);
+                            let (_, name) = ground.refs.iter().find(|(f, _)| *f == fields)?;
+                            let (_, fact) = row.iter().find(|(n, _)| n == name)?;
+                            Some((*fact).clone())
+                        });
+                        match outcome {
+                            Outcome::Null => Some(None),
+                            Outcome::Value(t, v) => Some(Some(literal_of(t, v)?)),
+                            Outcome::Error(_) | Outcome::Unknown => None,
                         }
-                    }
-                } else {
-                    found = found.union(match value {
-                        Val::Bool(b) => TruthSet::of_bool(Some(b)),
-                        Val::Null => TruthSet::of_bool(None),
-                        _ => continue 'atoms,
-                    });
-                }
-                // The next combination.
-                let mut i = 0;
-                while i < index.len() {
-                    index[i] += 1;
-                    if index[i] < choices[i].1.len() {
-                        break;
-                    }
-                    index[i] = 0;
-                    i += 1;
-                }
-                if i == index.len() {
-                    break;
-                }
-            }
+                    })
+                    .collect::<Option<Vec<Option<Literal>>>>()
+            });
+            let Some(outcomes) = outcomes.flatten() else {
+                continue;
+            };
             if subject {
                 // What it is, over every combination: NULL in all of them,
                 // never NULL, one of the values.
-                if !non_null {
+                let null = outcomes.contains(&None);
+                let mut values: Vec<Literal> = Vec::new();
+                for value in outcomes.into_iter().flatten() {
+                    if !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+                if values.is_empty() {
                     changed |= learn(s, &Lit::IsNull(key.clone()));
                 } else {
                     if !null {
@@ -720,6 +690,10 @@ impl ClauseSet {
                 }
                 continue;
             }
+            let found = outcomes.iter().fold(TruthSet::NONE, |found, value| {
+                let truth = value.as_ref().map(|v| v.text == "true");
+                found.union(TruthSet::of_bool(truth))
+            });
             let learned = known.intersect(found);
             if learned != known {
                 s.atoms.insert(key.clone(), learned);
@@ -1352,6 +1326,7 @@ mod tests {
             typeof_of: HashMap::new(),
             derived: DeriveMemo::default(),
             grounds: HashMap::new(),
+            ground_attrs: Vec::new(),
         }
     }
 

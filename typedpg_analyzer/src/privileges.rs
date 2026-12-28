@@ -7280,8 +7280,8 @@ struct TgValues {
     table_name: String,
     table_schema: String,
     /// The PL/pgSQL compiler's simple-CASE variable (`__Case__Variable_16__`)
-    /// and the value it holds, when the CASE's test expression is known.
-    vars: Vec<(String, String)>,
+    /// and the constant it holds, when the CASE's test expression is known.
+    vars: Vec<(String, (PgTypeOid, String))>,
     /// `TG_*` variables the body assigns somewhere (`TG_OP := …`): after
     /// such an assignment the variable doesn't hold the firing's value any
     /// more, so it is UNKNOWN for pruning the whole body (may-run policy).
@@ -7325,25 +7325,34 @@ impl TgValues {
         }
     }
 
-    /// The value of the variable `name` (case-insensitively): a known
-    /// `TG_*` value, or a simple CASE's compiler variable.
-    fn get(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
+    /// The constant the variable `n` refers to (case-insensitively) holds: a
+    /// known `TG_*` value, or a simple CASE's compiler variable.
+    fn constant(&self, n: &ast::Node) -> Option<std::sync::Arc<ast::Node>> {
+        let ast::Node::ColumnRef(column) = n else {
+            return None;
+        };
+        let [Some(ast::Node::String(name))] = column.fields.as_slice() else {
+            return None;
+        };
+        let name = name.sval.to_ascii_lowercase();
         if self.unknown.contains(&name) {
             return None;
         }
-        if let Some((_, value)) = self.vars.iter().find(|(n, _)| *n == name) {
-            return Some(value);
-        }
-        match name.as_str() {
-            "tg_name" => Some(&self.name),
-            "tg_op" => Some(self.op),
-            "tg_when" => Some(self.when_),
-            "tg_level" => Some(self.level),
-            "tg_table_name" | "tg_relname" => Some(&self.table_name),
-            "tg_table_schema" => Some(&self.table_schema),
-            _ => None,
-        }
+        let (t, value) = match self.vars.iter().find(|(n, _)| *n == name) {
+            Some((_, (t, value))) => (*t, value.as_str()),
+            None => match name.as_str() {
+                "tg_name" => (crate::pg_catalog::oid::NAME, self.name.as_str()),
+                "tg_op" => (crate::pg_catalog::oid::TEXT, self.op),
+                "tg_when" => (crate::pg_catalog::oid::TEXT, self.when_),
+                "tg_level" => (crate::pg_catalog::oid::TEXT, self.level),
+                "tg_table_name" | "tg_relname" => {
+                    (crate::pg_catalog::oid::NAME, self.table_name.as_str())
+                }
+                "tg_table_schema" => (crate::pg_catalog::oid::NAME, self.table_schema.as_str()),
+                _ => return None,
+            },
+        };
+        Some(std::sync::Arc::new(crate::eval::literal(t, Some(value))))
     }
 }
 
@@ -7951,10 +7960,12 @@ fn walk_plpgsql_statement(
             let mut case_tg = None;
             if simple {
                 collect_expr(s.t_expr.as_ref(), run, env, out);
-                let value = s
-                    .t_expr
-                    .as_ref()
-                    .and_then(|e| known_string_query(&e.query, tg));
+                let value = s.t_expr.as_ref().and_then(|e| {
+                    let test = parse_condition(&e.query)?;
+                    suspended(|| {
+                        crate::eval::constant_in(Some(&test), catalog, &|n| tg?.constant(n)).value()
+                    })
+                });
                 if let (Some(tg), Some(value)) = (tg, value)
                     && let Some(PlDatum::Var(var)) = plpgsql_datum(datums, s.t_varno)
                 {
@@ -8085,31 +8096,15 @@ fn walk_plpgsql_statement(
 }
 
 /// Whether a PL/pgSQL condition is known to be true, or not true, from its
-/// literal constants, the planner's constant folding and the firing's
-/// `TG_*` values. `None`: it depends on data.
+/// constants and the firing's `TG_*` values. `None`: it depends on data.
 fn condition_value(
     condition: Option<&PlExpr>,
     tg: Option<&TgValues>,
     catalog: &PgCatalog,
 ) -> Option<bool> {
     let expression = parse_condition(&condition?.query)?;
-    match boolean_value(Some(&expression), tg) {
-        Some(Tri::True) => return Some(true),
-        Some(Tri::False | Tri::Null) => return Some(false),
-        Some(Tri::Unknown) | None => {}
-    }
-    // PL/pgSQL plans its conditions as `SELECT <expr>`: the planner's
-    // certainty folds constants (`IF 1 = 0`, `IF NULL::boolean`) before the
-    // branch runs.
-    match crate::expr::plan_fold::certainly(Some(&expression), catalog) {
-        crate::expr::plan_fold::Certain::Bool(true) => Some(true),
-        crate::expr::plan_fold::Certain::Bool(false) | crate::expr::plan_fold::Certain::Null => {
-            Some(false)
-        }
-        crate::expr::plan_fold::Certain::Value
-        | crate::expr::plan_fold::Certain::UnknownValue
-        | crate::expr::plan_fold::Certain::Not => None,
-    }
+    let truth = suspended(|| crate::eval::truth(Some(&expression), catalog, &|n| tg?.constant(n)))?;
+    Some(truth == Some(true))
 }
 
 /// A condition the statement evaluates: push its own SQL — it is planned
@@ -8124,13 +8119,6 @@ fn evaluated_condition(
 ) -> Option<bool> {
     collect_expr(condition, run, env, out);
     condition_value(condition, tg, catalog)
-}
-
-/// The string `query` (an expression) is known to hold, for a simple CASE's
-/// test.
-fn known_string_query(query: &str, tg: Option<&TgValues>) -> Option<String> {
-    let expression = parse_condition(query)?;
-    string_value(Some(&expression), tg)?
 }
 
 /// Parse an expression written on its own as the value of `SELECT
@@ -8149,272 +8137,16 @@ fn parse_condition(query: &str) -> Option<ast::Node> {
     target.val.clone()
 }
 
-/// SQL's three-valued boolean logic, plus "the expression isn't a constant
-/// test at all".
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tri {
-    True,
-    False,
-    Null,
-    Unknown,
-}
-
-impl Tri {
-    fn not(self) -> Tri {
-        match self {
-            Tri::True => Tri::False,
-            Tri::False => Tri::True,
-            Tri::Null => Tri::Null,
-            Tri::Unknown => Tri::Unknown,
-        }
-    }
-}
-
-/// Evaluate an expression made of literals and `TG_*` comparisons.
-fn boolean_value(expression: Option<&ast::Node>, tg: Option<&TgValues>) -> Option<Tri> {
-    use typedpg_pg_query::ast::BoolExprType;
-    let value = match expression? {
-        ast::Node::AConst(c) => match c.val.as_ref() {
-            Some(ast::AConstValue::Boolean(b)) => {
-                if b.boolval {
-                    Tri::True
-                } else {
-                    Tri::False
-                }
-            }
-            _ if c.isnull => Tri::Null,
-            _ => Tri::Unknown,
-        },
-        // `true::boolean`, `'INSERT'::text`: only a cast that doesn't change
-        // the value — a domain coercion or a typed conversion is never
-        // folded here (see `plan_fold::certainly`).
-        ast::Node::TypeCast(cast) => {
-            if !boolean_cast_is_plain(cast) {
-                return None;
-            }
-            boolean_value(cast.arg.as_ref(), tg)?
-        }
-        ast::Node::BoolExpr(expr) => {
-            let args: Vec<Tri> = expr
-                .args
-                .iter()
-                .map(|a| boolean_value(a.as_ref(), tg).unwrap_or(Tri::Unknown))
-                .collect();
-            match expr.boolop {
-                BoolExprType::AndExpr => match args.iter() {
-                    _ if args.contains(&Tri::False) => Tri::False,
-                    _ if args.contains(&Tri::Unknown) => Tri::Unknown,
-                    _ if args.contains(&Tri::Null) => Tri::Null,
-                    _ => Tri::True,
-                },
-                BoolExprType::OrExpr => match args.iter() {
-                    _ if args.contains(&Tri::True) => Tri::True,
-                    _ if args.contains(&Tri::Unknown) => Tri::Unknown,
-                    _ if args.contains(&Tri::Null) => Tri::Null,
-                    _ => Tri::False,
-                },
-                BoolExprType::NotExpr => match *args.as_slice() {
-                    [only] => only.not(),
-                    _ => Tri::Unknown,
-                },
-            }
-        }
-        ast::Node::AExpr(expr) => compare_value(expr, tg)?,
-        ast::Node::NullTest(test) => {
-            use typedpg_pg_query::ast::NullTestType;
-            let is_null = match test.arg.as_ref().map(|a| string_value(Some(a), tg)) {
-                Some(Some(Some(_))) => Some(false),
-                Some(Some(None)) => Some(true),
-                _ => None,
-            };
-            match (is_null, test.nulltesttype) {
-                (Some(v), NullTestType::IsNull) => {
-                    if v {
-                        Tri::True
-                    } else {
-                        Tri::False
-                    }
-                }
-                (Some(v), NullTestType::IsNotNull) => {
-                    if v {
-                        Tri::False
-                    } else {
-                        Tri::True
-                    }
-                }
-                _ => return None,
-            }
-        }
-        _ => Tri::Unknown,
-    };
-    Some(value)
-}
-
-/// The type names of a cast (`names` as strings).
-fn cast_type_names(type_name: &ast::TypeName) -> Vec<&str> {
-    type_name
-        .names
-        .iter()
-        .filter_map(|n| match n.as_ref() {
-            Some(ast::Node::String(s)) => Some(s.sval.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether a cast in a boolean condition keeps a boolean's value: cast to
-/// plain `boolean` (not a domain over it), no array.
-fn boolean_cast_is_plain(cast: &ast::TypeCast) -> bool {
-    let Some(type_name) = cast.type_name.as_ref() else {
-        return false;
-    };
-    if !type_name.array_bounds.is_empty() {
-        return false;
-    }
-    let names = cast_type_names(type_name);
-    matches!(names.as_slice(), [n] | [_, n] if *n == "bool" || *n == "boolean")
-}
-
-/// The string a node is known to hold: a plain string literal, a cast of one
-/// to a text type, or a known `TG_*` / CASE variable. `Some(None)`: known
-/// NULL. Typed values (`'1'::int`, `'now'::timestamptz::text`) are unknown:
-/// comparing their text would be wrong.
-fn string_value(expression: Option<&ast::Node>, tg: Option<&TgValues>) -> Option<Option<String>> {
-    match expression? {
-        ast::Node::AConst(c) => {
-            if c.isnull {
-                return Some(None);
-            }
-            match c.val.as_ref()? {
-                ast::AConstValue::String(s) => Some(Some(s.sval.clone())),
-                _ => None,
-            }
-        }
-        ast::Node::CollateClause(c) => string_value(c.arg.as_ref(), tg),
-        ast::Node::TypeCast(cast) => {
-            let truncate = text_cast_of_literal(cast)?;
-            match (string_value(cast.arg.as_ref(), tg)?, truncate) {
-                (Some(text), Some(length)) => Some(Some(text.chars().take(length).collect())),
-                (value, _) => Some(value),
-            }
-        }
-        ast::Node::ColumnRef(column) => {
-            let [field] = column.fields.as_slice() else {
-                return None;
-            };
-            let Some(ast::Node::String(name)) = field.as_ref() else {
-                return None;
-            };
-            // Only a value the firing determines is known: every other
-            // column — an unknown TG_* variable, a user variable named
-            // `tg_*` — is UNKNOWN, never NULL.
-            Some(Some(tg?.get(&name.sval)?.to_owned()))
-        }
-        _ => None,
-    }
-}
-
-/// How a cast keeps a plain string literal's text: `None` when it isn't a
-/// text cast (`'1'::int`); `Some(None)` when it keeps the text whole
-/// (`text`, `name`, `varchar` without a length); `Some(Some(n))` for a
-/// `varchar(n)`, which truncates to `n` characters (`'INSERTx'` becomes
-/// `INSERT`).
-fn text_cast_of_literal(cast: &ast::TypeCast) -> Option<Option<usize>> {
-    let type_name = cast.type_name.as_ref()?;
-    if !type_name.array_bounds.is_empty() {
-        return None;
-    }
-    let names = cast_type_names(type_name);
-    if !matches!(names.as_slice(), [n] | [_, n] if *n == "text" || *n == "varchar" || *n == "name")
-    {
-        return None;
-    }
-    if names.last() == Some(&"varchar")
-        && let Some(modifier) = type_name.typmods.first()
-    {
-        let Some(ast::Node::AConst(c)) = modifier.as_ref() else {
-            return None;
-        };
-        let Some(ast::AConstValue::Integer(i)) = c.val.as_ref() else {
-            return None;
-        };
-        return usize::try_from(i.ival).ok().map(Some);
-    }
-    if !type_name.typmods.is_empty() {
-        return None;
-    }
-    Some(None)
-}
-
-/// Evaluate `=`, `<>`, `!=` and `IN` over literals and `TG_*` values.
-fn compare_value(expr: &ast::AExpr, tg: Option<&TgValues>) -> Option<Tri> {
-    use typedpg_pg_query::ast::AExprKind;
-    let operator = expr.name.first().and_then(|n| match n.as_ref()? {
-        ast::Node::String(s) => Some(s.sval.as_str()),
-        _ => None,
-    });
-    let negated = matches!(operator, Some("<>" | "!="));
-    let left = string_value(expr.lexpr.as_ref(), tg)?;
-    let left = match left {
-        Some(needle) => needle,
-        // A comparison with NULL is NULL: never true.
-        None => return Some(Tri::Null),
-    };
-    match expr.kind {
-        AExprKind::AexprOp => {
-            if !matches!(operator, Some("=" | "<>" | "!=")) {
-                return None;
-            }
-            let Some(right) = string_value(expr.rexpr.as_ref(), tg)? else {
-                return Some(Tri::Null);
-            };
-            Some(if (left == right) != negated {
-                Tri::True
-            } else {
-                Tri::False
-            })
-        }
-        AExprKind::AexprIn => {
-            let Some(ast::Node::List(list)) = expr.rexpr.as_ref() else {
-                return None;
-            };
-            let needle = left;
-            let mut matched = false;
-            let mut unknown = false;
-            let mut null = false;
-            for item in &list.items {
-                match string_value(item.as_ref(), tg) {
-                    Some(Some(value)) if value == needle => matched = true,
-                    Some(Some(_)) => {}
-                    Some(None) => null = true,
-                    None => unknown = true,
-                }
-            }
-            if matched {
-                return Some(if negated { Tri::False } else { Tri::True });
-            }
-            if unknown {
-                return Some(Tri::Unknown);
-            }
-            if null {
-                return Some(Tri::Null);
-            }
-            Some(if negated { Tri::True } else { Tri::False })
-        }
-        _ => None,
-    }
-}
-
 /// Whether a trigger's `WHEN` condition certainly folds to `false` (or
 /// `NULL`, which isn't true either): `expression_planner` folds it before
 /// execution, and the trigger never fires.
 fn trigger_when_never_fires(trigger: &Trigger, snapshot: &PgCatalog) -> bool {
-    trigger.when.as_ref().is_some_and(|w| {
-        matches!(
-            crate::expr::plan_fold::certainly(Some(w), snapshot),
-            crate::expr::plan_fold::Certain::Bool(false) | crate::expr::plan_fold::Certain::Null
-        )
-    })
+    let truth = suspended(|| {
+        crate::lookup::catalog_first(|| {
+            crate::eval::folded_truth(trigger.when.as_ref(), snapshot, &|_| None)
+        })
+    });
+    truth.is_some_and(|t| t != Some(true))
 }
 
 /// The requirements a SQL-standard body (`BEGIN ATOMIC ... END` / `RETURN

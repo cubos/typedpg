@@ -201,6 +201,12 @@ literal's value): ask it. What must hold:
   settings, have PostgreSQL's defaults. A zone whose offset changed over time,
   or a role's own different setting, is unknown. A stable function runs only
   where the expression executes, never at plan time.
+- **A condition goes through `eval::truth`** (what an execution finds: a
+  CHECK, a trigger's WHEN, a PL/pgSQL IF) or `eval::folded_truth` (what the
+  planner folds: a WHERE), with the constants its caller knows of what it
+  reads; `eval::over_scope` / `over_row` ask one expression several questions
+  (a column being NULL, each value it may hold). `tests/query/conditions.rs`
+  holds the same conditions evaluated in each place.
 - **A value travels as text every setting reads the same** (an ISO date, an
   instant in UTC, an ISO 8601 interval, a float's shortest digits). Only a
   literal being read and a text being written go through the session's

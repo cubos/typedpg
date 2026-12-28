@@ -1130,24 +1130,21 @@ struct RteFunctionRows {
     strict_srf: bool,
 }
 
-/// `generate_series(start, stop [, step])` over integer constants that
-/// make a non-empty series.
-fn constant_series_is_non_empty(args: &[Option<ast::Node>]) -> bool {
-    let int = |n: Option<&ast::Node>| match n {
-        Some(ast::Node::AConst(c)) => match &**c {
-            ast::AConst {
-                val: Some(ast::AConstValue::Integer(i)),
-                isnull: false,
-                ..
-            } => Some(i64::from(i.ival)),
-            _ => None,
-        },
-        _ => None,
-    };
-    let vals: Option<Vec<i64>> = args.iter().map(|n| int(n.as_ref())).collect();
-    match vals.as_deref() {
-        Some([start, stop]) => start <= stop,
-        Some([start, stop, step]) => (*step > 0 && start <= stop) || (*step < 0 && start >= stop),
+/// `generate_series(start, stop [, step])` over constants that make a
+/// non-empty series.
+fn constant_series_is_non_empty(args: &[Option<ast::Node>], snapshot: &PgCatalog) -> bool {
+    let holds = |a, op, b| crate::eval::compared(a, op, b, snapshot) == Some(true);
+    let zero = ast::Node::AConst(NodeBox::new(ast::AConst {
+        val: Some(ast::AConstValue::Integer(ast::Integer { ival: 0 })),
+        ..Default::default()
+    }));
+    match args {
+        [start, stop] => holds(start.as_ref(), "<=", stop.as_ref()),
+        [start, stop, step] => {
+            let (start, stop, step) = (start.as_ref(), stop.as_ref(), step.as_ref());
+            holds(step, ">", Some(&zero)) && holds(start, "<=", stop)
+                || holds(step, "<", Some(&zero)) && holds(start, ">=", stop)
+        }
         _ => false,
     }
 }
@@ -2693,7 +2690,7 @@ fn function_rte_columns(
     rows.min_one_row |= resolved.schema == "pg_catalog"
         && name == "generate_series"
         && !func_call.func_variadic
-        && constant_series_is_non_empty(&func_call.args);
+        && constant_series_is_non_empty(&func_call.args, snapshot);
     let has_coldeflist = !f.coldeflist.is_empty();
 
     // A strict catalog SRF with a single OUT column (`jsonb_array_elements`

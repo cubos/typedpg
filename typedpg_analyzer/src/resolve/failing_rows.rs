@@ -44,6 +44,7 @@
 
 use super::*;
 use crate::eval::{RangeShape, range_shape};
+use std::sync::Arc;
 use typedpg_pg_query::NodeBox;
 use typedpg_pg_query::ast;
 
@@ -120,12 +121,46 @@ const ONE: Count = Count {
     at_most_one: true,
 };
 
-/// A literal a WHERE can be decided over.
-#[derive(Clone, PartialEq, Eq)]
+/// A constant an expression is.
+#[derive(Clone, PartialEq)]
 enum Value {
-    Int(i64),
-    Str(String),
-    Bool(bool),
+    /// Its type — `unknown` for an untyped literal — and text (see
+    /// [`crate::eval::Outcome::Value`]).
+    Of(PgTypeOid, String),
+    Null,
+}
+
+impl Value {
+    /// What `n` is, the columns or parameters it reads being `constants`.
+    fn of(
+        n: Option<&ast::Node>,
+        snapshot: &PgCatalog,
+        constants: &crate::eval::Constants<'_>,
+    ) -> Option<Value> {
+        if let Some(ast::Node::AConst(c)) = n
+            && let Some(ast::AConstValue::String(s)) = &c.val
+        {
+            return Some(Value::Of(oid::UNKNOWN, s.sval.clone()));
+        }
+        Value::given(crate::eval::executed_in(n, snapshot, constants))
+    }
+
+    fn given(outcome: crate::eval::Outcome) -> Option<Value> {
+        match outcome {
+            crate::eval::Outcome::Value(t, value) => Some(Value::Of(t, value)),
+            crate::eval::Outcome::Null => Some(Value::Null),
+            crate::eval::Outcome::Error(_) | crate::eval::Outcome::Unknown => None,
+        }
+    }
+
+    /// The constant, of type `t` where it has none of its own.
+    fn node(&self, t: Option<PgTypeOid>) -> Option<ast::Node> {
+        Some(match self {
+            Value::Of(oid::UNKNOWN, value) => crate::eval::literal(t?, Some(value)),
+            Value::Of(own, value) => crate::eval::literal(*own, Some(value)),
+            Value::Null => crate::eval::literal(t?, None),
+        })
+    }
 }
 
 /// An error evaluating a row surely raises.
@@ -1153,7 +1188,8 @@ fn set_op_rows(
     // generate_nonunion_paths (PostgreSQL 19): an INTERSECT with an input
     // proven empty, or an EXCEPT whose left one is, is a dummy relation —
     // neither input runs.
-    let dummy = [&sel.larg, &sel.rarg].map(|arm| arm.as_deref().is_some_and(dummy_leaf));
+    let dummy =
+        [&sel.larg, &sel.rarg].map(|arm| arm.as_deref().is_some_and(|s| dummy_leaf(s, snapshot)));
     let width = leftmost(sel).target_list.len();
     if (sel.op == Op::SetopIntersect && (dummy[0] || dummy[1]))
         || (sel.op == Op::SetopExcept && dummy[0])
@@ -1453,15 +1489,13 @@ fn pushdown_unsafe_tree(sel: &ast::SelectStmt) -> bool {
 /// A set operation's leaf the planner proves empty (a dummy relation): a
 /// select over one FROM item whose WHERE folds to FALSE or NULL. (One over
 /// no FROM item is a Result with a One-Time Filter, not a dummy relation.)
-fn dummy_leaf(s: &ast::SelectStmt) -> bool {
+fn dummy_leaf(s: &ast::SelectStmt, snapshot: &PgCatalog) -> bool {
     s.op == ast::SetOperation::SetopNone
         && s.from_clause.len() == 1
         && s.group_clause.is_empty()
         && s.having_clause.is_none()
-        && s.where_clause.as_ref().is_some_and(|w| {
-            matches!(w, ast::Node::AConst(c) if c.isnull)
-                || truth_with(Some(w), &literal_value) == Some(false)
-        })
+        && crate::eval::folded_truth(s.where_clause.as_ref(), snapshot, &|_| None)
+            .is_some_and(|t| t != Some(true))
 }
 
 /// `sel`'s tree has an INTERSECT.
@@ -1852,7 +1886,7 @@ impl Level<'_> {
             Some(ast::Node::SqlValueFunction(_)) => true,
             Some(ast::Node::ColumnRef(cr))
                 if self.source.is_some_and(|s| match s.read(cr) {
-                    Read::Column(i) => s.rows.values.get(i).is_some_and(Option::is_some),
+                    Read::Column(i) => matches!(s.rows.values.get(i), Some(Some(Value::Of(..)))),
                     _ => false,
                 }) =>
             {
@@ -1975,50 +2009,25 @@ impl Level<'_> {
 
     /// The constant `n` surely is.
     fn value(&self, n: Option<&ast::Node>) -> Option<Value> {
-        match n? {
-            ast::Node::ColumnRef(cr) => {
-                let source = self.source?;
-                match source.read(cr) {
-                    Read::Column(i) => source.rows.values.get(i).cloned().flatten(),
-                    _ => None,
-                }
-            }
-            // An integer literal cast to an integer type it fits, or to a
-            // domain over one without CHECK constraints (its NOT NULL
-            // holds): the value is the literal's.
-            ast::Node::TypeCast(tc) => {
-                let Some(Value::Int(i)) = literal_value(tc.arg.as_ref()) else {
-                    return None;
-                };
-                let type_name = tc.type_name.as_ref()?;
-                if !type_name.typmods.is_empty() || !type_name.array_bounds.is_empty() {
-                    return None;
-                }
-                let t = crate::ddl::util::resolve_type_name(type_name, self.snapshot)?;
-                let fits = match self.snapshot.unwrap_domain(t) {
-                    oid::INT2 => i16::try_from(i).is_ok(),
-                    oid::INT4 => i32::try_from(i).is_ok(),
-                    oid::INT8 => true,
-                    _ => false,
-                };
-                let checked = self.snapshot.domain_chain(t).iter().any(|d| {
-                    self.snapshot
-                        .domain_constraints
-                        .get(d)
-                        .into_iter()
-                        .flatten()
-                        .any(|c| c.kind == crate::ddl::types::DomainConstraintKind::Check)
-                });
-                (fits && !checked).then_some(Value::Int(i))
-            }
-            _ => literal_value(n),
-        }
+        Value::of(n, self.snapshot, &|r| self.column(r))
     }
 
-    /// What `n`, a qualification, surely evaluates to (see
-    /// [`truth_with`]).
+    /// The constant the column `n` reads holds.
+    fn column(&self, n: &ast::Node) -> Option<Arc<ast::Node>> {
+        let ast::Node::ColumnRef(cr) = n else {
+            return None;
+        };
+        let source = self.source?;
+        let Read::Column(i) = source.read(cr) else {
+            return None;
+        };
+        let value = source.rows.values.get(i)?.as_ref()?;
+        Some(Arc::new(value.node(source.rows.type_of(i))?))
+    }
+
+    /// What `n`, a qualification, surely is: TRUE or FALSE.
     fn truth(&self, n: Option<&ast::Node>) -> Option<bool> {
-        truth_with(n, &|v| self.value(v))
+        crate::eval::truth(n, self.snapshot, &|r| self.column(r)).flatten()
     }
 
     /// The error a qualification surely raises: one testing a failing
@@ -2107,12 +2116,10 @@ impl Level<'_> {
         };
         // A column, by the type its equality's operator takes it as.
         type Member = (usize, Option<PgTypeOid>);
-        // Constants of one column are equal when they are the same
-        // literal, or the same number (`3`, `3.0`, `3::int8`, and of a
-        // column of an integer or numeric type `'3'`). Each equality's
-        // column is keyed by the type its operator takes it as, where the
+        // Each equality's constant, an untyped literal read as the
+        // column's type, and column: the column is keyed by the type its operator takes it as, where the
         // operator resolves (else it may share a class with any other).
-        let column_const = |e: &ast::AExpr| -> Option<(Member, EqConst)> {
+        let column_const = |e: &ast::AExpr| -> Option<(Member, (PgTypeOid, String))> {
             if expr::extract_string_fields(&e.name) != ["="] {
                 return None;
             }
@@ -2153,23 +2160,30 @@ impl Level<'_> {
                         _ => None,
                     }
                 });
-            let numeric = column_type
-                .is_some_and(|t| [oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC].contains(&t));
-            Some((
-                (i, operand),
-                eq_const(lit.as_ref(), numeric, self.snapshot)?,
-            ))
+            let untyped = matches!(
+                lit,
+                Some(ast::Node::AConst(c)) if matches!(c.val, Some(ast::AConstValue::String(_)))
+            );
+            let value = match column_type {
+                Some(t) if untyped => crate::eval::conversion(lit.as_ref(), t, None, self.snapshot),
+                _ => crate::eval::constant(lit.as_ref(), self.snapshot),
+            };
+            Some(((i, operand), value.value()?))
         };
-        let pairs: Option<Vec<(Member, EqConst)>> =
+        let pairs: Option<Vec<(Member, (PgTypeOid, String))>> =
             equalities.iter().map(|e| column_const(e)).collect();
         let shared =
             |(c, s): &Member, (d, t): &Member| c == d && (s.is_none() || t.is_none() || s == t);
+        let equal = |a: &(PgTypeOid, String), b: &(PgTypeOid, String)| {
+            let [x, y] = [a, b].map(|(t, v)| crate::eval::literal(*t, Some(v)));
+            a == b || crate::eval::case_equal(Some(&x), Some(&y), self.snapshot) == Some(true)
+        };
         pairs.is_some_and(|pairs| {
             pairs.iter().all(|(c, v)| {
                 pairs
                     .iter()
                     .filter(|(d, _)| shared(c, d))
-                    .all(|(_, w)| w == v)
+                    .all(|(_, w)| equal(w, v))
             })
         })
     }
@@ -2773,10 +2787,13 @@ fn range_const(snapshot: &PgCatalog, n: Option<&ast::Node>) -> Option<(PgTypeOid
             let (bounds, flags) = match fc.args.as_slice() {
                 [lower, upper] => ([lower, upper], "[)"),
                 [lower, upper, flags] => {
-                    let Some(Value::Str(flags)) = literal_value(flags.as_ref()) else {
+                    let Some(ast::Node::AConst(c)) = flags.as_ref() else {
                         return None;
                     };
-                    ([lower, upper], flags_str(&flags)?)
+                    let Some(ast::AConstValue::String(flags)) = c.val.as_ref() else {
+                        return None;
+                    };
+                    ([lower, upper], flags_str(&flags.sval)?)
                 }
                 _ => return None,
             };
@@ -3032,17 +3049,29 @@ impl Body<'_> {
         }
     }
 
-    /// The constant `n` surely is: a literal, or a parameter given one.
+    /// The constant `n` surely is.
     fn value(&self, n: Option<&ast::Node>) -> Option<Value> {
-        match self.param(n) {
-            Some(i) => self.args[i].value.clone(),
-            None => literal_value(n),
-        }
+        Value::of(n, self.snapshot, &|r| self.argument(r))
     }
 
-    /// What `n`, a condition, is folded to (see [`truth_with`]).
+    /// The constant the parameter `n` refers to is given, converted to its
+    /// type.
+    fn argument(&self, n: &ast::Node) -> Option<Arc<ast::Node>> {
+        let i = self.param(Some(n))?;
+        let arg = &self.args[i];
+        let given = arg.value.as_ref()?;
+        let declared = self.proc.proargtypes[i];
+        if crate::polymorphic::is_polymorphic(declared) {
+            return Some(Arc::new(given.node(arg.ty)?));
+        }
+        let given = given.node(Some(declared))?;
+        let converted = crate::eval::conversion(Some(&given), declared, None, self.snapshot);
+        Some(Arc::new(Value::given(converted)?.node(Some(declared))?))
+    }
+
+    /// What `n`, a condition, is surely folded to: TRUE or FALSE.
     fn truth(&self, n: Option<&ast::Node>) -> Option<bool> {
-        truth_with(n, &|v| self.value(v))
+        crate::eval::folded_truth(n, self.snapshot, &|r| self.argument(r)).flatten()
     }
 
     /// `n` surely evaluates parameter `k` (the failing argument, no
@@ -3196,188 +3225,6 @@ impl Body<'_> {
     }
 }
 
-/// What `qual` surely evaluates to over a row whose columns `column`
-/// tells the constants of (a literal each, where known): comparisons of
-/// constants (see [`truth_with`]).
-pub(super) fn qual_truth<'a>(
-    qual: Option<&ast::Node>,
-    column: &dyn Fn(&ast::ColumnRef) -> Option<&'a ast::Node>,
-) -> Option<bool> {
-    truth_with(qual, &|n| match n? {
-        ast::Node::ColumnRef(cr) => literal_value(Some(column(cr)?)),
-        _ => literal_value(n),
-    })
-}
-
-/// A constant an equality compares a column with (see [`eq_const`]).
-#[derive(PartialEq)]
-enum EqConst {
-    /// The canonical decimal form of a number.
-    Number(String),
-    Literal(Value),
-}
-
-/// The constant `n` is, compared with a column — of an integer or numeric
-/// type where `numeric`: a literal, or a number (a literal one, or one
-/// cast to such a type, maybe a string).
-fn eq_const(n: Option<&ast::Node>, numeric: bool, snapshot: &PgCatalog) -> Option<EqConst> {
-    // Equal numbers are one value of whatever type they are read as, a
-    // string only of a numeric one.
-    let string = matches!(
-        n,
-        Some(ast::Node::AConst(c)) if matches!(c.val, Some(ast::AConstValue::String(_)))
-    );
-    if (numeric || !string)
-        && let Some(number) = number_const(n, snapshot)
-    {
-        return Some(EqConst::Number(number));
-    }
-    literal_value(n).map(EqConst::Literal)
-}
-
-/// The canonical decimal form of the number `n` surely is.
-fn number_const(n: Option<&ast::Node>, snapshot: &PgCatalog) -> Option<String> {
-    match n? {
-        ast::Node::AConst(c) => match c.val.as_ref()? {
-            ast::AConstValue::Integer(i) => Some(i.ival.to_string()),
-            ast::AConstValue::Float(f) => canonical_decimal(&f.fval),
-            ast::AConstValue::String(s) => canonical_decimal(&s.sval),
-            _ => None,
-        },
-        ast::Node::TypeCast(tc) => {
-            let t = crate::ddl::util::resolve_type_name(tc.type_name.as_ref()?, snapshot)?;
-            if ![oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC].contains(&t)
-                || tc.type_name.as_ref().is_some_and(|t| !t.typmods.is_empty())
-            {
-                return None;
-            }
-            number_const(tc.arg.as_ref(), snapshot)
-        }
-        _ => None,
-    }
-}
-
-/// `[+-]digits[.digits]` (surrounding spaces allowed) without its sign
-/// when zero, leading zeros or trailing fractional ones.
-fn canonical_decimal(s: &str) -> Option<String> {
-    let s = s.trim();
-    let (negative, s) = match s.as_bytes().first()? {
-        b'-' => (true, &s[1..]),
-        b'+' => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
-    if int.is_empty() && frac.is_empty()
-        || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let int = int.trim_start_matches('0');
-    let frac = frac.trim_end_matches('0');
-    let int = if int.is_empty() { "0" } else { int };
-    let mut out = String::new();
-    if negative && (int != "0" || !frac.is_empty()) {
-        out.push('-');
-    }
-    out.push_str(int);
-    if !frac.is_empty() {
-        out.push('.');
-        out.push_str(frac);
-    }
-    Some(out)
-}
-
-/// The constant the literal `n` is.
-fn literal_value(n: Option<&ast::Node>) -> Option<Value> {
-    match n? {
-        ast::Node::AConst(c) => match c.val.as_ref()? {
-            ast::AConstValue::Integer(i) => Some(Value::Int(i64::from(i.ival))),
-            ast::AConstValue::String(s) => Some(Value::Str(s.sval.clone())),
-            ast::AConstValue::Boolean(b) => Some(Value::Bool(b.boolval)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// What `n`, a condition, surely evaluates to, its operands' constants
-/// told by `value`: comparisons of constants, which the planner folds
-/// (and which evaluate so at run time).
-fn truth_with(
-    n: Option<&ast::Node>,
-    value: &dyn Fn(Option<&ast::Node>) -> Option<Value>,
-) -> Option<bool> {
-    use ast::BoolExprType as B;
-    match n? {
-        ast::Node::AConst(_) => match value(n)? {
-            Value::Bool(b) => Some(b),
-            _ => None,
-        },
-        ast::Node::BoolExpr(b) => {
-            let args: Vec<Option<bool>> = b
-                .args
-                .iter()
-                .map(|a| truth_with(a.as_ref(), value))
-                .collect();
-            match b.boolop {
-                B::AndExpr if args.contains(&Some(false)) => Some(false),
-                B::AndExpr => args.iter().all(|a| *a == Some(true)).then_some(true),
-                B::OrExpr if args.contains(&Some(true)) => Some(true),
-                B::OrExpr => args.iter().all(|a| *a == Some(false)).then_some(false),
-                B::NotExpr => match args.as_slice() {
-                    [Some(a)] => Some(!a),
-                    _ => None,
-                },
-            }
-        }
-        ast::Node::NullTest(nt) => {
-            nt.arg.as_ref()?;
-            value(nt.arg.as_ref())?;
-            Some(nt.nulltesttype == ast::NullTestType::IsNotNull)
-        }
-        ast::Node::AExpr(e) => {
-            let name = match e.name.as_slice() {
-                [n] => match n.as_ref()? {
-                    ast::Node::String(s) => s.sval.as_str(),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            e.lexpr.as_ref()?;
-            let l = value(e.lexpr.as_ref())?;
-            match e.kind {
-                ast::AExprKind::AexprOp => {
-                    e.rexpr.as_ref()?;
-                    compare(name, &l, &value(e.rexpr.as_ref())?)
-                }
-                ast::AExprKind::AexprIn => {
-                    let Some(ast::Node::List(list)) = e.rexpr.as_ref() else {
-                        return None;
-                    };
-                    let eq: Vec<Option<bool>> = list
-                        .items
-                        .iter()
-                        .map(|r| compare("=", &l, &value(r.as_ref())?))
-                        .collect();
-                    let any = if eq.contains(&Some(true)) {
-                        Some(true)
-                    } else {
-                        eq.iter().all(|e| *e == Some(false)).then_some(false)
-                    };
-                    // `<>` is NOT IN.
-                    match name {
-                        "=" => any,
-                        "<>" => any.map(|a| !a),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 /// The operator expression `l <op> r`, as the parser builds out of a
 /// BETWEEN or an IN.
 fn comparison(op: &str, l: Option<&ast::Node>, r: Option<&ast::Node>) -> ast::AExpr {
@@ -3391,33 +3238,6 @@ fn comparison(op: &str, l: Option<&ast::Node>, r: Option<&ast::Node>) -> ast::AE
 
         ..Default::default()
     }
-}
-
-/// `l <op> r` of two constants, when decided: integers (a string literal
-/// against one is read as one, as its unknown type is resolved), strings
-/// and booleans by equality (the default collation is deterministic).
-fn compare(op: &str, l: &Value, r: &Value) -> Option<bool> {
-    let int = |v: &Value| match v {
-        Value::Int(i) => Some(*i),
-        Value::Str(s) => s.trim().parse::<i64>().ok(),
-        Value::Bool(_) => None,
-    };
-    let ord = match (l, r) {
-        (Value::Int(_), _) | (_, Value::Int(_)) => int(l)?.cmp(&int(r)?),
-        (Value::Str(a), Value::Str(b)) if matches!(op, "=" | "<>" | "!=") => a.cmp(b),
-        (Value::Bool(a), Value::Bool(b)) if matches!(op, "=" | "<>" | "!=") => a.cmp(b),
-        _ => return None,
-    };
-    use std::cmp::Ordering::*;
-    Some(match op {
-        "=" => ord == Equal,
-        "<>" | "!=" => ord != Equal,
-        "<" => ord == Less,
-        "<=" => ord != Greater,
-        ">" => ord == Greater,
-        ">=" => ord != Less,
-        _ => return None,
-    })
 }
 
 /// The rows of the single FROM item a select list reads, when it surely

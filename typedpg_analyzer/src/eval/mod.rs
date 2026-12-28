@@ -11,6 +11,7 @@
 
 mod allowed;
 mod collation;
+mod condition;
 mod fold;
 mod session;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use typedpg_pg_query::ast;
 use typedpg_pg_query::eval as pg;
 
 pub(crate) use collation::Collation;
+pub(crate) use condition::{Constants, Expression, folded_truth, over_row, over_scope, truth};
 pub(crate) use fold::Folder;
 pub(crate) use session::{Session, depends_on_settings};
 
@@ -139,10 +141,6 @@ pub(crate) enum Fact {
 /// variable, an aggregate. `None`: nothing more than what it is.
 pub(crate) type Facts<'a> = dyn Fn(&ast::Node) -> Option<Fact> + 'a;
 
-/// What the planner substitutes for a column reference before folding
-/// (the output expression of a subquery it pulls up), if anything.
-pub(crate) type Columns<'a> = dyn Fn(&ast::ColumnRef) -> Option<std::sync::Arc<ast::Node>> + 'a;
-
 /// `text`, an untyped literal, read as a value of type `t` (its input
 /// function) under the type modifier `typmod` by `session`.
 pub(crate) fn input(session: &Session, t: PgTypeOid, typmod: Option<i32>, text: &str) -> Outcome {
@@ -205,20 +203,37 @@ pub(crate) fn constant(node: Option<&ast::Node>, interp: &PgCatalog) -> Outcome 
     constant_in(node, interp, &|_| None)
 }
 
-/// [`constant`] of `node` in a scope whose columns `columns` substitutes:
+/// [`constant`] of `node` in a scope whose columns `constants` substitutes
+/// (the output expression of a subquery the planner pulls up, for one):
 /// `x::int2` over `(SELECT 40000 AS x) s` is `40000::int2` once `s` is
 /// pulled up (`pullup_replace_vars` precedes `eval_const_expressions`).
 pub(crate) fn constant_in(
     node: Option<&ast::Node>,
     interp: &PgCatalog,
-    columns: &Columns<'_>,
+    constants: &Constants<'_>,
 ) -> Outcome {
     evaluate(
         node,
         interp,
-        columns,
+        constants,
         |cooker, node| Some(cooker.cook(node)),
         Folder::planning(interp),
+    )
+}
+
+/// What `node` gives executed, in a scope as [`constant_in`]'s.
+pub(crate) fn executed_in(
+    node: Option<&ast::Node>,
+    interp: &PgCatalog,
+    constants: &Constants<'_>,
+) -> Outcome {
+    let session = Session::declared(interp);
+    evaluate(
+        node,
+        interp,
+        constants,
+        |cooker, node| Some(cooker.in_session(session.clone()).cook(node)),
+        Folder::executing(interp).in_session(session.clone()),
     )
 }
 
@@ -338,23 +353,21 @@ impl Drop for Running {
 fn evaluate(
     node: Option<&ast::Node>,
     interp: &PgCatalog,
-    columns: &Columns<'_>,
+    constants: &Constants<'_>,
     cook: impl FnOnce(&Cooker<'_>, &ast::Node) -> Option<Cooked>,
     folder: Folder<'_>,
 ) -> Outcome {
     let Some(node) = node else {
         return Outcome::Unknown;
     };
-    let Some(reads_columns) = is_closed(node, columns) else {
+    let limit = NODE_LIMIT.get();
+    if node.nodes().take(limit + 1).count() > limit {
+        return Outcome::Unknown;
+    }
+    let Some(node) = replaced(node, constants) else {
         return Outcome::Unknown;
     };
-    let substituted;
-    let node = if reads_columns {
-        substituted = substitute(node, columns);
-        &substituted
-    } else {
-        node
-    };
+    let node = &*node;
     let Some(_running) = Running::enter() else {
         return Outcome::Unknown;
     };
@@ -366,66 +379,78 @@ fn evaluate(
     }
 }
 
-/// Whether `node` reads nothing but constants and columns `columns`
-/// substitutes (`Some`, true when there are such columns).
-fn is_closed(node: &ast::Node, columns: &Columns<'_>) -> Option<bool> {
+/// `node` with what it reads replaced by the constants `constants` knows (an
+/// untyped literal as the `text` a subquery's output resolves it to), when
+/// they are all it reads.
+fn replaced<'n>(
+    node: &'n ast::Node,
+    constants: &Constants<'_>,
+) -> Option<std::borrow::Cow<'n, ast::Node>> {
     use typedpg_pg_query::NodeRef;
-    // The most common leaves, without a walk.
-    if let ast::Node::ColumnRef(cr) = node {
-        return columns(cr).is_some().then_some(true);
+    let reads = |n: &ast::Node| matches!(n, ast::Node::ColumnRef(_) | ast::Node::ParamRef(_));
+    if reads(node) {
+        return constants(node).map(|c| std::borrow::Cow::Owned(typed(&c)));
     }
-    let mut reads_columns = false;
-    let limit = NODE_LIMIT.get();
-    for (i, (n, ..)) in node.nodes().enumerate() {
+    let mut closed = true;
+    for (n, ..) in node.nodes() {
         match n {
-            _ if i >= limit => return None,
-            NodeRef::ColumnRef(cr) => {
-                columns(cr)?;
-                reads_columns = true;
-            }
-            NodeRef::ParamRef(_) | NodeRef::SubLink(_) | NodeRef::SetToDefault(_) => return None,
+            NodeRef::SubLink(_) | NodeRef::SetToDefault(_) => return None,
+            NodeRef::ColumnRef(_) | NodeRef::ParamRef(_) => closed = false,
             _ => {}
         }
     }
-    Some(reads_columns)
-}
-
-/// `node` with the columns `columns` knows replaced by their expressions: an
-/// untyped literal as the `text` a subquery's output resolves it to.
-fn substitute(node: &ast::Node, columns: &Columns<'_>) -> ast::Node {
+    if closed {
+        return Some(std::borrow::Cow::Borrowed(node));
+    }
     let mut node = node.clone();
+    let mut known = true;
     node.rewrite(&mut |_| true, &mut |n| {
-        if let ast::Node::ColumnRef(cr) = n
-            && let Some(value) = columns(cr)
-        {
-            *n = match &*value {
-                literal @ ast::Node::AConst(c)
-                    if c.isnull || matches!(c.val, Some(ast::AConstValue::String(_))) =>
-                {
-                    as_text(literal.clone())
-                }
-                value => value.clone(),
-            };
+        if reads(n) {
+            match constants(n) {
+                Some(c) => *n = typed(&c),
+                None => known = false,
+            }
         }
     });
-    node
+    known.then_some(std::borrow::Cow::Owned(node))
 }
 
-/// `literal::pg_catalog.text`.
-fn as_text(literal: ast::Node) -> ast::Node {
-    let name = |s: &str| Some(ast::Node::String(ast::String { sval: s.to_owned() }.into()));
+/// The constant `value`, an untyped literal as `text`.
+fn typed(value: &ast::Node) -> ast::Node {
+    match value {
+        ast::Node::AConst(c) if c.isnull || matches!(c.val, Some(ast::AConstValue::String(_))) => {
+            cast(value.clone(), oid::TEXT)
+        }
+        value => value.clone(),
+    }
+}
+
+/// The constant `value` of type `t`, as an [`Outcome::Value`] is one, or its
+/// NULL.
+pub(crate) fn literal(t: PgTypeOid, value: Option<&str>) -> ast::Node {
+    let constant = ast::AConst {
+        val: value.map(|v| ast::AConstValue::String(ast::String { sval: v.to_owned() })),
+        isnull: value.is_none(),
+        location: -1,
+    };
+    cast(
+        ast::Node::AConst(constant.into()),
+        if t == oid::UNKNOWN { oid::TEXT } else { t },
+    )
+}
+
+/// `arg` cast to type `t`.
+fn cast(arg: ast::Node, t: PgTypeOid) -> ast::Node {
+    let type_name = ast::TypeName {
+        type_oid: t.get(),
+        typemod: -1,
+        location: -1,
+        ..Default::default()
+    };
     ast::Node::TypeCast(
         ast::TypeCast {
-            arg: Some(literal),
-            type_name: Some(
-                ast::TypeName {
-                    names: vec![name("pg_catalog"), name("text")],
-                    typemod: -1,
-                    location: -1,
-                    ..Default::default()
-                }
-                .into(),
-            ),
+            arg: Some(arg),
+            type_name: Some(type_name.into()),
             location: -1,
         }
         .into(),
@@ -464,19 +489,30 @@ pub(crate) fn case_equal(
     when: Option<&ast::Node>,
     interp: &PgCatalog,
 ) -> Option<bool> {
-    let equal = ast::AExpr {
-        name: vec![Some(ast::Node::String(
-            ast::String {
-                sval: "=".to_owned(),
-            }
-            .into(),
-        ))],
-        lexpr: Some(test?.clone()),
-        rexpr: Some(when?.clone()),
+    compared(test, "=", when, interp)
+}
+
+/// Whether the condition `left op right` over constants is TRUE.
+pub(crate) fn compared(
+    left: Option<&ast::Node>,
+    op: &str,
+    right: Option<&ast::Node>,
+    interp: &PgCatalog,
+) -> Option<bool> {
+    let name = ast::Node::String(
+        ast::String {
+            sval: op.to_owned(),
+        }
+        .into(),
+    );
+    let comparison = ast::AExpr {
+        name: vec![Some(name)],
+        lexpr: Some(left?.clone()),
+        rexpr: Some(right?.clone()),
         location: -1,
         ..Default::default()
     };
-    match operator(&equal, interp) {
+    match operator(&comparison, interp) {
         Outcome::Value(_, v) => Some(v == "t"),
         Outcome::Null => Some(false),
         Outcome::Error(_) | Outcome::Unknown => None,
@@ -518,7 +554,7 @@ pub(crate) fn range_shape(interp: &PgCatalog, t: PgTypeOid, text: &str) -> Optio
 /// the C collation).
 pub(crate) fn compare(t: PgTypeOid, a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let args = [(t.get(), Some(a)), (t.get(), Some(b))];
-    match Session::UNKNOWN.call(pg::comparison(t.get())?, oid::INT4, &args) {
+    match Session::UNKNOWN.call(pg::comparison(t.get())?, oid::INT4, &args, false) {
         pg::Outcome::Value(order) => Some(order.parse::<i32>().ok()?.cmp(&0)),
         _ => None,
     }

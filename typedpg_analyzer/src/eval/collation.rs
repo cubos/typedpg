@@ -24,6 +24,11 @@ pub(crate) enum Collation {
 const C: [u32; 2] = [950, 951];
 
 impl Collation {
+    pub(super) const C: Collation = Collation::Known {
+        oid: PgCollationOid::new(C[0]).unwrap(),
+        explicit: false,
+    };
+
     /// The state of a value of type `t` with nothing else to say of it (a
     /// constant, a column of that type).
     pub(crate) fn of_type(interp: &PgCatalog, t: PgTypeOid) -> Collation {

@@ -2065,16 +2065,6 @@ fn infer_expr_unlocated(
                         ctx,
                     ));
             let typmod = agreed_typmod(&args, resolved_type);
-            ctx.note_strict(
-                mm.location,
-                crate::nonnull::StrictNode::ExactFold,
-                crate::nonnull::subst::folds_exactly(resolved_type, typmod, snapshot),
-            );
-            ctx.note_strict(
-                mm.location,
-                crate::nonnull::StrictNode::FloatFold,
-                crate::nonnull::subst::folds_as_float(resolved_type, snapshot),
-            );
             let branches: Vec<(Option<&ast::Node>, &ExprType)> =
                 mm.args.iter().map(Option::as_ref).zip(&args).collect();
             let mut refine = conditional::branches_refine(&branches, resolved_type, snapshot);
@@ -3075,8 +3065,9 @@ pub(crate) fn capture_plan_time_errors<R>(f: impl FnOnce() -> R) -> (R, Vec<Plan
 /// fail every execution (see [`crate::eval`]).
 fn check_folding(node: Option<&ast::Node>, ctx: Ctx<'_>) -> Result<(), AnalyzeError> {
     if plan_time_checks()
-        && let Some(e) = crate::eval::constant_in(node, ctx.snapshot, &|cr| {
-            plan_fold::substituted_column(cr, ctx)
+        && let Some(e) = crate::eval::constant_in(node, ctx.snapshot, &|n| match n {
+            ast::Node::ColumnRef(cr) => plan_fold::substituted_column(cr, ctx),
+            _ => None,
         })
         .error()
         && let Some(e) = plan_time_error(crate::error::node_location(node), e.at(node))

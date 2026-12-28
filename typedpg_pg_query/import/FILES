@@ -59,6 +59,7 @@ src/backend/utils/adt/jsonpath_scan.c
 src/backend/utils/adt/like.c
 src/backend/utils/adt/mac.c
 src/backend/utils/adt/mac8.c
+src/backend/utils/adt/misc.c
 src/backend/utils/adt/multirangetypes.c
 src/backend/utils/adt/name.c
 src/backend/utils/adt/network.c

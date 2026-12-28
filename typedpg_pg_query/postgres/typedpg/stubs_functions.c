@@ -7,6 +7,8 @@ extern void typedpg_unavailable(const char *name) __attribute__((noreturn));
 #endif
 void AbortOutOfAnyTransaction(void) { typedpg_unavailable("AbortOutOfAnyTransaction"); }
 void AcquireRewriteLocks(void) { typedpg_unavailable("AcquireRewriteLocks"); }
+void AllocateDir(void) { typedpg_unavailable("AllocateDir"); }
+void AllocateFile(void) { typedpg_unavailable("AllocateFile"); }
 void AtEOXact_GUC(void) { typedpg_unavailable("AtEOXact_GUC"); }
 void BlessTupleDesc(void) { typedpg_unavailable("BlessTupleDesc"); }
 void BuildTupleFromCStrings(void) { typedpg_unavailable("BuildTupleFromCStrings"); }
@@ -30,7 +32,9 @@ void ExecPrepareExpr(void) { typedpg_unavailable("ExecPrepareExpr"); }
 void ExecStoreHeapTuple(void) { typedpg_unavailable("ExecStoreHeapTuple"); }
 void ExtractSetVariableArgs(void) { typedpg_unavailable("ExtractSetVariableArgs"); }
 void FindDefaultConversion(void) { typedpg_unavailable("FindDefaultConversion"); }
+void FreeDir(void) { typedpg_unavailable("FreeDir"); }
 void FreeExecutorState(void) { typedpg_unavailable("FreeExecutorState"); }
+void FreeFile(void) { typedpg_unavailable("FreeFile"); }
 void GUCArrayAdd(void) { typedpg_unavailable("GUCArrayAdd"); }
 void GUCArrayDelete(void) { typedpg_unavailable("GUCArrayDelete"); }
 void GetActiveSnapshot(void) { typedpg_unavailable("GetActiveSnapshot"); }
@@ -88,13 +92,16 @@ void RI_FKey_setdefault_del(void) { typedpg_unavailable("RI_FKey_setdefault_del"
 void RI_FKey_setdefault_upd(void) { typedpg_unavailable("RI_FKey_setdefault_upd"); }
 void RI_FKey_setnull_del(void) { typedpg_unavailable("RI_FKey_setnull_del"); }
 void RI_FKey_setnull_upd(void) { typedpg_unavailable("RI_FKey_setnull_upd"); }
+void ReadDir(void) { typedpg_unavailable("ReadDir"); }
 void ReadNextFullTransactionId(void) { typedpg_unavailable("ReadNextFullTransactionId"); }
 void ReadNextMultiXactId(void) { typedpg_unavailable("ReadNextMultiXactId"); }
 void RegisterExprContextCallback(void) { typedpg_unavailable("RegisterExprContextCallback"); }
 void RegisterSnapshot(void) { typedpg_unavailable("RegisterSnapshot"); }
 void RegisterSubXactCallback(void) { typedpg_unavailable("RegisterSubXactCallback"); }
 void RegisterXactCallback(void) { typedpg_unavailable("RegisterXactCallback"); }
+void RelationGetReplicaIndex(void) { typedpg_unavailable("RelationGetReplicaIndex"); }
 void ReleaseAllPlanCacheRefsInOwner(void) { typedpg_unavailable("ReleaseAllPlanCacheRefsInOwner"); }
+void ResetLatch(void) { typedpg_unavailable("ResetLatch"); }
 void ResourceOwnerCreate(void) { typedpg_unavailable("ResourceOwnerCreate"); }
 void ResourceOwnerDelete(void) { typedpg_unavailable("ResourceOwnerDelete"); }
 void ResourceOwnerEnlarge(void) { typedpg_unavailable("ResourceOwnerEnlarge"); }
@@ -132,6 +139,7 @@ void TypeShellMake(void) { typedpg_unavailable("TypeShellMake"); }
 void UnlockDatabaseObject(void) { typedpg_unavailable("UnlockDatabaseObject"); }
 void UnregisterExprContextCallback(void) { typedpg_unavailable("UnregisterExprContextCallback"); }
 void UnregisterSnapshot(void) { typedpg_unavailable("UnregisterSnapshot"); }
+void WaitLatch(void) { typedpg_unavailable("WaitLatch"); }
 void aclcheck_error(void) { typedpg_unavailable("aclcheck_error"); }
 void aclcheck_error_type(void) { typedpg_unavailable("aclcheck_error_type"); }
 void addHyperLogLog(void) { typedpg_unavailable("addHyperLogLog"); }
@@ -139,7 +147,6 @@ void add_exact_object_address(void) { typedpg_unavailable("add_exact_object_addr
 void amvalidate(void) { typedpg_unavailable("amvalidate"); }
 void any_in(void) { typedpg_unavailable("any_in"); }
 void any_out(void) { typedpg_unavailable("any_out"); }
-void any_value_transfn(void) { typedpg_unavailable("any_value_transfn"); }
 void anyarray_in(void) { typedpg_unavailable("anyarray_in"); }
 void anyarray_out(void) { typedpg_unavailable("anyarray_out"); }
 void anyarray_recv(void) { typedpg_unavailable("anyarray_recv"); }
@@ -314,8 +321,6 @@ void cstring_in(void) { typedpg_unavailable("cstring_in"); }
 void cstring_out(void) { typedpg_unavailable("cstring_out"); }
 void cstring_recv(void) { typedpg_unavailable("cstring_recv"); }
 void cstring_send(void) { typedpg_unavailable("cstring_send"); }
-void current_database(void) { typedpg_unavailable("current_database"); }
-void current_query(void) { typedpg_unavailable("current_query"); }
 void currval_oid(void) { typedpg_unavailable("currval_oid"); }
 void cursor_to_xml(void) { typedpg_unavailable("cursor_to_xml"); }
 void cursor_to_xmlschema(void) { typedpg_unavailable("cursor_to_xmlschema"); }
@@ -325,6 +330,7 @@ void database_to_xmlschema(void) { typedpg_unavailable("database_to_xmlschema");
 void date_random(void) { typedpg_unavailable("date_random"); }
 void datetime_format_has_tz(void) { typedpg_unavailable("datetime_format_has_tz"); }
 void deleteDependencyRecordsFor(void) { typedpg_unavailable("deleteDependencyRecordsFor"); }
+void directory_is_empty(void) { typedpg_unavailable("directory_is_empty"); }
 void dispell_init(void) { typedpg_unavailable("dispell_init"); }
 void dispell_lexize(void) { typedpg_unavailable("dispell_lexize"); }
 void domain_check_safe(void) { typedpg_unavailable("domain_check_safe"); }
@@ -392,6 +398,7 @@ void get_ps_display(void) { typedpg_unavailable("get_ps_display"); }
 void get_relkind_objtype(void) { typedpg_unavailable("get_relkind_objtype"); }
 void get_rte_attribute_name(void) { typedpg_unavailable("get_rte_attribute_name"); }
 void get_sortgroupref_tle(void) { typedpg_unavailable("get_sortgroupref_tle"); }
+void get_tablespace_location(void) { typedpg_unavailable("get_tablespace_location"); }
 void get_tablespace_name(void) { typedpg_unavailable("get_tablespace_name"); }
 void get_tablespace_oid(void) { typedpg_unavailable("get_tablespace_oid"); }
 void get_tle_by_resno(void) { typedpg_unavailable("get_tle_by_resno"); }
@@ -608,7 +615,6 @@ void oper(void) { typedpg_unavailable("oper"); }
 void oprid(void) { typedpg_unavailable("oprid"); }
 void ordered_set_transition(void) { typedpg_unavailable("ordered_set_transition"); }
 void ordered_set_transition_multi(void) { typedpg_unavailable("ordered_set_transition_multi"); }
-void parse_ident(void) { typedpg_unavailable("parse_ident"); }
 void parsetext(void) { typedpg_unavailable("parsetext"); }
 void percentile_cont_float8_final(void) { typedpg_unavailable("percentile_cont_float8_final"); }
 void percentile_cont_float8_multi_final(void) { typedpg_unavailable("percentile_cont_float8_multi_final"); }
@@ -640,7 +646,6 @@ void pg_available_wal_summaries(void) { typedpg_unavailable("pg_available_wal_su
 void pg_backend_pid(void) { typedpg_unavailable("pg_backend_pid"); }
 void pg_backup_start(void) { typedpg_unavailable("pg_backup_start"); }
 void pg_backup_stop(void) { typedpg_unavailable("pg_backup_stop"); }
-void pg_basetype(void) { typedpg_unavailable("pg_basetype"); }
 void pg_bindtextdomain(void) { typedpg_unavailable("pg_bindtextdomain"); }
 void pg_blocking_pids(void) { typedpg_unavailable("pg_blocking_pids"); }
 void pg_cancel_backend(void) { typedpg_unavailable("pg_cancel_backend"); }
@@ -650,8 +655,6 @@ void pg_clear_attribute_stats(void) { typedpg_unavailable("pg_clear_attribute_st
 void pg_clear_extended_stats(void) { typedpg_unavailable("pg_clear_extended_stats"); }
 void pg_clear_relation_stats(void) { typedpg_unavailable("pg_clear_relation_stats"); }
 void pg_collation_actual_version(void) { typedpg_unavailable("pg_collation_actual_version"); }
-void pg_collation_for(void) { typedpg_unavailable("pg_collation_for"); }
-void pg_column_is_updatable(void) { typedpg_unavailable("pg_column_is_updatable"); }
 void pg_comp_crc32c(void) { typedpg_unavailable("pg_comp_crc32c"); }
 void pg_config(void) { typedpg_unavailable("pg_config"); }
 void pg_control_checkpoint(void) { typedpg_unavailable("pg_control_checkpoint"); }
@@ -666,8 +669,6 @@ void pg_copy_physical_replication_slot_b(void) { typedpg_unavailable("pg_copy_ph
 void pg_create_logical_replication_slot(void) { typedpg_unavailable("pg_create_logical_replication_slot"); }
 void pg_create_physical_replication_slot(void) { typedpg_unavailable("pg_create_physical_replication_slot"); }
 void pg_create_restore_point(void) { typedpg_unavailable("pg_create_restore_point"); }
-void pg_current_logfile(void) { typedpg_unavailable("pg_current_logfile"); }
-void pg_current_logfile_1arg(void) { typedpg_unavailable("pg_current_logfile_1arg"); }
 void pg_current_wal_flush_lsn(void) { typedpg_unavailable("pg_current_wal_flush_lsn"); }
 void pg_current_wal_insert_lsn(void) { typedpg_unavailable("pg_current_wal_insert_lsn"); }
 void pg_current_wal_lsn(void) { typedpg_unavailable("pg_current_wal_lsn"); }
@@ -681,7 +682,6 @@ void pg_ddl_command_recv(void) { typedpg_unavailable("pg_ddl_command_recv"); }
 void pg_ddl_command_send(void) { typedpg_unavailable("pg_ddl_command_send"); }
 void pg_describe_object(void) { typedpg_unavailable("pg_describe_object"); }
 void pg_drop_replication_slot(void) { typedpg_unavailable("pg_drop_replication_slot"); }
-void pg_error_on_null(void) { typedpg_unavailable("pg_error_on_null"); }
 void pg_event_trigger_ddl_commands(void) { typedpg_unavailable("pg_event_trigger_ddl_commands"); }
 void pg_event_trigger_dropped_objects(void) { typedpg_unavailable("pg_event_trigger_dropped_objects"); }
 void pg_event_trigger_table_rewrite_oid(void) { typedpg_unavailable("pg_event_trigger_table_rewrite_oid"); }
@@ -693,9 +693,7 @@ void pg_filenode_relation(void) { typedpg_unavailable("pg_filenode_relation"); }
 void pg_get_acl(void) { typedpg_unavailable("pg_get_acl"); }
 void pg_get_aios(void) { typedpg_unavailable("pg_get_aios"); }
 void pg_get_backend_memory_contexts(void) { typedpg_unavailable("pg_get_backend_memory_contexts"); }
-void pg_get_catalog_foreign_keys(void) { typedpg_unavailable("pg_get_catalog_foreign_keys"); }
 void pg_get_dsm_registry_allocations(void) { typedpg_unavailable("pg_get_dsm_registry_allocations"); }
-void pg_get_keywords(void) { typedpg_unavailable("pg_get_keywords"); }
 void pg_get_loaded_modules(void) { typedpg_unavailable("pg_get_loaded_modules"); }
 void pg_get_multixact_members(void) { typedpg_unavailable("pg_get_multixact_members"); }
 void pg_get_multixact_stats(void) { typedpg_unavailable("pg_get_multixact_stats"); }
@@ -703,7 +701,6 @@ void pg_get_object_address(void) { typedpg_unavailable("pg_get_object_address");
 void pg_get_publication_sequences(void) { typedpg_unavailable("pg_get_publication_sequences"); }
 void pg_get_publication_tables_a(void) { typedpg_unavailable("pg_get_publication_tables_a"); }
 void pg_get_publication_tables_b(void) { typedpg_unavailable("pg_get_publication_tables_b"); }
-void pg_get_replica_identity_index(void) { typedpg_unavailable("pg_get_replica_identity_index"); }
 void pg_get_replication_slots(void) { typedpg_unavailable("pg_get_replication_slots"); }
 void pg_get_sequence_data(void) { typedpg_unavailable("pg_get_sequence_data"); }
 void pg_get_shmem_allocations(void) { typedpg_unavailable("pg_get_shmem_allocations"); }
@@ -724,8 +721,6 @@ void pg_index_has_property(void) { typedpg_unavailable("pg_index_has_property");
 void pg_indexam_has_property(void) { typedpg_unavailable("pg_indexam_has_property"); }
 void pg_indexam_progress_phasename(void) { typedpg_unavailable("pg_indexam_progress_phasename"); }
 void pg_indexes_size(void) { typedpg_unavailable("pg_indexes_size"); }
-void pg_input_error_info(void) { typedpg_unavailable("pg_input_error_info"); }
-void pg_input_is_valid(void) { typedpg_unavailable("pg_input_is_valid"); }
 void pg_is_in_recovery(void) { typedpg_unavailable("pg_is_in_recovery"); }
 void pg_is_wal_replay_paused(void) { typedpg_unavailable("pg_is_wal_replay_paused"); }
 void pg_isolation_test_session_is_blocked(void) { typedpg_unavailable("pg_isolation_test_session_is_blocked"); }
@@ -767,8 +762,6 @@ void pg_node_tree_recv(void) { typedpg_unavailable("pg_node_tree_recv"); }
 void pg_node_tree_send(void) { typedpg_unavailable("pg_node_tree_send"); }
 void pg_notification_queue_usage(void) { typedpg_unavailable("pg_notification_queue_usage"); }
 void pg_notify(void) { typedpg_unavailable("pg_notify"); }
-void pg_num_nonnulls(void) { typedpg_unavailable("pg_num_nonnulls"); }
-void pg_num_nulls(void) { typedpg_unavailable("pg_num_nulls"); }
 void pg_numa_available(void) { typedpg_unavailable("pg_numa_available"); }
 void pg_options_to_table(void) { typedpg_unavailable("pg_options_to_table"); }
 void pg_parameter_aclcheck(void) { typedpg_unavailable("pg_parameter_aclcheck"); }
@@ -792,7 +785,6 @@ void pg_regprefix(void) { typedpg_unavailable("pg_regprefix"); }
 void pg_relation_filenode(void) { typedpg_unavailable("pg_relation_filenode"); }
 void pg_relation_filepath(void) { typedpg_unavailable("pg_relation_filepath"); }
 void pg_relation_is_publishable(void) { typedpg_unavailable("pg_relation_is_publishable"); }
-void pg_relation_is_updatable(void) { typedpg_unavailable("pg_relation_is_updatable"); }
 void pg_relation_size(void) { typedpg_unavailable("pg_relation_size"); }
 void pg_reload_conf(void) { typedpg_unavailable("pg_reload_conf"); }
 void pg_replication_origin_advance(void) { typedpg_unavailable("pg_replication_origin_advance"); }
@@ -820,7 +812,6 @@ void pg_show_replication_origin_status(void) { typedpg_unavailable("pg_show_repl
 void pg_size_bytes(void) { typedpg_unavailable("pg_size_bytes"); }
 void pg_size_pretty(void) { typedpg_unavailable("pg_size_pretty"); }
 void pg_size_pretty_numeric(void) { typedpg_unavailable("pg_size_pretty_numeric"); }
-void pg_sleep(void) { typedpg_unavailable("pg_sleep"); }
 void pg_split_walfile_name(void) { typedpg_unavailable("pg_split_walfile_name"); }
 void pg_stat_clear_snapshot(void) { typedpg_unavailable("pg_stat_clear_snapshot"); }
 void pg_stat_file(void) { typedpg_unavailable("pg_stat_file"); }
@@ -974,8 +965,6 @@ void pg_strxfrm_prefix_enabled(void) { typedpg_unavailable("pg_strxfrm_prefix_en
 void pg_switch_wal(void) { typedpg_unavailable("pg_switch_wal"); }
 void pg_sync_replication_slots(void) { typedpg_unavailable("pg_sync_replication_slots"); }
 void pg_table_size(void) { typedpg_unavailable("pg_table_size"); }
-void pg_tablespace_databases(void) { typedpg_unavailable("pg_tablespace_databases"); }
-void pg_tablespace_location(void) { typedpg_unavailable("pg_tablespace_location"); }
 void pg_tablespace_size_name(void) { typedpg_unavailable("pg_tablespace_size_name"); }
 void pg_tablespace_size_oid(void) { typedpg_unavailable("pg_tablespace_size_oid"); }
 void pg_terminate_backend(void) { typedpg_unavailable("pg_terminate_backend"); }
@@ -989,7 +978,6 @@ void pg_try_advisory_xact_lock_int4(void) { typedpg_unavailable("pg_try_advisory
 void pg_try_advisory_xact_lock_int8(void) { typedpg_unavailable("pg_try_advisory_xact_lock_int8"); }
 void pg_try_advisory_xact_lock_shared_int4(void) { typedpg_unavailable("pg_try_advisory_xact_lock_shared_int4"); }
 void pg_try_advisory_xact_lock_shared_int8(void) { typedpg_unavailable("pg_try_advisory_xact_lock_shared_int8"); }
-void pg_typeof(void) { typedpg_unavailable("pg_typeof"); }
 void pg_tzenumerate_end(void) { typedpg_unavailable("pg_tzenumerate_end"); }
 void pg_tzenumerate_next(void) { typedpg_unavailable("pg_tzenumerate_next"); }
 void pg_tzenumerate_start(void) { typedpg_unavailable("pg_tzenumerate_start"); }
@@ -1054,6 +1042,7 @@ void regexeqsel(void) { typedpg_unavailable("regexeqsel"); }
 void regexnejoinsel(void) { typedpg_unavailable("regexnejoinsel"); }
 void regexnesel(void) { typedpg_unavailable("regexnesel"); }
 void relation_close(void) { typedpg_unavailable("relation_close"); }
+void relation_is_updatable(void) { typedpg_unavailable("relation_is_updatable"); }
 void relation_open(void) { typedpg_unavailable("relation_open"); }
 void relation_openrv(void) { typedpg_unavailable("relation_openrv"); }
 void row_security_active(void) { typedpg_unavailable("row_security_active"); }
@@ -1123,8 +1112,6 @@ void statext_ndistinct_deserialize(void) { typedpg_unavailable("statext_ndistinc
 void statext_ndistinct_serialize(void) { typedpg_unavailable("statext_ndistinct_serialize"); }
 void str_casefold(void) { typedpg_unavailable("str_casefold"); }
 void str_initcap(void) { typedpg_unavailable("str_initcap"); }
-void str_tolower(void) { typedpg_unavailable("str_tolower"); }
-void str_toupper(void) { typedpg_unavailable("str_toupper"); }
 void superuser(void) { typedpg_unavailable("superuser"); }
 void superuser_arg(void) { typedpg_unavailable("superuser_arg"); }
 void suppress_redundant_updates_trigger(void) { typedpg_unavailable("suppress_redundant_updates_trigger"); }

@@ -1180,11 +1180,8 @@ impl PgCatalog {
     /// doesn't give is not known). Every column the conjunct reads must be
     /// written a constant, or one of a few (a `CASE` of constants, NULL
     /// when it may be NULL): the conjunct is evaluated over each
-    /// combination of them, with PostgreSQL's built-in comparisons of
-    /// integers, booleans and strings, `length` and `upper` / `lower` of
-    /// text, `AND` / `OR` / `NOT` and the NULL tests (see
-    /// [`crate::nonnull::subst::Eval`]); a CHECK passes a row it is NULL
-    /// for. `Unknown` when a column it reads is not written a constant,
+    /// combination of them (see [`crate::eval`]); a CHECK passes a row it is
+    /// NULL for. `Unknown` when a column it reads is not written a constant,
     /// when something can't be evaluated, when the relation isn't a table
     /// or a DO INSTEAD rule or a BEFORE ROW trigger may change the row
     /// before it is checked.
@@ -1361,10 +1358,9 @@ impl PgCatalog {
         read: &[(String, String)],
         row: &std::collections::HashMap<String, &WrittenValue>,
     ) -> PartOutcome {
-        use crate::nonnull::subst::Val;
-        use crate::nonnull::{LitKind, Literal, ValPred};
+        use crate::nonnull::{Literal, ValPred};
         // The values each column read may hold, by the name `n` reads it by.
-        let mut written: std::collections::HashMap<&str, Vec<Val>> =
+        let mut written: std::collections::HashMap<&str, Vec<Option<Literal>>> =
             std::collections::HashMap::new();
         for (name, column) in read {
             let Some(attr) = self
@@ -1381,30 +1377,14 @@ impl PgCatalog {
                 written.insert(name, vals);
             }
         }
-        let literal = |v: &Val| match v {
-            Val::Int(i) => Some(Literal {
-                text: i.to_string(),
-                kind: LitKind::Integer,
-            }),
-            Val::Bool(b) => Some(Literal::boolean(*b)),
-            Val::Text(t) => Some(Literal {
-                text: t.clone(),
-                kind: LitKind::String,
-            }),
-            _ => None,
-        };
         let values = |c: &str| -> Vec<Literal> {
             written
                 .get(c)
-                .map(|vals| vals.iter().filter_map(literal).collect())
+                .map(|vals| vals.iter().flatten().cloned().collect())
                 .unwrap_or_default()
         };
-        let non_null = |c: &str| {
-            written
-                .get(c)
-                .is_some_and(|vals| !vals.contains(&Val::Null))
-        };
-        let null = |c: &str| written.get(c).is_some_and(|vals| vals == &[Val::Null]);
+        let non_null = |c: &str| written.get(c).is_some_and(|vals| !vals.contains(&None));
+        let null = |c: &str| written.get(c).is_some_and(|vals| vals == &[None]);
         let equals = |c: &str| match values(c).as_slice() {
             [one] if non_null(c) => Some(one.clone()),
             _ => None,
@@ -1429,19 +1409,19 @@ impl PgCatalog {
         }
     }
 
-    /// The constants `value` may be once stored into column `attr`, as
-    /// [`crate::nonnull::subst::Val`]s: each of the few values it is known
+    /// The constants `value` may be once stored into column `attr`: each of
+    /// the few values it is known
     /// to be, of a type whose equal values print the same (an integer, a
     /// boolean, a string under a deterministic collation — not a padded
-    /// `char(n)`), and NULL when it may be NULL. `None` when that isn't
+    /// `char(n)`), and NULL (`None`) when it may be NULL. `None` when that isn't
     /// known: a parameter, `DEFAULT`, a value of unknown contents, one the
     /// column's type modifier may change.
     fn written_constants(
         &self,
         value: &WrittenValue,
         attr: &crate::pg_catalog::PgAttribute,
-    ) -> Option<Vec<crate::nonnull::subst::Val>> {
-        use crate::nonnull::subst::Val;
+    ) -> Option<Vec<Option<crate::nonnull::Literal>>> {
+        use crate::nonnull::{LitKind, Literal};
         let WrittenValue::Expression {
             type_oid,
             nullable,
@@ -1453,7 +1433,7 @@ impl PgCatalog {
         };
         // A bare NULL: an untyped value with no known contents.
         if *type_oid == crate::pg_catalog::oid::UNKNOWN && refinement.values.is_none() {
-            return nullable.then(|| vec![Val::Null]);
+            return nullable.then(|| vec![None]);
         }
         let kind = Exact::of(attr.atttypid, attr.attcollation, self)?;
         let converted = refinement.converted(*type_oid, attr.atttypid, self);
@@ -1469,26 +1449,26 @@ impl PgCatalog {
             _ => return None,
         };
         let typmod = self.effective_typmod(attr.atttypid, attr.atttypmod);
-        let mut out: Vec<Val> = values
+        let literal = |text: &String, kind| Literal {
+            text: text.clone(),
+            kind,
+        };
+        let mut out: Vec<Option<Literal>> = values
             .iter()
             .map(|v| match kind {
-                Exact::Int => v.parse().ok().map(Val::Int),
-                Exact::Bool => match v.as_str() {
-                    "true" => Some(Val::Bool(true)),
-                    "false" => Some(Val::Bool(false)),
-                    _ => None,
-                },
+                Exact::Int => Some(Some(literal(v, LitKind::Integer))),
+                Exact::Bool => Some(Some(literal(v, LitKind::Boolean))),
                 // A `varchar(n)` keeps a string of at most n characters as
                 // is.
                 Exact::Text => typmod
                     .is_none_or(|m| {
                         i64::try_from(v.chars().count()).is_ok_and(|n| n <= i64::from(m) - 4)
                     })
-                    .then(|| Val::Text(v.clone())),
+                    .then(|| Some(literal(v, LitKind::String))),
             })
             .collect::<Option<_>>()?;
         if *nullable {
-            out.push(Val::Null);
+            out.push(None);
         }
         Some(out)
     }

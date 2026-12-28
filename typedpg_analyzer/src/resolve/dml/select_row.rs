@@ -195,10 +195,14 @@ fn sure_level<'a>(
             _ => return None,
         }
         if sel.where_clause.is_some() {
-            let column = |cr: &ast::ColumnRef| column_value(inner.as_ref(), cr);
-            if crate::resolve::failing_rows::qual_truth(sel.where_clause.as_ref(), &column)
-                != Some(true)
-            {
+            let column = |n: &ast::Node| match n {
+                ast::Node::ColumnRef(cr) => {
+                    column_value(inner.as_ref(), cr).map(|n| std::sync::Arc::new(n.clone()))
+                }
+                _ => None,
+            };
+            let holds = crate::eval::folded_truth(sel.where_clause.as_ref(), snapshot, &column);
+            if holds != Some(Some(true)) {
                 return None;
             }
         }
@@ -261,8 +265,11 @@ pub(in crate::resolve) fn sure_select_error(
         return None;
     }
     let inner = sure_level(sel, snapshot, &[], 0)??;
-    let columns = |cr: &ast::ColumnRef| {
-        column_value(Some(&inner), cr).map(|n| std::sync::Arc::new(n.clone()))
+    let columns = |n: &ast::Node| match n {
+        ast::Node::ColumnRef(cr) => {
+            column_value(Some(&inner), cr).map(|n| std::sync::Arc::new(n.clone()))
+        }
+        _ => None,
     };
     sel.target_list.iter().find_map(|t| {
         let Some(ast::Node::ResTarget(rt)) = t.as_ref() else {

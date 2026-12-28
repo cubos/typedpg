@@ -14,7 +14,7 @@ use super::allowed;
 use super::collation::Collation;
 use super::{Failure, Outcome, Session};
 use crate::coerce::{CoercionContext, CoercionPath, coercion_pathway};
-use crate::ddl::cooked::{Cooked, Kind, Ty, bool_ty, coerced, constant};
+use crate::ddl::cooked::{CallForm, Cooked, Kind, Ty, bool_ty, coerced, constant};
 use crate::oid::{PgOperatorOid, PgProcOid, PgTypeOid};
 use crate::pg_catalog::{PgCatalog, TypType, oid};
 
@@ -390,7 +390,26 @@ impl<'a> Folder<'a> {
         let Some(values) = args.iter().map(constant_of).collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
+        // An enum's value is a row of pg_enum: its label tells it apart.
+        if let [(l, Some(a)), (r, Some(b))] = values.as_slice()
+            && l == r
+            && row.prolang == crate::pg_catalog::INTERNAL_LANGUAGE
+            && self
+                .interp
+                .get_type(*l)
+                .is_some_and(|t| t.typtype == TypType::Enum)
+        {
+            return Ok(match row.prosrc.as_deref() {
+                Some("enum_eq") => Some(bool_const(Some(a == b))),
+                Some("enum_ne") => Some(bool_const(Some(a != b))),
+                _ => None,
+            });
+        }
         let types = values.iter().map(|(t, _)| *t);
+        let collation = match (row.prosrc.as_deref(), values.as_slice()) {
+            (Some("upper" | "lower"), [(_, Some(s))]) if maps_alike(s) => Collation::C,
+            _ => collation,
+        };
         if !allowed::may_run(self.interp, row, types, collation, !self.plans)
             || !values
                 .iter()
@@ -401,7 +420,8 @@ impl<'a> Folder<'a> {
         let values: Vec<(u32, Option<&str>)> = values.iter().map(|(t, v)| (t.get(), *v)).collect();
         self.settle(
             row.prorettype,
-            self.session.call(proc.get(), row.prorettype, &values),
+            self.session
+                .call(proc.get(), row.prorettype, &values, allowed::prints(proc)),
         )
     }
 
@@ -450,10 +470,32 @@ impl<'a> Folder<'a> {
             });
         }
         let right = self.fold(right)?;
+        if constant_of(&left.node).is_some()
+            && let Some((t, value)) = constant_of(&right.node)
+        {
+            let Some(value) = value else {
+                return Ok(bool_const(None));
+            };
+            if let Some(items) = self.items(t, value)
+                && let Some(result) = self.any_or_all(op, use_or, &left, &items, right.collation)?
+            {
+                return Ok(result);
+            }
+        }
         Ok(Cooked {
             kind: Kind::ScalarArrayOp(op, use_or, vec![left.node, right.node]),
             ty,
         })
+    }
+
+    /// The elements of `value`, of the array type `t`.
+    fn items(&self, t: PgTypeOid, value: &str) -> Option<Vec<Cooked>> {
+        let elem = self.interp.get_type(t)?.typelem?;
+        if self.interp.array_type_of(elem) != Some(t) {
+            return None;
+        }
+        let parts = crate::literal_input::array_parts(value, elem, self.interp)?;
+        Some(parts.items.into_iter().map(|v| constant(elem, v)).collect())
     }
 
     fn any_or_all(
@@ -652,6 +694,14 @@ impl<'a> Folder<'a> {
             }
             Kind::Coerce(t, arg, _) => self.is_relabel(*t, arg.ty) && self.never_null(arg),
             Kind::Collate(_, arg) => self.never_null(arg),
+            Kind::Func(proc, _)
+            | Kind::Call(
+                proc,
+                _,
+                CallForm {
+                    variadic: false, ..
+                },
+            ) => allowed::never_null(self.interp, *proc),
             _ => false,
         }
     }
@@ -891,6 +941,19 @@ impl<'a> Folder<'a> {
         })
     }
 
+    /// Whether domain `t`, or one it is over, has a CHECK: else a value that
+    /// isn't NULL is one of it.
+    fn has_checks(&self, t: PgTypeOid) -> bool {
+        use crate::ddl::types::DomainConstraintKind;
+        self.interp.domain_chain(t).iter().any(|d| {
+            let constraints = self.interp.domain_constraints.get(d);
+            constraints
+                .into_iter()
+                .flatten()
+                .any(|c| c.kind == DomainConstraintKind::Check)
+        })
+    }
+
     /// `arg` (folded) coerced to `t`: a constant converted as PG's coercion
     /// converts it — a relabeling, a cast function, a conversion through the
     /// types' input and output functions; a domain without constraints is a
@@ -925,7 +988,8 @@ impl<'a> Folder<'a> {
             }
             return match inner.kind {
                 Kind::Const(_, v)
-                    if !crate::ddl::tables::domain_has_constraints(self.interp, t) =>
+                    if !crate::ddl::tables::domain_has_constraints(self.interp, t)
+                        || !self.plans && v.is_some() && !self.has_checks(t) =>
                 {
                     Ok(constant(t, v))
                 }
@@ -1040,6 +1104,12 @@ impl<'a> Folder<'a> {
             .collect::<Option<Vec<_>>>()?;
         Some(constant(ty?.oid, Some(format!("{{{}}}", items.join(",")))))
     }
+}
+
+/// Whether every locale maps the case of `text` as C does: ASCII without the
+/// letter whose mapping one changes (Turkish `i` → `İ`).
+fn maps_alike(text: &str) -> bool {
+    text.is_ascii() && !text.contains(['i', 'I'])
 }
 
 /// What `BoolTestType` `test` gives for a boolean.

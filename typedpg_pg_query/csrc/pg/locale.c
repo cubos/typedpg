@@ -9,6 +9,7 @@
 #include "postgres.h"
 
 #include "catalog/pg_collation.h"
+#include "utils/formatting.h"
 #include "utils/pg_locale.h"
 
 extern void typedpg_unavailable(const char *name);
@@ -28,4 +29,27 @@ pg_newlocale_from_collation(Oid collid)
 	if (collid != C_COLLATION_OID && !typedpg_reading_literal())
 		typedpg_unavailable("a collation other than C");
 	return &c_locale;
+}
+
+/* formatting.c's, for the only collation there is here: ASCII letters. */
+char *
+str_tolower(const char *buff, size_t nbytes, Oid collid)
+{
+	char	   *result = pnstrdup(buff, nbytes);
+
+	(void) pg_newlocale_from_collation(collid);
+	for (char *p = result; *p; p++)
+		*p = pg_ascii_tolower((unsigned char) *p);
+	return result;
+}
+
+char *
+str_toupper(const char *buff, size_t nbytes, Oid collid)
+{
+	char	   *result = pnstrdup(buff, nbytes);
+
+	(void) pg_newlocale_from_collation(collid);
+	for (char *p = result; *p; p++)
+		*p = pg_ascii_toupper((unsigned char) *p);
+	return result;
 }

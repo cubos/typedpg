@@ -23,6 +23,8 @@ enum Collations {
 
 struct Allowed {
     prosrc: &'static str,
+    /// It takes `"any"` arguments: values of any types carried.
+    any: bool,
     collations: Collations,
     volatility: ProVolatile,
 }
@@ -47,7 +49,8 @@ static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
             let mut words = l.split(' ');
             let mut word = || words.next().expect("allowed.txt: five words a line");
             let oid = word().parse().expect("allowed.txt: an OID first");
-            let (prosrc, _) = word().split_once('(').expect("allowed.txt: a signature");
+            let (prosrc, args) = word().split_once('(').expect("allowed.txt: a signature");
+            let any = args.trim_end_matches(')').split(',').any(|t| t == "any");
             word();
             let collations = match word() {
                 "any" => Collations::Any,
@@ -62,6 +65,7 @@ static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
             };
             let allowed = Allowed {
                 prosrc,
+                any,
                 collations,
                 volatility,
             };
@@ -78,7 +82,7 @@ static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
 pub(super) fn may_run(
     interp: &PgCatalog,
     proc: &PgProc,
-    args: impl Iterator<Item = PgTypeOid>,
+    mut args: impl Iterator<Item = PgTypeOid>,
     collation: Collation,
     executing: bool,
 ) -> bool {
@@ -96,7 +100,32 @@ pub(super) fn may_run(
         && proc.provolatile == allowed.volatility
         && (executing || allowed.volatility == ProVolatile::Immutable)
         && !interp.procs_with_config.contains(&proc.oid)
-        && args.eq(proc.proargtypes.iter().copied())
+        && if allowed.any {
+            // (The last one is VARIADIC.)
+            args.all(carried)
+        } else {
+            args.eq(proc.proargtypes.iter().copied())
+        }
+}
+
+/// Whether the built-in `proc`, as the server defines it, never returns NULL,
+/// whatever it is given.
+pub(super) fn never_null(interp: &PgCatalog, proc: PgProcOid) -> bool {
+    let Some(allowed) = ALLOWED.get(&proc.get()) else {
+        return false;
+    };
+    matches!(
+        allowed.prosrc,
+        "text_concat" | "pg_num_nulls" | "pg_num_nonnulls"
+    ) && interp.pg_proc.get(&proc).is_some_and(|p| {
+        p.prolang == INTERNAL_LANGUAGE && p.prosrc.as_deref() == Some(allowed.prosrc)
+    })
+}
+
+/// Whether `proc` prints its arguments, `"any"` ones, as their types' output
+/// functions do.
+pub(super) fn prints(proc: PgProcOid) -> bool {
+    ALLOWED.get(&proc.get()).is_some_and(|a| a.any)
 }
 
 /// The built-in SQL functions that are another one given a last argument:

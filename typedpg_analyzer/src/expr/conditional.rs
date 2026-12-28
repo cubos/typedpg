@@ -406,16 +406,6 @@ pub(crate) fn infer_coalesce(
         .map(|(_, branch)| branch)
         .collect();
     let typmod = agreed_typmod(&args, type_oid);
-    ctx.note_strict(
-        expr.location,
-        crate::nonnull::StrictNode::ExactFold,
-        crate::nonnull::subst::folds_exactly(type_oid, typmod, snapshot),
-    );
-    ctx.note_strict(
-        expr.location,
-        crate::nonnull::StrictNode::FloatFold,
-        crate::nonnull::subst::folds_as_float(type_oid, snapshot),
-    );
     let mut out = ExprType::scalar_with_typmod(type_oid, all_nullable, typmod)
         .with_collation(derive_collation(&args, type_oid, snapshot)?)
         .with_elem_nullable(branches_elem_nullable(&branches, type_oid, snapshot))
@@ -997,16 +987,6 @@ pub(crate) fn infer_case(
         .map(|((n, t), _)| (*n, t))
         .collect();
     let typmod = agreed_typmod(&inputs, type_oid);
-    ctx.note_strict(
-        expr.location,
-        crate::nonnull::StrictNode::ExactFold,
-        crate::nonnull::subst::folds_exactly(type_oid, typmod, snapshot),
-    );
-    ctx.note_strict(
-        expr.location,
-        crate::nonnull::StrictNode::FloatFold,
-        crate::nonnull::subst::folds_as_float(type_oid, snapshot),
-    );
     let mut out = ExprType::scalar_with_typmod(type_oid, nullable, typmod)
         .with_collation(collation)
         .with_elem_nullable(branches_elem_nullable(&branches, type_oid, snapshot))

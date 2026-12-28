@@ -348,6 +348,8 @@ type 6442 _oid8 6437
 421 dist_pathp(path,point) float8 any immutable
 422 hashinet(inet) int4 any immutable
 432 hash_numeric(numeric) int4 any immutable
+438 pg_num_nulls(any) int4 any immutable
+440 pg_num_nonnulls(any) int4 any immutable
 458 text_larger(text,text) text C immutable
 459 text_smaller(text,text) text C immutable
 462 int8um(int8) int8 any immutable
@@ -455,6 +457,8 @@ type 6442 _oid8 6437
 859 namenlike(name,text) bool C immutable
 860 char_bpchar(char) bpchar any immutable
 868 textpos(text,text) int4 deterministic immutable
+870 lower(text) text C immutable
+871 upper(text) text C immutable
 873 lpad(text,int4,text) text any immutable
 874 rpad(text,int4,text) text any immutable
 875 ltrim(text,text) text any immutable
@@ -599,6 +603,7 @@ type 6442 _oid8 6437
 1257 textlen(text) int4 any immutable
 1258 textcat(text,text) text any immutable
 1265 tidne(tid,tid) bool any immutable
+1268 parse_ident(text,bool) _text C immutable
 1271 overlaps_timetz(timetz,timetz,timetz,timetz) bool any immutable
 1272 datetime_timestamp(date,time) timestamp any immutable
 1273 timetz_part(text,timetz) float8 C immutable
@@ -1097,6 +1102,7 @@ type 6442 _oid8 6437
 2794 bttidcmp(tid,tid) int4 any immutable
 2795 tidlarger(tid,tid) tid any immutable
 2796 tidsmaller(tid,tid) tid any immutable
+2804 int8inc_any(int8,any) int8 any immutable
 2805 int8inc_float8_float8(int8,float8,float8) int8 any immutable
 2942 pg_snapshot_send(txid_snapshot) bytea any immutable
 2945 pg_snapshot_xmin(txid_snapshot) int8 any immutable
@@ -1115,6 +1121,8 @@ type 6442 _oid8 6437
 3031 bitoverlay_no_len(bit,bit,int4) bit any immutable
 3032 bitgetbit(bit,int4) int4 any immutable
 3033 bitsetbit(bit,int4,int4) bit any immutable
+3058 text_concat(any) text any stable
+3059 text_concat_ws(text,any) text any stable
 3060 text_left(text,int4) text any immutable
 3061 text_right(text,int4) text any immutable
 3062 text_reverse(text) text any immutable
@@ -1173,7 +1181,10 @@ type 6442 _oid8 6437
 3461 make_timestamp(int4,int4,int4,int4,int4,float8) timestamp any immutable
 3464 make_interval(int4,int4,int4,int4,int4,int4,float8) interval any immutable
 3478 jsonb_object_field(jsonb,text) jsonb C immutable
+3539 text_format(text,any) text any stable
+3540 text_format_nv(text) text any stable
 3546 int8dec(int8) int8 any immutable
+3547 int8dec_any(int8,any) int8 any immutable
 3551 network_overlap(inet,inet) bool any immutable
 3556 jsonb_bool(jsonb) bool any immutable
 3562 network_larger(inet,inet) inet any immutable

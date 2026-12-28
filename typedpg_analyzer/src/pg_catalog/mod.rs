@@ -65,6 +65,7 @@ pub(crate) mod oid {
     pub const FLOAT4: PgTypeOid = PgTypeOid::from_raw(700);
     pub const FLOAT8: PgTypeOid = PgTypeOid::from_raw(701);
     pub const UNKNOWN: PgTypeOid = PgTypeOid::from_raw(705);
+    pub const ANY: PgTypeOid = PgTypeOid::from_raw(2276);
     pub const BPCHAR: PgTypeOid = PgTypeOid::from_raw(1042);
     pub const VARCHAR: PgTypeOid = PgTypeOid::from_raw(1043);
     pub const DATE: PgTypeOid = PgTypeOid::from_raw(1082);
@@ -3684,12 +3685,22 @@ thread_local! {
 }
 
 /// Run `f`, an analysis of what the query's own already covers, recording
-/// none of those facts: what one is told of an expression (a group's, a
+/// nothing for a lint: what one is told of an expression (a group's, a
 /// row's) the other may not be.
 pub(crate) fn without_lint_facts<R>(f: impl FnOnce() -> R) -> R {
-    let before = LINT_FACTS.take();
+    let lint = LINT_FACTS.take();
+    let sublinks = SUBLINK_NULLABILITY.take();
+    let null_tests = NULL_TEST_ARG_NULLABLE.take();
+    let coalesces = COALESCE_FACTS.take();
+    let casts = REDUNDANT_CASTS.take();
+    let elses = CASE_ELSE_REACHABLE.take();
     let out = f();
-    LINT_FACTS.set(before);
+    LINT_FACTS.set(lint);
+    SUBLINK_NULLABILITY.set(sublinks);
+    NULL_TEST_ARG_NULLABLE.set(null_tests);
+    COALESCE_FACTS.set(coalesces);
+    REDUNDANT_CASTS.set(casts);
+    CASE_ELSE_REACHABLE.set(elses);
     out
 }
 

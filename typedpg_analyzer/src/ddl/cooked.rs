@@ -456,6 +456,7 @@ fn cook_under_path(
         scope: None,
         facts: &|_| None,
         session: Session::declared(interp),
+        stored: true,
         log: &log,
     };
     let node = expr.as_ref()?;
@@ -477,6 +478,9 @@ pub(crate) struct Cooker<'a> {
     facts: &'a Facts<'a>,
     /// The session a literal is read in.
     session: Session,
+    /// The expression is a stored one: its literals hold the values they were
+    /// read as when it was written.
+    stored: bool,
     log: &'a CookLog,
 }
 
@@ -511,6 +515,7 @@ impl Cooker<'_> {
                 scope: Some(scope),
                 facts,
                 session: Session::of(interp),
+                stored: false,
                 log: &log,
             }))
         };
@@ -529,6 +534,20 @@ impl Cooker<'_> {
     /// The same, reading literals in `session`.
     pub(crate) fn in_session(&self, session: Session) -> Cooker<'_> {
         Cooker { session, ..*self }
+    }
+
+    /// The same, of a stored expression.
+    pub(crate) fn stored(&self) -> Cooker<'_> {
+        Cooker {
+            stored: true,
+            session: Session::declared(self.interp),
+            ..*self
+        }
+    }
+
+    /// `node` as a condition (coerce_to_boolean).
+    pub(crate) fn condition(&self, node: &ast::Node) -> Cooked {
+        self.arg(node, Some(oid::BOOL))
     }
 
     /// `node` assigned to a column of type `target` and type modifier
@@ -586,6 +605,11 @@ impl Cooker<'_> {
     /// [`Self::known`] of a node of type `ty`.
     fn known_as(&self, node: &ast::Node, ty: Ty) -> Option<Cooked> {
         if let Some(fact) = (self.facts)(node) {
+            // (A domain's value is one of its base type.)
+            let ty = Ty {
+                oid: self.interp.unwrap_domain(ty.oid),
+                ..ty
+            };
             return Some(Cooked {
                 kind: Kind::Const(
                     ty.oid,
@@ -705,8 +729,7 @@ impl Cooker<'_> {
             Some(s) => Some(
                 Some(s)
                     .filter(|s| {
-                        self.relation.is_none()
-                            || !self.interp.unsettled_datetime_literals.contains(*s)
+                        !self.stored || !self.interp.unsettled_datetime_literals.contains(*s)
                     })
                     .and_then(|s| {
                         crate::ddl::const_output::canonical(self.interp, &self.session, base, s)
@@ -769,6 +792,9 @@ impl Cooker<'_> {
             let t = decl.filter(|d| !self.is_pseudo(*d)).or_else(|| {
                 recorded(&self.log.literals, &NodeKey::of(ac)).filter(|t| *t != oid::UNKNOWN)
             });
+            // Of `"any"` type it stays untyped, and prints as text does.
+            let any = self.relation.is_none() && decl == Some(oid::ANY);
+            let t = t.or_else(|| any.then_some(oid::TEXT));
             return t
                 .and_then(|t| self.literal(t, text))
                 .unwrap_or_else(|| self.raw(node));
@@ -975,7 +1001,10 @@ impl Cooker<'_> {
             ast::AConstValue::Integer(_) | ast::AConstValue::Float(_) => crate::eval::number(ac)?,
             ast::AConstValue::Boolean(b) => (oid::BOOL, if b.boolval { "t" } else { "f" }.into()),
             // `B'101'` / `X'1F'`: a `bit` constant of that many bits.
-            ast::AConstValue::BitString(b) => (BIT, b.bsval.clone()),
+            ast::AConstValue::BitString(b) if self.relation.is_some() => (BIT, b.bsval.clone()),
+            ast::AConstValue::BitString(b) => {
+                crate::eval::input(&self.session, BIT, None, &b.bsval).value()?
+            }
             ast::AConstValue::String(s) => {
                 let t = recorded(&self.log.literals, &NodeKey::of(ac))
                     .filter(|t| *t != oid::UNKNOWN)?;

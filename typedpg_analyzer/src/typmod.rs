@@ -691,108 +691,19 @@ fn assignment_error_here(
     if let Some(e) = crate::eval::conversion(value, type_oid, typmod, snapshot).error() {
         return Some(e.raw(span()).finalize_implicit());
     }
-    // coerce_to_domain applies the base type's typmod (the domain's
-    // typtypmod) with the base type's length coercion function, under the
-    // same coercion context: a domain over `varchar(3)` fails like a
-    // `varchar(3)` column.
+    // pgvector's own functions aren't run: a vector's dimensions are counted.
     let base = snapshot.unwrap_domain(type_oid);
     let typmod = if base == type_oid {
         typmod
     } else {
         snapshot.effective_typmod(type_oid, None)
     };
-    let type_oid = base;
-    match decode(snapshot, type_oid, typmod) {
-        DecodedTypmod::Length(_)
-            if matches!(type_oid, builtin_oid::VARCHAR | builtin_oid::BPCHAR) =>
-        {
-            let s = assigned_string(value, snapshot)?;
-            char_length_violation(snapshot, type_oid, typmod, s).map(AnalyzeError::Invalid)
-        }
-        DecodedTypmod::Length(n) if matches!(type_oid, BIT | VARBIT) => {
-            let len = assigned_bit_length(value)?;
-            bit_length_violation(type_oid == BIT, n, len).map(AnalyzeError::Invalid)
-        }
-        DecodedTypmod::VectorDim(n) => {
-            let count = vector_literal_dim_count(value)?;
-            if count != n as usize {
-                Some(AnalyzeError::Invalid(format!(
-                    "expected {n} dimensions, not {count}"
-                )))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-const BIT: PgTypeOid = PgTypeOid::from_raw(1560);
-const VARBIT: PgTypeOid = PgTypeOid::from_raw(1562);
-
-/// The length in bits of the bit string constant `node` assigns: a `B'…'`
-/// / `X'…'` constant, or an untyped literal read by `bit_in` (a `b` / `x`
-/// prefix selects binary / hexadecimal, four bits per hex digit). Not a
-/// cast, which may have truncated or padded it already.
-fn assigned_bit_length(node: Option<&Node>) -> Option<usize> {
-    let ast::Node::AConst(c) = node? else {
+    let DecodedTypmod::VectorDim(n) = decode(snapshot, base, typmod) else {
         return None;
     };
-    let text = match c.val.as_ref()? {
-        typedpg_pg_query::ast::AConstValue::BitString(b) => b.bsval.as_str(),
-        typedpg_pg_query::ast::AConstValue::String(s) => s.sval.as_str(),
-        _ => return None,
-    };
-    crate::literal_input::value(VARBIT, text)
-        .ok()?
-        .map(|bits| bits.len())
-}
-
-/// The implicit (assignment) length coercion of `bit(n)` / `varbit(n)`
-/// (varbit.c's `bit` and `varbit` functions, `isExplicit` false): a
-/// `bit(n)` value must be exactly `n` bits long, a `varbit(n)` one at most
-/// `n`. (An explicit cast pads or truncates instead.)
-fn bit_length_violation(fixed: bool, n: i32, len: usize) -> Option<String> {
-    let n_len = usize::try_from(n).ok()?;
-    if fixed && len != n_len {
-        Some(format!(
-            "bit string length {len} does not match type bit({n})"
-        ))
-    } else if !fixed && len > n_len {
-        Some(format!("bit string too long for type bit varying({n})"))
-    } else {
-        None
-    }
-}
-
-/// The string `node` assigns, as written: a string literal, or one cast
-/// to a string type that keeps it whole (`'abc'::text`) — not to one
-/// that may truncate it (`'abcd'::varchar(2)` is `'ab'`, `::char` is
-/// `char(1)`).
-fn assigned_string<'a>(node: Option<&'a Node>, snapshot: &PgCatalog) -> Option<&'a str> {
-    match node? {
-        ast::Node::AConst(c) => match c.val.as_ref()? {
-            typedpg_pg_query::ast::AConstValue::String(s) => Some(s.sval.as_str()),
-            _ => None,
-        },
-        ast::Node::TypeCast(tc) => {
-            let tn = tc.type_name.as_ref()?;
-            let keeps = tn.typmods.is_empty()
-                && tn.array_bounds.is_empty()
-                && crate::ddl::util::resolve_type_name(tn, snapshot).is_some_and(|t| {
-                    matches!(
-                        t,
-                        builtin_oid::TEXT | builtin_oid::VARCHAR | builtin_oid::BPCHAR
-                    )
-                });
-            if keeps {
-                assigned_string(tc.arg.as_ref(), snapshot)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    let count = vector_literal_dim_count(value)?;
+    (count != usize::try_from(n).ok()?)
+        .then(|| AnalyzeError::Invalid(format!("expected {n} dimensions, not {count}")))
 }
 
 /// Whether a column of type `type_oid` (a base type) with typmod `typmod`

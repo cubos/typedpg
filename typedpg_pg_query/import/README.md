@@ -164,7 +164,7 @@ the target triple.
 ## What gets imported
 
 - `postgres/VERSION`, `postgres/COPYRIGHT`.
-- The 138 files listed in [`FILES`](FILES), whole and unmodified, at their
+- The 139 files listed in [`FILES`](FILES), whole and unmodified, at their
   PostgreSQL paths under `src/backend/`, `src/common/`, `src/port/` and
   `src/pl/plpgsql/src/`.
 - The private and generated headers next to them (`gram.h`, `kwlist_d.h`,

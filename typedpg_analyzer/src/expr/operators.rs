@@ -2195,12 +2195,9 @@ fn note_builtin_compare(
 }
 
 /// Record whether the comparison at `location` is a built-in one (see
-/// [`crate::nonnull::StrictNode::BuiltinCompare`]), and whether it is one
-/// the NULL substitution of [`crate::nonnull::subst`] may compute over
-/// constants: a built-in `=` `<>` `<` `>` `<=` `>=` between integer or
-/// numeric operands (or `=` / `<>` between booleans) — and, separately, a
-/// built-in `text = text` / `text <> text` under a deterministic
-/// collation, whose result is then byte equality.
+/// [`crate::nonnull::StrictNode::BuiltinCompare`]), and whether its operands
+/// compare as numbers or booleans: a built-in `=` `<>` `<` `>` `<=` `>=`
+/// between integer or numeric operands (or `=` / `<>` between booleans).
 fn note_std_compare(
     location: i32,
     op_name: &str,
@@ -2215,13 +2212,10 @@ fn note_std_compare(
     let ordering = equality || matches!(op_name, "<" | ">" | "<=" | ">=");
     note_builtin_compare(location, op_name, op, ctx);
     // Exact types only: an integer constant converted to float4 / float8
-    // may become another number (16777217::real is 16777216), so integer
-    // arithmetic on the constants as written says nothing of a float
-    // comparison.
+    // may become another number (16777217::real is 16777216).
     let numeric = |t: PgTypeOid| [oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC].contains(&t);
     let (Some(l), r) = (op.left_type_oid, op.right_type_oid) else {
         ctx.note_strict(location, crate::nonnull::StrictNode::StdCompare, false);
-        ctx.note_strict(location, crate::nonnull::StrictNode::TextEquality, false);
         return;
     };
     let std = builtin
@@ -2258,29 +2252,4 @@ fn note_std_compare(
             && lossless(left, l)
             && lossless(right, r),
     );
-    let float = |t: PgTypeOid| [oid::FLOAT4, oid::FLOAT8].contains(&t);
-    ctx.note_strict(
-        location,
-        crate::nonnull::StrictNode::FloatCompare,
-        builtin
-            && op.result_type_oid == oid::BOOL
-            && ordering
-            && (float(l) || float(r))
-            && (numeric(l) || float(l))
-            && (numeric(r) || float(r)),
-    );
-    // PG's database default (100), "C" (950) and "POSIX" (951) compare
-    // bytes; a nondeterministic collation may equal different strings.
-    let deterministic = derive_collation(left.iter().chain(right.iter()), oid::TEXT, snapshot)
-        .is_ok_and(|d| {
-            d.collation
-                .is_none_or(|c| matches!(c.get(), 100 | 950 | 951))
-        });
-    let text = builtin
-        && equality
-        && op.result_type_oid == oid::BOOL
-        && l == oid::TEXT
-        && r == oid::TEXT
-        && deterministic;
-    ctx.note_strict(location, crate::nonnull::StrictNode::TextEquality, text);
 }

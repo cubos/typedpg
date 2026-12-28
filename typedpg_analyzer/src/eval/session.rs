@@ -147,42 +147,26 @@ impl Session {
 
     /// `value`, of type `t`, printed by its output function.
     pub(super) fn output(&self, t: PgTypeOid, value: &str) -> pg::Outcome {
-        let mut candidates = Candidates::ONE;
-        match allowed::element(t) {
-            oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ => {
-                candidates.dates = &[
-                    (DateStyle::Iso, DateOrder::Mdy),
-                    (DateStyle::Sql, DateOrder::Mdy),
-                    (DateStyle::Sql, DateOrder::Dmy),
-                    (DateStyle::Postgres, DateOrder::Mdy),
-                    (DateStyle::Postgres, DateOrder::Dmy),
-                    (DateStyle::German, DateOrder::Dmy),
-                ];
-            }
-            oid::INTERVAL => {
-                candidates.intervals = &[
-                    IntervalStyle::Postgres,
-                    IntervalStyle::PostgresVerbose,
-                    IntervalStyle::SqlStandard,
-                    IntervalStyle::Iso8601,
-                ];
-            }
-            oid::BYTEA => candidates.bytea_escape = &[false, true],
-            e if prints_floats(e) => candidates.float_digits = FLOAT_DIGITS,
-            _ => {}
-        }
-        self.under(&candidates, |s| pg::output(s, t.get(), value))
+        self.under(&Candidates::printing([t]), |s| {
+            pg::output(s, t.get(), value)
+        })
     }
 
-    /// Function `func`, which depends on no other setting than `TimeZone`,
-    /// over `args`.
+    /// Function `func` over `args`, which depends on no other setting than
+    /// `TimeZone` — but, when it `prints` them, those their text depends on.
     pub(super) fn call(
         &self,
         func: u32,
         ret: PgTypeOid,
         args: &[(u32, Option<&str>)],
+        prints: bool,
     ) -> pg::Outcome {
-        self.under(&Candidates::ONE, |s| pg::call(s, func, ret.get(), args))
+        let candidates = if prints {
+            Candidates::printing(args.iter().map(|(t, _)| PgTypeOid::from_raw(*t)))
+        } else {
+            Candidates::ONE
+        };
+        self.under(&candidates, |s| pg::call(s, func, ret.get(), args))
     }
 }
 
@@ -210,6 +194,37 @@ impl Candidates {
         float_digits: &[1],
         bytea_escape: &[false],
     };
+
+    /// To print values of the types `types`.
+    fn printing(types: impl IntoIterator<Item = PgTypeOid>) -> Candidates {
+        let mut candidates = Candidates::ONE;
+        for t in types {
+            match allowed::element(t) {
+                oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ => {
+                    candidates.dates = &[
+                        (DateStyle::Iso, DateOrder::Mdy),
+                        (DateStyle::Sql, DateOrder::Mdy),
+                        (DateStyle::Sql, DateOrder::Dmy),
+                        (DateStyle::Postgres, DateOrder::Mdy),
+                        (DateStyle::Postgres, DateOrder::Dmy),
+                        (DateStyle::German, DateOrder::Dmy),
+                    ];
+                }
+                oid::INTERVAL => {
+                    candidates.intervals = &[
+                        IntervalStyle::Postgres,
+                        IntervalStyle::PostgresVerbose,
+                        IntervalStyle::SqlStandard,
+                        IntervalStyle::Iso8601,
+                    ];
+                }
+                oid::BYTEA => candidates.bytea_escape = &[false, true],
+                e if prints_floats(e) => candidates.float_digits = FLOAT_DIGITS,
+                _ => {}
+            }
+        }
+        candidates
+    }
 }
 
 /// `extra_float_digits`' range; the positive ones print the same.

@@ -28,6 +28,15 @@ const EXTRA: &[(&str, &[&str])] = &[
     ("lseg_interpt", &["[(0,0),(2,0)]", "[(1,-1),(1,1)]"]),
     ("close_lseg", &["[(0,0),(2,0)]", "[(1,-1),(1,1)]"]),
     ("extract_date", &["year", "2024-02-29"]),
+    ("text_format", &["%s, %I: %L", "1", "a b", "t"]),
+    ("text_format", &["%3$s %1$s %%", "1", "a b", "t"]),
+    ("text_format", &["%-5s|%5s|%*s", "1", "a", "t"]),
+    ("text_format", &["%s %s %s %s", "1", "a", "t"]),
+    ("text_format", &["%x", "a"]),
+    ("text_format_nv", &["100%%"]),
+    ("text_format_nv", &["%s"]),
+    ("parse_ident", &["\"A b\".c", "t"]),
+    ("parse_ident", &["a.b c", "f"]),
     ("regexp_substr", &["foobarbaz", "b(..)", "1", "2", "i", "1"]),
     (
         "regexp_substr_no_subexpr",
@@ -611,6 +620,7 @@ const UNITS: &[&str] = &[
 ];
 
 /// A listed function.
+#[derive(Clone)]
 struct Function {
     oid: u32,
     prosrc: String,
@@ -645,6 +655,31 @@ fn listed() -> Vec<Function> {
 }
 
 type Args = Vec<Option<String>>;
+
+/// What the `"any"` argument of a function is given: one value, or several
+/// for a variadic one.
+const ANY: &[&[&str]] = &[
+    &["text"],
+    &["int4", "text", "bool"],
+    &["numeric", "bpchar", "date", "float8"],
+    &["timestamptz", "interval", "_int4", "bytea"],
+];
+
+/// `f` over arguments of known types.
+fn over_types(f: Function, variadic: bool) -> Vec<Function> {
+    let Some(at) = f.args.iter().position(|a| a == "any") else {
+        return vec![f];
+    };
+    ANY.iter()
+        .map(|types| {
+            let types = if variadic { types } else { &types[..1] };
+            let types = types.iter().map(|t| (*t).to_owned());
+            let mut args = f.args.clone();
+            args.splice(at..=at, types);
+            Function { args, ..f.clone() }
+        })
+        .collect()
+}
 
 /// The calls `f` is compared over.
 fn calls(f: &Function, strict: bool, rng: &mut StdRng) -> Vec<Args> {
@@ -850,9 +885,16 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
                 .find(|p| p.oid.get() == f.oid)
                 .expect("a function of the catalog");
             let ret = TYPES[f.ret.as_str()];
-            let cases: Vec<(String, Outcome)> = calls(&f, row.proisstrict, &mut rng)
+            let variadic = row.provariadic.map(|t| t.get());
+            let any = variadic == Some(TYPES["any"]);
+            let (oid, prosrc) = (f.oid, f.prosrc.clone());
+            let cases: Vec<(String, Outcome)> = over_types(f, any)
                 .into_iter()
-                .map(|call| {
+                .flat_map(|f| {
+                    let calls = calls(&f, row.proisstrict, &mut rng);
+                    calls.into_iter().map(move |call| (f.clone(), call))
+                })
+                .map(|(f, call)| {
                     let args: Vec<(u32, Option<&str>)> = f
                         .args
                         .iter()
@@ -865,7 +907,7 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
                         .zip(&call)
                         .map(|(t, v)| constant(t, v.as_deref()))
                         .collect();
-                    if row.provariadic.is_some()
+                    if variadic.is_some_and(|_| !any)
                         && let Some(last) = written.last_mut()
                     {
                         last.insert_str(0, "VARIADIC ");
@@ -881,7 +923,7 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
             if !cases.iter().any(|(_, o)| matches!(o, Outcome::Value(_))) {
                 failures.push(format!(
                     "{} ({}): no case gives a value; add one to EXTRA, or drop it from the list",
-                    f.prosrc, f.oid
+                    prosrc, oid
                 ));
             }
             // (A few of each: one broken function hides no other.)

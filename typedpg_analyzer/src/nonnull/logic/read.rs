@@ -17,13 +17,11 @@ pub(in crate::nonnull) type ColumnNamer<'a> = dyn Fn(&ast::ColumnRef) -> Option<
 
 /// An opaque atom of a stored expression, kept to be evaluated where the
 /// columns it reads are known to hold a few values (see
-/// [`super::solver::ClauseSet::ground_atoms`]): the leaf, what its calls
-/// resolved to, and the name each column reference of it has in the
-/// literals.
+/// [`super::solver::ClauseSet::ground_atoms`]): the leaf, and the name each
+/// column reference of it has in the literals.
 #[derive(Debug, Clone)]
 pub(in crate::nonnull) struct Ground {
     pub(in crate::nonnull) node: ast::Node,
-    pub(in crate::nonnull) trust: TrustedNodes,
     pub(in crate::nonnull) refs: Vec<(Vec<String>, String)>,
 }
 
@@ -429,7 +427,6 @@ impl Cx<'_> {
                 key,
                 Ground {
                     node: n.clone(),
-                    trust: self.trust.clone(),
                     refs,
                 },
             );

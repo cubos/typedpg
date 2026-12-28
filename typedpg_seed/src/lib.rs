@@ -92,9 +92,14 @@ const TYPES: &[&str] = &[
 /// their value depends on the server's locale or its roles.
 const VALUE_UNKNOWN: &[&str] = &["money", "aclitem"];
 
-/// The stable functions that depend on nothing but the session's `TimeZone`,
-/// which the evaluator takes: an execution may run them, not the planner.
+/// The stable functions that depend on nothing but the session's `TimeZone`
+/// and, for `"any"` arguments, how their values are printed, which the
+/// evaluator takes: an execution may run them, not the planner.
 const STABLE: &[&str] = &[
+    "text_concat",
+    "text_concat_ws",
+    "text_format",
+    "text_format_nv",
     "date_cmp_timestamptz",
     "date_eq_timestamptz",
     "date_ge_timestamptz",
@@ -213,12 +218,10 @@ const EXCLUDED: &[(&str, &[&str])] = &[
             "initcap",
             "nameiclike",
             "nameicnlike",
-            "lower",
             "texticlike",
             "texticnlike",
             "unicode_is_normalized",
             "unicode_normalize_func",
-            "upper",
         ],
     ),
     (
@@ -316,6 +319,9 @@ const COLLATION_UNUSED: &[&str] = &[
     "rtrim",
     "rtrim1",
     "text_char",
+    "text_concat_ws",
+    "text_format",
+    "text_format_nv",
     "text_left",
     "text_pattern_ge",
     "text_pattern_gt",
@@ -375,6 +381,9 @@ fn element(catalog: &PgCatalog, t: PgTypeOid) -> PgTypeOid {
         .find(|r| r.rngtypid == t || r.rngmultitypid == Some(t))
         .map_or(t, |r| r.rngsubtype)
 }
+
+/// `pg_type.oid` of `"any"`.
+const ANY: u32 = 2276;
 
 /// The names of [`TYPES`] and of the arrays of them.
 fn carried_types(catalog: &PgCatalog) -> BTreeMap<PgTypeOid, &str> {
@@ -440,7 +449,15 @@ pub fn allow_list(catalog: &PgCatalog) -> String {
             ProVolatile::Stable if STABLE.contains(&prosrc) => "stable",
             _ => continue,
         };
-        let args: Option<Vec<&str>> = p.proargtypes.iter().map(|t| type_name(*t)).collect();
+        // `"any"`: a value of any type the evaluator carries.
+        let args: Option<Vec<&str>> = p
+            .proargtypes
+            .iter()
+            .map(|t| match type_name(*t) {
+                None if t.get() == ANY => Some("any"),
+                name => name,
+            })
+            .collect();
         let (Some(args), Some(ret)) = (args, type_name(p.prorettype)) else {
             continue;
         };

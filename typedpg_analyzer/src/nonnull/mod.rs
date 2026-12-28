@@ -90,14 +90,11 @@ pub(crate) enum StrictNode {
     Cast,
     /// `x op ANY (SELECT …)` with strict comparisons.
     Sublink,
-    /// An `A_Expr` comparison (`=`, `<>`, `<`, …) [`subst`] may compute
-    /// over constants: a built-in operator over integer, numeric, float or
+    /// An `A_Expr` comparison (`=`, `<>`, `<`, …) whose operands compare as
+    /// numbers or booleans do: a built-in operator over integer, numeric or
     /// boolean operands. Recorded as "strict" when every operator at the
     /// location is one.
     StdCompare,
-    /// `StdCompare` over text operands (equality only, deterministic
-    /// collation).
-    TextEquality,
     /// `l IS [NOT] DISTINCT FROM r` whose left / right operand is non-NULL
     /// where the comparison is read.
     DistinctLeftNonNull,
@@ -129,17 +126,6 @@ pub(crate) enum StrictNode {
     /// one: `?` (`jsonb_exists`), `?&` (`jsonb_exists_all`), `->` / `->>`
     /// by key (`jsonb_object_field[_text]`), `jsonb_typeof`.
     Jsonb(JsonbBuiltin),
-    /// A COALESCE / GREATEST / LEAST whose common type keeps the integer,
-    /// text and boolean constants [`subst`] folds exactly (no float, no
-    /// typmod): its folded value is the one PG computes.
-    ExactFold,
-    /// A COALESCE / GREATEST / LEAST of a float type: it keeps an integer
-    /// constant only up to the float's precision (`16777217::real` is
-    /// 16777216).
-    FloatFold,
-    /// `StdCompare` with a float operand: integer constants compare as
-    /// written only up to the float's precision.
-    FloatCompare,
 }
 
 /// The built-in jsonb operators and functions a CHECK constraint's JSON
@@ -172,20 +158,11 @@ impl JsonbBuiltin {
 /// created ([`TrustedNodes`]).
 pub(crate) trait Trust {
     fn trusts(&self, location: i32, kind: StrictNode) -> bool;
-
-    /// The routine the plain function call at `location` resolved to.
-    fn call(&self, _location: i32) -> Option<crate::oid::PgProcOid> {
-        None
-    }
 }
 
 impl Trust for StrictLog {
     fn trusts(&self, location: i32, kind: StrictNode) -> bool {
         self.is_strict(location, kind)
-    }
-
-    fn call(&self, location: i32) -> Option<crate::oid::PgProcOid> {
-        self.3.borrow().get(&location).copied()
     }
 }
 
@@ -211,10 +188,6 @@ impl TrustedNodes {
 impl Trust for TrustedNodes {
     fn trusts(&self, location: i32, kind: StrictNode) -> bool {
         location >= 0 && self.nodes.contains(&(location, kind))
-    }
-
-    fn call(&self, location: i32) -> Option<crate::oid::PgProcOid> {
-        TrustedNodes::call(self, location)
     }
 }
 
@@ -1202,8 +1175,8 @@ pub(crate) fn nonnullable(
     // be FALSE or NULL for if that column were NULL. (AND / OR combine
     // what their arms prove.)
     if top_level && !is_and_or(node) {
-        facts = facts.union(substituted(node, scope, log, snapshot, |v| {
-            matches!(v, subst::Val::Null | subst::Val::Bool(false))
+        facts = facts.union(subst::substituted(node, scope, snapshot, |e, null| {
+            e.rejects(null)
         }));
     }
     // A qual TRUE for every row past it is also knowledge of that row for
@@ -1624,30 +1597,6 @@ pub(crate) fn note_settled_null_tests(
 fn is_and_or(n: Option<&ast::Node>) -> bool {
     matches!(n, Some(ast::Node::BoolExpr(b))
         if b.boolop != ast::BoolExprType::NotExpr)
-}
-
-/// The columns of `node` that, replaced by NULL, make it evaluate to a
-/// value `excluded` says it doesn't have (see [`subst`]).
-fn substituted(
-    node: Option<&ast::Node>,
-    scope: &Scope,
-    log: &StrictLog,
-    snapshot: &PgCatalog,
-    excluded: impl Fn(&subst::Val) -> bool,
-) -> Facts {
-    let mut out = Facts::default();
-    for col in subst::candidate_columns(node, scope) {
-        let s = subst::Subst {
-            null: &col,
-            scope,
-            log,
-            snapshot,
-        };
-        if excluded(&s.eval(node)) {
-            out = out.union(Facts::column(&col.0, &col.1));
-        }
-    }
-    out
 }
 
 /// What `l IS [NOT] DISTINCT FROM r` being known to say `distinct` (or
@@ -2104,8 +2053,8 @@ pub(crate) fn nonnullable_unless_true(
     let mut facts = unless_true_node(node, scope, log, snapshot);
     // Not TRUE: so is every column it would be TRUE for, were it NULL.
     if !is_and_or(node) {
-        facts = facts.union(substituted(node, scope, log, snapshot, |v| {
-            *v == subst::Val::Bool(true)
+        facts = facts.union(subst::substituted(node, scope, snapshot, |e, null| {
+            e.is(null, true)
         }));
     }
     // These facts hold where the node is *not* TRUE (a CASE branch after
@@ -2167,8 +2116,8 @@ pub(crate) fn nonnullable_unless_false(
         _ => Facts::default(),
     };
     if !is_and_or(node) {
-        facts = facts.union(substituted(node, scope, log, snapshot, |v| {
-            *v == subst::Val::Bool(false)
+        facts = facts.union(subst::substituted(node, scope, snapshot, |e, null| {
+            e.is(null, false)
         }));
     }
     // These facts hold where the node is *not* FALSE: a clause is read as a
