@@ -9,9 +9,6 @@ use crate::ddl::cooked::{Cooked, constant};
 use crate::oid::{PgProcOid, PgTypeOid};
 use crate::pg_catalog::{INTERNAL_LANGUAGE, PgCatalog, PgProc, ProVolatile, SQL_LANGUAGE, oid};
 
-/// `"char"`.
-const CHAR: PgTypeOid = PgTypeOid::from_raw(18);
-
 /// The collations a function gives the same result under as under C.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Collations {
@@ -137,7 +134,7 @@ pub(super) fn immutable_io(t: PgTypeOid) -> bool {
         oid::TEXT,
         oid::VARCHAR,
         oid::BPCHAR,
-        CHAR,
+        oid::CHAR,
     ]
     .contains(&t)
 }

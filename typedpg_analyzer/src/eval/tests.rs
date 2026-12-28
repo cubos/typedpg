@@ -78,6 +78,7 @@ fn constants_give_what_postgresql_gives() {
     check(&[
         // Integers: each operand's own type, division towards zero.
         ("2 + 3 * 4", "14"),
+        (r#"'abc'::"char""#, "a"),
         ("-7 / 2", "-3"),
         ("-7 % 2", "-1"),
         ("2147483647::int8 + 1", "2147483648"),
@@ -251,6 +252,11 @@ fn a_replaced_function_is_unknown() {
     )
     .unwrap();
     assert_eq!(evaluated(&db, "lower(1)"), "unknown");
+    // The C function is strict still: it must not be given the NULL.
+    db.apply_sql("ALTER FUNCTION pg_catalog.length(text) CALLED ON NULL INPUT;")
+        .unwrap();
+    assert_eq!(evaluated(&db, "length(NULL::text) = 3"), "unknown");
+    assert_eq!(evaluated(&db, "length('abc') = 3"), "t");
 }
 
 /// The columns, parameters and variables of an expression, wherever they

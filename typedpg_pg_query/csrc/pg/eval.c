@@ -166,6 +166,15 @@ call_function(Oid func, Oid rettype, int nargs, const ShimEvalArg *args)
 		int16		len;
 		bool		byval;
 
+		/*
+		 * The C function is strict whatever a migration made of its pg_proc
+		 * row (ALTER FUNCTION ... CALLED ON NULL INPUT): it reads its
+		 * arguments without looking at their isnull flags.
+		 */
+		if (isnull && flinfo.fn_strict)
+			ereport(ERROR,
+					(errcode(ERRCODE_TYPEDPG_UNAVAILABLE),
+					 errmsg_internal("typedpg: NULL given to a strict function")));
 		if (!isnull)
 			value = read_value(args[i].type, args[i].text, -1);
 		fcinfo->args[i].value = value;

@@ -642,7 +642,15 @@ impl Cooker<'_> {
         let value = match text {
             None => None,
             Some(s)
-                if [oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC, oid::BOOL].contains(&base) =>
+                if [
+                    oid::INT2,
+                    oid::INT4,
+                    oid::INT8,
+                    oid::NUMERIC,
+                    oid::BOOL,
+                    oid::CHAR,
+                ]
+                .contains(&base) =>
             {
                 Some(crate::eval::input(base, s).value()?.1)
             }
