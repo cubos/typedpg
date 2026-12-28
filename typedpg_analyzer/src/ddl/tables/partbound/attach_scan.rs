@@ -1007,7 +1007,7 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
     // this migration has set its own, neither its reading nor the same
     // text in the bound is known to be the CHECK's value.
     let unsettled = crate::ddl::const_output::depends_on_settings(interp, base)
-        && interp.timezone.get() != crate::ddl::session::TimeZone::Default
+        && interp.timezone.set_here().is_some()
         && matches!(literal.val.as_ref(), Some(ast::AConstValue::String(s))
             if interp.unsettled_datetime_literals.contains(&s.sval));
     if unsettled {

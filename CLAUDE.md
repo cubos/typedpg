@@ -188,9 +188,12 @@ literal's value): ask it. What must hold:
   message; one a condition may skip isn't certain.
 - **What depends on the session names it.** `eval::Session` holds DateStyle,
   IntervalStyle and TimeZone as the migrations declare them (`SET`, `ALTER
-  DATABASE | ROLE … SET`), else PostgreSQL's defaults; a zone whose offset
-  changed over time, or a role's own different setting, is unknown. A stable
-  function runs only where the expression executes, never at plan time.
+  DATABASE | ROLE … SET`). Undeclared, an application's DateStyle and TimeZone
+  are unknown (`initdb` sets them after the machine's locale and zone); the
+  migrations' own session, and IntervalStyle, have PostgreSQL's defaults. A
+  zone whose offset changed over time, or a role's own different setting, is
+  unknown. A stable function runs only where the expression executes, never at
+  plan time.
 - **A value travels as text every setting reads the same** (an ISO date, an
   instant in UTC, an ISO 8601 interval). Only a literal being read and a text
   being written go through the session's settings.

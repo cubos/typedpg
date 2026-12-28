@@ -1019,7 +1019,9 @@ impl PgCatalog {
             row_security_guc: crate::ddl::session::BoolGuc::new(true),
             database_row_security: None,
             timezone_utc: crate::ddl::session::BoolGuc::new(true),
-            timezone: crate::ddl::session::Guc::new(crate::ddl::session::TimeZone::Default),
+            timezone: crate::ddl::session::Guc::new(crate::ddl::session::TimeZone::Set(
+                "UTC".to_owned(),
+            )),
             datestyle: crate::ddl::session::Guc::new(Some(crate::ddl::session::DEFAULT_DATESTYLE)),
             intervalstyle: crate::ddl::session::Guc::new(Some(
                 typedpg_pg_query::eval::IntervalStyle::Postgres,

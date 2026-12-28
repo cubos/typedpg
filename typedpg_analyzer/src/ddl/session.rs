@@ -661,7 +661,7 @@ pub(crate) fn variable_set(interp: &mut PgCatalog, stmt: &VariableSetStmt) -> Re
             interp.timezone_utc.set(utc, stmt.is_local);
         }
     }
-    if let Some(setting) = TimeSetting::of(interp, stmt) {
+    if let Some(setting) = TimeSetting::of(interp, stmt, false) {
         if kind != VariableSetKind::VarSetCurrent {
             setting.set(interp, stmt.is_local);
         }
@@ -909,8 +909,7 @@ fn constant_calls(
         }
         for name in ["DateStyle", "IntervalStyle"] {
             if let Some((value, is_local)) = constant_named_set_config(fc, name) {
-                TimeSetting::styled(name, Some(Some(&value)), interp.datestyle.get())
-                    .set(interp, is_local);
+                TimeSetting::styled(interp, name, Some(Some(&value)), false).set(interp, is_local);
             }
         }
         for name in ["check_function_bodies", "allow_system_table_mods"] {
@@ -1122,14 +1121,21 @@ pub(crate) enum TimeSetting {
 
 impl TimeSetting {
     /// What `stmt` (a `SET`, or the one of an `ALTER DATABASE` or `ALTER
-    /// ROLE`) sets of them; `FROM CURRENT` sets the session's value.
-    fn of(interp: &PgCatalog, stmt: &VariableSetStmt) -> Option<TimeSetting> {
+    /// ROLE`, for `new` sessions) sets of them; `FROM CURRENT` sets the
+    /// session's value, not known where nothing set it.
+    fn of(interp: &PgCatalog, stmt: &VariableSetStmt, new: bool) -> Option<TimeSetting> {
         let name = stmt.name.as_str();
         let current = stmt.kind == VariableSetKind::VarSetCurrent;
         let value = stmt.kind == VariableSetKind::VarSetValue;
         if name.eq_ignore_ascii_case("timezone") {
             return Some(TimeSetting::TimeZone(if current {
-                Some(interp.timezone.get())
+                Some(
+                    interp
+                        .timezone
+                        .set_here()
+                        .cloned()
+                        .unwrap_or(TimeZone::Unknown),
+                )
             } else {
                 value.then(|| match stmt.args.as_slice() {
                     [arg] => TimeZone::of(interp, arg.as_ref()),
@@ -1142,7 +1148,7 @@ impl TimeSetting {
         }
         if current {
             return Some(if name.eq_ignore_ascii_case("datestyle") {
-                TimeSetting::DateStyle(Some(interp.datestyle.get()))
+                TimeSetting::DateStyle(Some(interp.datestyle.set_here().copied().flatten()))
             } else {
                 TimeSetting::IntervalStyle(Some(interp.intervalstyle.get()))
             });
@@ -1154,21 +1160,29 @@ impl TimeSetting {
             .collect();
         let text = text.map(|v| v.join(","));
         Some(TimeSetting::styled(
+            interp,
             name,
             value.then_some(text.as_deref()),
-            interp.datestyle.get(),
+            new,
         ))
     }
 
     /// `DateStyle` or `IntervalStyle` (`name`) set to `value`, `Some(None)`
-    /// one not known here, over the DateStyle `current`.
+    /// one not known here, in the migrations' session or in `new` ones,
+    /// whose DateStyle before it is the server's.
     fn styled(
+        interp: &PgCatalog,
         name: &str,
         value: Option<Option<&str>>,
-        current: Option<(DateStyle, DateOrder)>,
+        new: bool,
     ) -> TimeSetting {
         if name.eq_ignore_ascii_case("datestyle") {
-            TimeSetting::DateStyle(value.map(|v| parse_datestyle(v?, current)))
+            let (current, default) = if new {
+                (None, None)
+            } else {
+                (interp.datestyle.get(), Some(DEFAULT_DATESTYLE))
+            };
+            TimeSetting::DateStyle(value.map(|v| parse_datestyle(v?, current, default)))
         } else {
             TimeSetting::IntervalStyle(value.map(
                 |v| match v?.trim().to_ascii_lowercase().as_str() {
@@ -1201,7 +1215,7 @@ pub(crate) fn set_new_sessions(interp: &mut PgCatalog, whose: Sessions, stmt: &V
         interp.intervalstyle.set_new_sessions(whose, None);
         return;
     }
-    match TimeSetting::of(interp, stmt) {
+    match TimeSetting::of(interp, stmt, true) {
         Some(TimeSetting::TimeZone(v)) => interp.timezone.set_new_sessions(whose, v),
         Some(TimeSetting::DateStyle(v)) => interp.datestyle.set_new_sessions(whose, v),
         Some(TimeSetting::IntervalStyle(v)) => interp.intervalstyle.set_new_sessions(whose, v),
@@ -1211,10 +1225,11 @@ pub(crate) fn set_new_sessions(interp: &mut PgCatalog, whose: Sessions, stmt: &V
 
 /// check_datestyle: the style and field order `value` sets over `current`
 /// (a value naming only one of them keeps the other; GERMAN also sets DMY
-/// unless an order is named).
+/// unless an order is named), `DEFAULT` naming the server's `default`.
 fn parse_datestyle(
     value: &str,
     current: Option<(DateStyle, DateOrder)>,
+    default: Option<(DateStyle, DateOrder)>,
 ) -> Option<(DateStyle, DateOrder)> {
     let (mut style, mut order) = (None, None);
     for token in split_identifier_string(value) {
@@ -1235,8 +1250,8 @@ fn parse_datestyle(
         } else if t == "mdy" || t == "us" || t.starts_with("noneuro") {
             order = Some(DateOrder::Mdy);
         } else if t == "default" {
-            style = style.or(Some(DEFAULT_DATESTYLE.0));
-            order = order.or(Some(DEFAULT_DATESTYLE.1));
+            style = style.or(default.map(|d| d.0));
+            order = order.or(default.map(|d| d.1));
         }
     }
     Some((
@@ -1245,14 +1260,13 @@ fn parse_datestyle(
     ))
 }
 
-/// The server's `DateStyle`, `ISO, MDY`.
+/// PostgreSQL's `DateStyle`, `ISO, MDY`: the migrations' session is taken to
+/// start with it. (`initdb` writes the server's after its locale.)
 pub(crate) const DEFAULT_DATESTYLE: (DateStyle, DateOrder) = (DateStyle::Iso, DateOrder::Mdy);
 
 /// `TimeZone`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TimeZone {
-    /// The server's: taken as UTC (see [`PgCatalog::timezone_utc`]).
-    Default,
     /// As `SET` was given it: a zone's name or POSIX specification, a number
     /// of hours, or `INTERVAL '…'`.
     Set(String),
@@ -1295,8 +1309,9 @@ pub(crate) enum Sessions {
 #[derive(Clone, Debug)]
 pub(crate) struct Guc<T> {
     default: T,
-    session: T,
-    pub(crate) local: Option<T>,
+    /// `None`: nothing set it, or it was reset.
+    session: Option<T>,
+    pub(crate) local: Option<Option<T>>,
     database: Option<T>,
     all_roles: Option<T>,
     roles: std::collections::BTreeMap<super::roles::RoleId, T>,
@@ -1305,8 +1320,8 @@ pub(crate) struct Guc<T> {
 impl<T: Clone + PartialEq> Guc<T> {
     pub(crate) fn new(default: T) -> Self {
         Self {
-            session: default.clone(),
             default,
+            session: None,
             local: None,
             database: None,
             all_roles: None,
@@ -1316,23 +1331,46 @@ impl<T: Clone + PartialEq> Guc<T> {
 
     /// The value in effect in the migrations' session.
     pub(crate) fn get(&self) -> T {
-        self.local.clone().unwrap_or_else(|| self.session.clone())
+        self.set_here().unwrap_or(&self.default).clone()
     }
 
-    /// The value an application's session starts with; `None` when a role
-    /// has one of its own, as any may be the application's.
-    pub(crate) fn of_new_session(&self) -> Option<&T> {
-        let value = self
-            .database
-            .as_ref()
-            .or(self.all_roles.as_ref())
-            .unwrap_or(&self.default);
+    /// The one the migrations' session set.
+    pub(crate) fn set_here(&self) -> Option<&T> {
+        self.local.as_ref().unwrap_or(&self.session).as_ref()
+    }
+
+    /// The one in effect in the migrations' session, if certain: what an
+    /// earlier migration declared for new sessions is in effect only if it
+    /// ran in another one.
+    pub(crate) fn certain(&self) -> Option<&T> {
+        self.set_here().or_else(|| {
+            [&self.database, &self.all_roles]
+                .into_iter()
+                .flatten()
+                .chain(self.roles.values())
+                .all(|v| *v == self.default)
+                .then_some(&self.default)
+        })
+    }
+
+    /// The value declared for an application's session; `None` too when a
+    /// role has one of its own, as any may be the application's.
+    pub(crate) fn declared(&self) -> Option<&T> {
+        let value = self.database.as_ref().or(self.all_roles.as_ref())?;
         self.roles.values().all(|v| v == value).then_some(value)
+    }
+
+    /// The value an application's session starts with: the one declared,
+    /// else the default.
+    pub(crate) fn of_new_session(&self) -> Option<&T> {
+        self.declared().or_else(|| {
+            let none = self.database.is_none() && self.all_roles.is_none();
+            (none && self.roles.values().all(|v| *v == self.default)).then_some(&self.default)
+        })
     }
 
     /// `SET [LOCAL]` (`value`), or `SET ... TO DEFAULT` / `RESET` (`None`).
     fn set(&mut self, value: Option<T>, is_local: bool) {
-        let value = value.unwrap_or_else(|| self.default.clone());
         if is_local {
             self.local = Some(value);
         } else {

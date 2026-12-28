@@ -132,7 +132,7 @@ fn constants_give_what_postgresql_gives() {
         ("'yes'::bool", "t"),
         ("1::bool", "t"),
         // Dates and times, in the form every setting reads the same.
-        ("'01/02/2024'::date", "2024-01-02"),
+        ("'Jan 2 2024'::date", "2024-01-02"),
         (
             "'2024-01-31'::date + interval '1 month'",
             "2024-02-29 00:00:00",
@@ -423,13 +423,25 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
     };
     const NOON: &str = "'2024-02-03 12:00+00'::timestamptz::text";
     const LOCAL: &str = "'2024-02-03 12:00'::timestamptz = '2024-02-03 15:00+00'";
+    // `initdb` writes DateStyle and TimeZone after the machine's locale and
+    // zone: only what is the same under all of them is certain.
     check(
         "",
         &[
-            ("'2/3/2024'::date::text", "2024-02-03"),
+            ("'2/3/2024'::date::text", "unknown"),
+            ("'2/3/2024'::date = '2024-02-03'", "unknown"),
+            ("'2024-02-03'::date = 'Feb 3 2024'", "true"),
+            (
+                "'Feb 30 2024'::text::date::text",
+                "22008: date/time field value out of range: \"Feb 30 2024\"",
+            ),
             ("interval '1 day ago'::text", "-1 days"),
-            (NOON, "2024-02-03 12:00:00+00"),
-            (LOCAL, "false"),
+            (NOON, "unknown"),
+            (LOCAL, "unknown"),
+            (
+                "'2024-02-03 12:00+00'::timestamptz = '2024-02-03 15:00+03'",
+                "true",
+            ),
             (
                 "'2024-02-30'::text::date::text",
                 "22008: date/time field value out of range: \"2024-02-30\"",
@@ -451,7 +463,22 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
     // The migrations' own session isn't the application's.
     check(
         "SET datestyle = 'SQL, DMY'; SET TIME ZONE -3;",
-        &[(NOON, "2024-02-03 12:00:00+00"), (LOCAL, "false")],
+        &[(NOON, "unknown"), (LOCAL, "unknown")],
+    );
+    // A new session applies `SQL` alone over the server's style, not over
+    // the one of the session that declared it.
+    check(
+        "SET datestyle = 'ISO, DMY';
+         ALTER DATABASE postgres SET datestyle = 'SQL';",
+        &[
+            ("'2/3/2024'::date = '2024-03-02'", "unknown"),
+            ("'2/13/2024'::date = '2024-02-13'", "unknown"),
+        ],
+    );
+    check(
+        "SET datestyle = 'SQL, DMY';
+         ALTER DATABASE postgres SET datestyle FROM CURRENT;",
+        &[("'2/3/2024'::date::text", "02/03/2024")],
     );
     // An offset that changed over time.
     check(
@@ -459,7 +486,7 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
         &[
             (NOON, "unknown"),
             (LOCAL, "unknown"),
-            ("'2/3/2024'::date::text", "2024-02-03"),
+            ("'2024-02-03'::date = '2024-2-3'", "true"),
         ],
     );
     // The application may connect as this role.
@@ -471,4 +498,32 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             ("('2024-02-03'::date = '2024-2-3')::text", "true"),
         ],
     );
+}
+
+/// What a migration declares for new sessions is in effect in the next
+/// migrations only if they run in another session.
+#[test]
+fn migrations_are_not_sure_of_the_settings_they_declared() {
+    let bounds = |settings: &str, from: &str, to: &str| {
+        let mut db = PgCatalog::new().unwrap();
+        db.skip_pg_sanity();
+        db.apply_sql("CREATE TABLE t (a date) PARTITION BY RANGE (a);")
+            .unwrap();
+        db.apply_sql(settings).unwrap();
+        db.apply_sql(&format!(
+            "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM ('{from}') TO ('{to}');"
+        ))
+        .is_ok()
+    };
+    // Backwards read as MDY only, and as DMY only.
+    let (mdy, dmy) = (("2/3/2024", "1/4/2024"), ("1/4/2024", "2/3/2024"));
+    let declared = "ALTER DATABASE postgres SET datestyle = 'ISO, DMY';";
+    assert!(!bounds("", mdy.0, mdy.1));
+    assert!(bounds("", dmy.0, dmy.1));
+    assert!(bounds(declared, mdy.0, mdy.1));
+    assert!(bounds(declared, dmy.0, dmy.1));
+    assert!(!bounds(declared, "2024-02-03", "2024-01-04"));
+    let set = format!("{declared} SET datestyle = 'ISO, DMY';");
+    assert!(bounds(&set, mdy.0, mdy.1));
+    assert!(!bounds(&set, dmy.0, dmy.1));
 }

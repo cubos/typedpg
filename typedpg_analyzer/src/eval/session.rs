@@ -29,15 +29,23 @@ impl Session {
 
     /// The session that runs what is analyzed: the migrations' own while they
     /// are applied, else one the database starts (`ALTER DATABASE ... SET`).
-    /// A setting nothing sets has PostgreSQL's default.
+    ///
+    /// A setting nothing sets has PostgreSQL's default in the migrations'
+    /// session. In an application's, `DateStyle` and `TimeZone` are unknown
+    /// then: `initdb` writes them in the server's configuration after the
+    /// machine's locale and zone, and a client may have its own.
     pub(crate) fn of(interp: &PgCatalog) -> Session {
         if interp.in_migration {
-            return Session::of_migrations(interp);
+            return Session {
+                date: interp.datestyle.certain().copied().flatten(),
+                interval: interp.intervalstyle.certain().copied().flatten(),
+                timezone: interp.timezone.certain().and_then(zone),
+            };
         }
         Session {
-            date: interp.datestyle.of_new_session().copied().flatten(),
+            date: interp.datestyle.declared().copied().flatten(),
             interval: interp.intervalstyle.of_new_session().copied().flatten(),
-            timezone: interp.timezone.of_new_session().and_then(zone),
+            timezone: interp.timezone.declared().and_then(zone),
         }
     }
 
@@ -51,14 +59,14 @@ impl Session {
         }
     }
 
-    /// [`Session::of`], a `TimeZone` nothing sets unknown: for a value that
-    /// is kept, and claims made of it, wherever the server is.
+    /// [`Session::of`], what the server's configuration says unknown in a
+    /// migration too: for a value that is kept, and claims made of it,
+    /// wherever the server is.
     pub(crate) fn declared(interp: &PgCatalog) -> Session {
         let mut session = Session::of(interp);
-        if interp.in_migration && interp.timezone.get() == TimeZone::Default
-            || !interp.in_migration && interp.timezone.of_new_session() == Some(&TimeZone::Default)
-        {
-            session.timezone = None;
+        if interp.in_migration {
+            session.date = interp.datestyle.set_here().copied().flatten();
+            session.timezone = interp.timezone.set_here().and_then(zone);
         }
         session
     }
@@ -154,7 +162,6 @@ impl Session {
 /// The zone the setting names, if known.
 fn zone(setting: &TimeZone) -> Option<String> {
     match setting {
-        TimeZone::Default => Some("UTC".to_owned()),
         TimeZone::Set(zone) => Some(zone.clone()),
         TimeZone::Unknown => None,
     }

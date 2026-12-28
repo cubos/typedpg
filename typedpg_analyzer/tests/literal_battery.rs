@@ -8,7 +8,11 @@
 #[path = "common/parity.rs"]
 mod parity;
 
-const SETUP: &str = "CREATE TABLE t (id INT PRIMARY KEY);";
+/// (With no DateStyle nor TimeZone declared, how a server reads `'15/01/2024'`
+/// isn't known: the mirror's are.)
+const SETUP: &str = "CREATE TABLE t (id INT PRIMARY KEY);
+    ALTER DATABASE postgres SET datestyle = 'ISO, MDY';
+    ALTER DATABASE postgres SET timezone = 'UTC';";
 
 const BATTERY: &[&str] = &[
     // ── bit / varbit ────────────────────────────────────────────────────
