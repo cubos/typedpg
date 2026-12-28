@@ -781,6 +781,39 @@ mod tests {
             let findings = lint_rule(&db, sql, RULE);
             assert!(findings.is_empty(), "{sql}: {findings:?}");
         }
+        // Nor is a value whose cast, written or implicit, or function in
+        // attribute notation is volatile.
+        let mut casts = PgCatalog::new().unwrap();
+        casts
+            .apply_sql(
+                "CREATE TYPE e AS ENUM ('a', 'b');
+             CREATE TABLE t (n int, x e);
+             CREATE FUNCTION vf(t) RETURNS int LANGUAGE sql VOLATILE
+                 AS 'SELECT (random() * 20)::int';",
+            )
+            .unwrap();
+        for sql in [
+            "SELECT n FROM t WHERE t.vf BETWEEN 15 AND 5",
+            "SELECT n FROM t WHERE (t).vf BETWEEN 15 AND 5",
+        ] {
+            assert_eq!(lint_rule(&casts, sql, RULE).len(), 0, "{sql}");
+        }
+        let sql = "SELECT n FROM t WHERE t.n BETWEEN 15 AND 5";
+        assert_eq!(lint_rule(&casts, sql, RULE).len(), 1);
+        casts
+            .apply_sql(
+                "CREATE FUNCTION vc(e) RETURNS int LANGUAGE sql VOLATILE
+                 AS 'SELECT (random() * 20)::int';
+             CREATE CAST (e AS int) WITH FUNCTION vc(e) AS IMPLICIT;",
+            )
+            .unwrap();
+        for sql in [
+            "SELECT n FROM t WHERE x::int BETWEEN 15 AND 5",
+            "SELECT n FROM t WHERE CAST(x AS int) BETWEEN 15 AND 5",
+            "SELECT n FROM t WHERE abs(x) BETWEEN 15 AND 5",
+        ] {
+            assert_eq!(lint_rule(&casts, sql, RULE).len(), 0, "{sql}");
+        }
         // A WHEN decided as a whole is unreachable_case_branch's.
         let sql = "SELECT CASE WHEN n BETWEEN 10 AND 1 THEN 1 ELSE 2 END FROM t";
         assert_eq!(lint_rule(&db, sql, RULE).len(), 0);

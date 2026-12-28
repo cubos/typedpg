@@ -91,8 +91,8 @@ reported.
 - A column with a nondeterministic collation.
 - `BETWEEN SYMMETRIC`, which takes its bounds in any order; text bounds,
   whose order is the database's collation's; and a value with a volatile
-  function (or an operator of one) or a subquery (`random() * 20 BETWEEN 15 AND
-  5`), which PostgreSQL computes once for each bound.
+  function (or an operator or cast of one) or a subquery (`random() * 20
+  BETWEEN 15 AND 5`), which PostgreSQL computes once for each bound.
 - The whole `WHERE` of an `UPDATE` or `DELETE`, always true: the statement
   writes every row, which [`unbounded_write`](unbounded_write.md) reports.
 - An enum compared with one of its labels, when the column can hold another.
