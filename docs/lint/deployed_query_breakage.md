@@ -251,6 +251,32 @@ deployed_query_breakage = "error"   # error | warning | info | off
 Accept a break (the code using the column is gone everywhere) with
 `-- typedpg-lint: allow(deployed_query_breakage)` before the statement in
 the migration file, or in the deployed query's SQL at the ref.
+
+For a trigger finding (`its INSERT fires trigger …`), the statement is the
+one the finding points at:
+
+- the `CREATE TRIGGER` (or `CREATE CONSTRAINT TRIGGER`) of a new trigger,
+  not the `CREATE FUNCTION` before it;
+- the `CREATE OR REPLACE FUNCTION` that replaces the function of a trigger
+  already deployed;
+- the `ALTER` or `DROP` that breaks a statement of the function's body.
+
+Nothing may follow the `)`, so the reason goes in a comment of its own,
+above the `allow`:
+
+```sql
+CREATE FUNCTION no_long() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF length(NEW.name) > 15 THEN RAISE EXCEPTION 'too long'; END IF;
+    RETURN NULL;
+END $$;
+
+-- The deployed code never writes a name longer than 15 characters.
+-- typedpg-lint: allow(deployed_query_breakage)
+CREATE CONSTRAINT TRIGGER no_long AFTER INSERT ON accounts
+    FOR EACH ROW EXECUTE FUNCTION no_long();
+```
+
 `--previous-deployment` also makes migration files unchanged at the ref skip
 the statement rules; a file edited only in comments or whitespace is still
 unchanged, as the migration runner's drift check sees it. See

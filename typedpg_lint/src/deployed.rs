@@ -6068,6 +6068,93 @@ mod tests {
         }
     }
 
+    /// An `EXPLAIN` of the deployed code, checked as a role, is only
+    /// planned; the queries read around it still run, and fire triggers.
+    #[test]
+    fn an_explain_around_a_query_keeps_its_trigger_finding_in_place() {
+        let old =
+            format!("{ACCOUNTS} CREATE ROLE app; GRANT SELECT, INSERT, UPDATE ON accounts TO app;");
+        let function = "CREATE FUNCTION no_long() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF length(NEW.name) > 15 THEN RAISE EXCEPTION 'too long'; END IF;
+                     RETURN NULL;
+                 END $$;";
+        let trigger = "CREATE CONSTRAINT TRIGGER no_long AFTER INSERT ON accounts
+                 FOR EACH ROW EXECUTE FUNCTION no_long();";
+        let bare = format!("-- Names stay short.\n{function}\n\n{trigger}\n");
+        let allowed = format!(
+            "-- Names stay short.\n{function}\n\n\
+             -- The deployed code never writes a longer name.\n\
+             -- typedpg-lint: allow(deployed_query_breakage)\n{trigger}\n"
+        );
+        let insert = "INSERT INTO accounts (id, name) VALUES ($id, $name)";
+        for explain in [
+            "EXPLAIN SELECT name FROM accounts",
+            // Planned, not run: it fires no trigger itself.
+            "EXPLAIN INSERT INTO accounts (id, name) VALUES (1, 'a')",
+        ] {
+            for queries in [[insert, explain], [explain, insert]] {
+                let findings = check_as(&[&old], &[&bare], &queries, &["app"]);
+                assert_eq!(
+                    only(&findings),
+                    "its INSERT fires trigger \"no_long\" on accounts (function no_long()), \
+                     which may now raise an error: a row it rejects fails",
+                    "{queries:?}"
+                );
+                let line = queries.iter().position(|q| *q == insert).unwrap() + 1;
+                let finding = &findings[0].finding;
+                assert!(
+                    finding.message.contains(&format!("at src/q.rs:{line} ")),
+                    "{}",
+                    finding.message
+                );
+                assert_eq!(
+                    bare[finding.span.clone()].trim_end_matches(';'),
+                    trigger.trim_end_matches(';'),
+                    "{queries:?}"
+                );
+                let findings = check_as(&[&old], &[&allowed], &queries, &["app"]);
+                assert!(findings.is_empty(), "{queries:?}: {findings:?}");
+            }
+            assert!(check_as(&[&old], &[&bare], &[explain], &["app"]).is_empty());
+        }
+    }
+
+    /// The statement a finding of a trigger already deployed points at, the
+    /// one an allow goes above: what replaces its function, or breaks its
+    /// body.
+    #[test]
+    fn a_deployed_triggers_finding_points_at_what_changes_its_function() {
+        let deployed = "CREATE FUNCTION audit_account() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO audit (id) VALUES (NEW.id); RETURN NEW; END $$;
+             CREATE TRIGGER accounts_audit AFTER INSERT ON accounts
+                 FOR EACH ROW EXECUTE FUNCTION audit_account();";
+        let insert = "INSERT INTO accounts (id, name) VALUES ($id, $name)";
+        for breaking in [
+            "CREATE OR REPLACE FUNCTION audit_account() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF NEW.name = '' THEN RAISE EXCEPTION 'empty name'; END IF;
+                     RETURN NEW;
+                 END $$",
+            "ALTER TABLE audit RENAME COLUMN id TO account_id",
+            "DROP TABLE audit",
+        ] {
+            let bare = format!("CREATE TABLE other (id integer);\n{breaking};\n");
+            let findings = check(&[ACCOUNTS, deployed], &[&bare], &[insert]);
+            assert!(only(&findings).contains("fires trigger \"accounts_audit\""));
+            assert_eq!(
+                bare[findings[0].finding.span.clone()].trim_end_matches(';'),
+                breaking
+            );
+            let allowed = format!(
+                "CREATE TABLE other (id integer);\n-- Nothing inserts accounts now.\n\
+                 -- typedpg-lint: allow(deployed_query_breakage)\n{breaking};\n"
+            );
+            let findings = check(&[ACCOUNTS, deployed], &[&allowed], &[insert]);
+            assert!(findings.is_empty(), "{breaking}: {findings:?}");
+        }
+    }
+
     const ORDERS: &str = "CREATE TABLE customers (id integer PRIMARY KEY, name text NOT NULL);
         CREATE TABLE orders (
             id integer PRIMARY KEY,
