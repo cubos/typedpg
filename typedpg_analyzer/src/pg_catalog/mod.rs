@@ -62,6 +62,7 @@ pub(crate) mod oid {
     pub const TIMESTAMP: PgTypeOid = PgTypeOid::from_raw(1114);
     pub const TIMESTAMPTZ: PgTypeOid = PgTypeOid::from_raw(1184);
     pub const TIMETZ: PgTypeOid = PgTypeOid::from_raw(1266);
+    pub const INTERVAL: PgTypeOid = PgTypeOid::from_raw(1186);
     pub const NUMERIC: PgTypeOid = PgTypeOid::from_raw(1700);
     pub const UUID: PgTypeOid = PgTypeOid::from_raw(2950);
     pub const JSONB: PgTypeOid = PgTypeOid::from_raw(3802);
@@ -322,16 +323,20 @@ pub struct PgCatalog {
     /// servers, and the pg_sanity mirror's), until a `SET TIME ZONE` /
     /// `SET timezone` / `set_config('TimeZone', ...)` says otherwise.
     pub(crate) timezone_utc: crate::ddl::session::BoolGuc,
-    /// `TimeZone` as the migrations' session set it.
-    pub(crate) timezone: crate::ddl::session::Guc<crate::tz::TzSetting>,
+    /// `TimeZone`.
+    pub(crate) timezone: crate::ddl::session::Guc<crate::ddl::session::TimeZone>,
     /// `DateStyle`: how dates print, and the field order numeric dates
     /// are read in (`ISO, MDY` is the server's default and the mirror's).
-    pub(crate) datestyle: crate::ddl::session::Guc<(
-        crate::ddl::session::DateStyle,
-        crate::datetime_input::DateOrder,
-    )>,
-    /// `IntervalStyle`.
-    pub(crate) intervalstyle: crate::ddl::session::Guc<crate::ddl::session::IntervalStyle>,
+    /// `None`: not known here.
+    pub(crate) datestyle: crate::ddl::session::Guc<
+        Option<(
+            typedpg_pg_query::eval::DateStyle,
+            typedpg_pg_query::eval::DateOrder,
+        )>,
+    >,
+    /// `IntervalStyle`. `None`: not known here.
+    pub(crate) intervalstyle:
+        crate::ddl::session::Guc<Option<typedpg_pg_query::eval::IntervalStyle>>,
     /// The custom (placeholder, `prefix.name`) settings the migrations'
     /// session set, for `current_setting` in a body the analyzer runs.
     pub(crate) custom_settings: crate::ddl::session::CustomSettings,
@@ -1014,11 +1019,11 @@ impl PgCatalog {
             row_security_guc: crate::ddl::session::BoolGuc::new(true),
             database_row_security: None,
             timezone_utc: crate::ddl::session::BoolGuc::new(true),
-            timezone: crate::ddl::session::Guc::new(crate::tz::TzSetting::Default),
-            datestyle: crate::ddl::session::Guc::new(crate::ddl::session::DEFAULT_DATESTYLE),
-            intervalstyle: crate::ddl::session::Guc::new(
-                crate::ddl::session::IntervalStyle::Postgres,
-            ),
+            timezone: crate::ddl::session::Guc::new(crate::ddl::session::TimeZone::Default),
+            datestyle: crate::ddl::session::Guc::new(Some(crate::ddl::session::DEFAULT_DATESTYLE)),
+            intervalstyle: crate::ddl::session::Guc::new(Some(
+                typedpg_pg_query::eval::IntervalStyle::Postgres,
+            )),
             custom_settings: Default::default(),
             planner_settings_changed: false,
             inline_sql_bodies: Shared::default(),

@@ -1481,7 +1481,12 @@ fn clock_shift(
             let Some(AConstValue::String(s)) = c.val.as_ref() else {
                 return None;
             };
-            let (months, days, time) = crate::datetime_input::finite_interval(&s.sval)?;
+            let (months, days, time) = {
+                let session = crate::eval::Session::of(catalog);
+                let interval = crate::pg_catalog::oid::INTERVAL;
+                let (_, value) = crate::eval::input(&session, interval, None, &s.sval).value()?;
+                crate::eval::interval(&value)?
+            };
             let in_bounds = i64::from(months).abs() <= years * 12
                 && i64::from(days).abs() <= years * 366
                 && time.unsigned_abs() <= (years * 366 * 86_400 * 1_000_000).unsigned_abs();

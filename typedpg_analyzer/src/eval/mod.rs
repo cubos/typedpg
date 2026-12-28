@@ -12,6 +12,7 @@
 mod allowed;
 mod collation;
 mod fold;
+mod session;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +21,7 @@ use typedpg_pg_query::eval as pg;
 
 pub(crate) use collation::Collation;
 pub(crate) use fold::Folder;
+pub(crate) use session::{Session, depends_on_settings};
 
 /// Whether the folded condition `c` is TRUE.
 pub(crate) fn is_true(c: &Cooked) -> bool {
@@ -34,7 +36,9 @@ use crate::pg_catalog::{PgCatalog, oid};
 /// What an expression evaluates to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// A value of a type, as its output function writes it.
+    /// A value of a type, as its output function writes it — a date or time
+    /// in the form that reads the same under every setting (ISO, UTC, an ISO
+    /// 8601 interval).
     Value(PgTypeOid, String),
     Null,
     Error(Failure),
@@ -84,6 +88,10 @@ impl Failure {
         }
     }
 
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
     fn kind(&self) -> AnalyzeError {
         let message = self.message.clone();
         match self.sqlstate.as_str() {
@@ -112,7 +120,7 @@ impl Failure {
 /// What the evaluator is told of a part of an expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Fact {
-    /// Its value, of the part's own type, as its output function writes it.
+    /// Its value, of the part's own type, as an [`Outcome::Value`].
     Value(String),
     Null,
 }
@@ -126,12 +134,45 @@ pub(crate) type Facts<'a> = dyn Fn(&ast::Node) -> Option<Fact> + 'a;
 pub(crate) type Columns<'a> = dyn Fn(&ast::ColumnRef) -> Option<std::sync::Arc<ast::Node>> + 'a;
 
 /// `text`, an untyped literal, read as a value of type `t` (its input
-/// function), in its canonical form.
-pub(crate) fn input(t: PgTypeOid, text: &str) -> Outcome {
-    if !allowed::readable(t, text) {
+/// function) under the type modifier `typmod` by `session`.
+pub(crate) fn input(session: &Session, t: PgTypeOid, typmod: Option<i32>, text: &str) -> Outcome {
+    if !allowed::carried(t) {
         return Outcome::Unknown;
     }
-    outcome(t, pg::input(t.get(), None, text))
+    outcome(t, session.input(t, typmod, text))
+}
+
+/// What the output function of type `t` prints for `value` in `session`.
+pub(crate) fn output(session: &Session, t: PgTypeOid, value: &str) -> Option<String> {
+    match session.output(t, value) {
+        pg::Outcome::Value(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The point in time of a `date` (in days), `timestamp` or `timestamptz` (in
+/// microseconds) since 2000-01-01, an infinity being the extreme.
+pub(crate) fn point(t: PgTypeOid, value: &str) -> Option<i128> {
+    let extremes = match t {
+        oid::DATE => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        oid::TIMESTAMP | oid::TIMESTAMPTZ => (i64::MIN, i64::MAX),
+        _ => return None,
+    };
+    match pg::internal(t.get(), value)?.as_slice() {
+        [p] if *p == extremes.0 => Some(i128::MIN),
+        [p] if *p == extremes.1 => Some(i128::MAX),
+        [p] => Some(i128::from(*p)),
+        _ => None,
+    }
+}
+
+/// An interval's months, days and microseconds; an infinity has the extremes
+/// of the three.
+pub(crate) fn interval(value: &str) -> Option<(i32, i32, i64)> {
+    match pg::internal(oid::INTERVAL.get(), value)?.as_slice() {
+        [months, days, time] => Some(((*months).try_into().ok()?, (*days).try_into().ok()?, *time)),
+        _ => None,
+    }
 }
 
 fn outcome(t: PgTypeOid, result: pg::Outcome) -> Outcome {
@@ -156,9 +197,13 @@ pub(crate) fn constant_in(
     interp: &PgCatalog,
     columns: &Columns<'_>,
 ) -> Outcome {
-    evaluate(node, interp, columns, |cooker, node| {
-        Some(cooker.cook(node))
-    })
+    evaluate(
+        node,
+        interp,
+        columns,
+        |cooker, node| Some(cooker.cook(node)),
+        Folder::planning(interp),
+    )
 }
 
 /// What the planner folds `node` to once converted to `target` (of type
@@ -170,9 +215,37 @@ pub(crate) fn conversion(
     typmod: Option<i32>,
     interp: &PgCatalog,
 ) -> Outcome {
-    evaluate(node, interp, &|_| None, |cooker, node| {
-        Some(cooker.assigned(node, target, typmod))
-    })
+    evaluate(
+        node,
+        interp,
+        &|_| None,
+        |cooker, node| Some(cooker.assigned(node, target, typmod)),
+        Folder::planning(interp),
+    )
+}
+
+/// What `node` gives executed by `session`, converted to `target` as
+/// [`conversion`] does.
+pub(crate) fn executed(
+    node: &ast::Node,
+    target: PgTypeOid,
+    typmod: Option<i32>,
+    interp: &PgCatalog,
+    session: Session,
+) -> Outcome {
+    evaluate(
+        Some(node),
+        interp,
+        &|_| None,
+        |cooker, node| {
+            Some(
+                cooker
+                    .in_session(session.clone())
+                    .assigned(node, target, typmod),
+            )
+        },
+        Folder::executing(interp).in_session(session.clone()),
+    )
 }
 
 /// Nodes an expression may have to be evaluated: each enclosing operator is
@@ -251,6 +324,7 @@ fn evaluate(
     interp: &PgCatalog,
     columns: &Columns<'_>,
     cook: impl FnOnce(&Cooker<'_>, &ast::Node) -> Option<Cooked>,
+    folder: Folder<'_>,
 ) -> Outcome {
     let Some(node) = node else {
         return Outcome::Unknown;
@@ -271,7 +345,7 @@ fn evaluate(
     let scope = crate::scope::Scope::default();
     let cooked = Cooker::over_scope(interp, &scope, node, &|_| None, |cooker| cook(cooker, node));
     match cooked.flatten() {
-        Some(cooked) => Folder::planning(interp).outcome(&cooked),
+        Some(cooked) => folder.outcome(&cooked),
         None => Outcome::Unknown,
     }
 }
@@ -344,7 +418,7 @@ fn as_text(literal: ast::Node) -> ast::Node {
 
 /// `text` read as a boolean (boolin).
 pub(crate) fn boolean(text: &str) -> Option<bool> {
-    Some(input(oid::BOOL, text).value()?.1 == "t")
+    Some(input(&Session::UNKNOWN, oid::BOOL, None, text).value()?.1 == "t")
 }
 
 /// The type and value of a number as written (make_const): the first of
@@ -354,7 +428,7 @@ pub(crate) fn number(c: &ast::AConst) -> Option<(PgTypeOid, String)> {
         ast::AConstValue::Integer(i) => Some((oid::INT4, i.ival.to_string())),
         ast::AConstValue::Float(f) => [oid::INT4, oid::INT8, oid::NUMERIC]
             .into_iter()
-            .find_map(|t| input(t, &f.fval).value()),
+            .find_map(|t| input(&Session::UNKNOWN, t, None, &f.fval).value()),
         _ => None,
     }
 }
@@ -397,8 +471,24 @@ pub(crate) fn case_equal(
 /// the C collation).
 pub(crate) fn compare(t: PgTypeOid, a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let args = [(t.get(), Some(a)), (t.get(), Some(b))];
-    match pg::call(fold::comparison(t)?.get(), oid::INT4.get(), &args) {
+    match Session::UNKNOWN.call(fold::comparison(t)?.get(), oid::INT4, &args) {
         pg::Outcome::Value(order) => Some(order.parse::<i32>().ok()?.cmp(&0)),
+        _ => None,
+    }
+}
+
+/// The value of type `t`, an integer or a `date`, that follows `value`.
+pub(crate) fn next(t: PgTypeOid, value: &str) -> Option<String> {
+    // int4pl, int8pl, date_pli.
+    let (func, one) = match t {
+        oid::INT4 => (177, oid::INT4),
+        oid::INT8 => (463, oid::INT8),
+        oid::DATE => (1141, oid::INT4),
+        _ => return None,
+    };
+    let args = [(t.get(), Some(value)), (one.get(), Some("1"))];
+    match Session::UNKNOWN.call(func, t, &args) {
+        pg::Outcome::Value(next) => Some(next),
         _ => None,
     }
 }

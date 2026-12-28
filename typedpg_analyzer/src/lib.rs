@@ -45,7 +45,6 @@ mod coerce;
 mod condition;
 #[cfg(feature = "record_corpus")]
 mod corpus;
-mod datetime_input;
 mod ddl;
 
 mod diagnostic;
@@ -101,7 +100,6 @@ mod tsearch_input;
 mod type_facts;
 mod types;
 mod typmod;
-mod tz;
 mod xml_input;
 
 /// Re-exports of types defined in `typedpg_core` but used pervasively by

@@ -3316,3 +3316,41 @@ fn stored_expressions_and_columns_reject_what_ddl_cannot_hold() {
          CREATE DOMAIN d AS SETOF int;",
     )]);
 }
+
+/// A date or interval bound is the value PostgreSQL's input function gives:
+/// its signs, its units and the migration session's DateStyle.
+#[test]
+fn date_and_interval_bounds_are_read_as_the_server_reads_them() {
+    let empty = "empty range bound specified for partition \"t1\"";
+    let interval = "CREATE TABLE t (a interval) PARTITION BY RANGE (a);";
+    let dmy = "SET datestyle = 'ISO, DMY'; CREATE TABLE t (a date) PARTITION BY RANGE (a);";
+    let mdy = "CREATE TABLE t (a date) PARTITION BY RANGE (a);";
+    let bound = |b: &str| format!("CREATE TABLE t1 PARTITION OF t FOR VALUES {b};");
+    for (setup, b) in [
+        (interval, "FROM ('1 day ago') TO ('0')"),
+        (interval, "FROM ('1 day ago') TO ('-23 hours')"),
+        (interval, "FROM ('-1 year 2 mons ago') TO ('11 mons')"),
+        (dmy, "FROM ('2/3/2024') TO ('1/4/2024')"),
+        (mdy, "FROM ('1/4/2024') TO ('2/3/2024')"),
+    ] {
+        bound_accepted(setup, &bound(b));
+    }
+    for (setup, b, message) in [
+        (interval, "FROM ('0') TO ('1 day ago')", empty),
+        (interval, "FROM ('-24 hours') TO ('1 day ago')", empty),
+        (dmy, "FROM ('1/4/2024') TO ('2/3/2024')", empty),
+        (mdy, "FROM ('2/3/2024') TO ('1/4/2024')", empty),
+        (
+            mdy,
+            "FROM ('2024-02-30') TO ('2024-03-01')",
+            "date/time field value out of range: \"2024-02-30\"",
+        ),
+        (
+            interval,
+            "FROM ('1 fortnight') TO ('1 year')",
+            "invalid input syntax for type interval: \"1 fortnight\"",
+        ),
+    ] {
+        bound_rejected(setup, &bound(b), message);
+    }
+}

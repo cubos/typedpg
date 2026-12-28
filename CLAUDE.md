@@ -186,6 +186,14 @@ literal's value): ask it. What must hold:
   than C, a clock, a function a migration changed, a budget exceeded. An
   `Error` is one every execution raises, with PostgreSQL's SQLSTATE and
   message; one a condition may skip isn't certain.
+- **What depends on the session names it.** `eval::Session` holds DateStyle,
+  IntervalStyle and TimeZone as the migrations declare them (`SET`, `ALTER
+  DATABASE | ROLE … SET`), else PostgreSQL's defaults; a zone whose offset
+  changed over time, or a role's own different setting, is unknown. A stable
+  function runs only where the expression executes, never at plan time.
+- **A value travels as text every setting reads the same** (an ISO date, an
+  instant in UTC, an ISO 8601 interval). Only a literal being read and a text
+  being written go through the session's settings.
 - **Only listed functions run.** `src/eval/allowed.txt` is generated from the
   seed and the imported sources: `cargo run -p typedpg_seed -- allowed` (no
   Docker). To leave one out, add it to `EXCLUDED` in `typedpg_seed/src/lib.rs`

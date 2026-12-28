@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
 
+use crate::eval;
 use crate::oid::PgTypeOid;
 use crate::pg_catalog::PgCatalog;
 
@@ -47,25 +48,25 @@ impl OrdKind {
     /// What the type's input function makes of `text` (an untyped
     /// literal), when that doesn't depend on the session: `numeric_in` on
     /// a plain decimal or a special value; `date_in` / `timestamp_in` /
-    /// `timestamptz_in` on a year-first date (the same under every
-    /// `DateStyle`), `epoch` or `±infinity` — never `now`, `today`, … —
+    /// `timestamptz_in` on a date every `DateStyle` reads the same
+    /// (year-first), `epoch` or `±infinity` — never `now`, `today`, … —
     /// and, for a `timestamptz`, only with an explicit zone (the session's
     /// TimeZone is not known). `None` otherwise, or when the input
     /// function rejects it.
     pub(crate) fn read(self, text: &str) -> Option<OrdPoint> {
-        let with_time = match self {
+        use crate::pg_catalog::oid;
+        let t = match self {
             OrdKind::Numeric => return read_numeric(text),
-            OrdKind::Date => None,
-            OrdKind::Timestamp => Some(false),
-            OrdKind::TimestampTz => Some(true),
+            OrdKind::Date => oid::DATE,
+            OrdKind::Timestamp => oid::TIMESTAMP,
+            OrdKind::TimestampTz => oid::TIMESTAMPTZ,
         };
-        Some(
-            match crate::datetime_input::datetime_value(text, with_time, false)? {
-                i128::MAX => OrdPoint::Infinity,
-                i128::MIN => OrdPoint::NegInfinity,
-                v => OrdPoint::Finite(Num::int(v)),
-            },
-        )
+        let (t, value) = eval::input(&eval::Session::UNKNOWN, t, None, text).value()?;
+        Some(match eval::point(t, &value)? {
+            i128::MAX => OrdPoint::Infinity,
+            i128::MIN => OrdPoint::NegInfinity,
+            v => OrdPoint::Finite(Num::int(v)),
+        })
     }
 
     /// Whether the type has infinities a [`crate::refine::Refinement`]'s

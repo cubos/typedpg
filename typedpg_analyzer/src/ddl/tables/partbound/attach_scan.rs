@@ -40,6 +40,7 @@ use typedpg_pg_query::ast::{self, AExprKind, BoolExprType, NullTestType, Partiti
 use super::{
     Bound, Datum, NumericKey, PartKey, PartSpec, RangeDatum, Strategy, normalize, orderable,
 };
+use crate::eval::Session;
 use crate::oid::PgClassOid;
 use crate::pg_catalog::{ConType, PgCatalog, RelKind, oid};
 
@@ -969,8 +970,8 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
             return None;
         };
         let days = target == oid::DATE;
-        let value =
-            crate::datetime_input::datetime_value(&s.sval, (!days).then_some(false), false)?;
+        let (t, value) = crate::eval::input(&Session::UNKNOWN, target, None, &s.sval).value()?;
+        let value = crate::eval::point(t, &value)?;
         return Some(Val {
             datum: Datum::Int(value),
             raw: None,
@@ -1006,7 +1007,7 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
     // this migration has set its own, neither its reading nor the same
     // text in the bound is known to be the CHECK's value.
     let unsettled = crate::ddl::const_output::depends_on_settings(interp, base)
-        && interp.timezone.get() != crate::tz::TzSetting::Default
+        && interp.timezone.get() != crate::ddl::session::TimeZone::Default
         && matches!(literal.val.as_ref(), Some(ast::AConstValue::String(s))
             if interp.unsettled_datetime_literals.contains(&s.sval));
     if unsettled {
@@ -1017,7 +1018,7 @@ fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> 
         });
     }
     Some(Val {
-        datum: normalize(interp, v, &unmodified, super::Reading::migration(interp)),
+        datum: normalize(interp, v, &unmodified, Session::of(interp)),
         raw: Some(raw),
         days: base == oid::DATE,
     })

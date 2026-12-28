@@ -163,14 +163,11 @@ pub(crate) fn validate_with_typmod(
         | "regdatabase") => {
             crate::reg_input::validate(name, content, snapshot)
         }
-        // Datetime family: a port of PG's datetime input decoder — see
-        // `datetime_input`.
-        name @ ("date" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval") => {
-            match crate::datetime_input::DatetimeType::from_typname(name) {
-                Some(crate::datetime_input::DatetimeType::Interval) => {
-                    crate::datetime_input::validate_interval(content, typmod.unwrap_or(-1))
-                }
-                Some(ty) => crate::datetime_input::validate(content, ty),
+        // Dates, times and intervals: read by PG's own input functions.
+        "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval" => {
+            let session = crate::eval::Session::of(snapshot);
+            match crate::eval::input(&session, target, typmod, content).error() {
+                Some(e) => Err(e.message().to_owned()),
                 None => Ok(()),
             }
         }

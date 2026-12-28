@@ -2,7 +2,8 @@
 //! (`typedpg_analyzer/src/eval/allowed.txt`), generated from the catalog
 //! seed and the PostgreSQL sources `typedpg_pg_query` carries.
 //!
-//! It starts from every built-in immutable function and drops what the
+//! It starts from every built-in immutable function, and the stable ones that
+//! depend on nothing the evaluator isn't given ([`STABLE`]), and drops what the
 //! evaluator couldn't answer for: a type it doesn't carry as text, a C
 //! function that isn't imported, and the few whose result depends on the
 //! machine ([`EXCLUDED`]). What each listed function returns is compared
@@ -16,7 +17,70 @@ use typedpg_analyzer::{INTERNAL_LANGUAGE, PgCatalog, ProKind, ProVolatile};
 
 /// The types whose values the evaluator carries.
 const TYPES: &[&str] = &[
-    "bool", "int2", "int4", "int8", "numeric", "text", "varchar", "bpchar", "char", "date",
+    "bool",
+    "int2",
+    "int4",
+    "int8",
+    "numeric",
+    "text",
+    "varchar",
+    "bpchar",
+    "char",
+    "date",
+    "time",
+    "timetz",
+    "timestamp",
+    "timestamptz",
+    "interval",
+];
+
+/// The stable functions that depend on nothing but the session's `TimeZone`,
+/// which the evaluator takes: an execution may run them, not the planner.
+const STABLE: &[&str] = &[
+    "date_cmp_timestamptz",
+    "date_eq_timestamptz",
+    "date_ge_timestamptz",
+    "date_gt_timestamptz",
+    "date_le_timestamptz",
+    "date_lt_timestamptz",
+    "date_ne_timestamptz",
+    "date_timestamptz",
+    "extract_timestamptz",
+    "in_range_timestamptz_interval",
+    "time_timetz",
+    "timestamp_at_local",
+    "timestamp_cmp_timestamptz",
+    "timestamp_eq_timestamptz",
+    "timestamp_ge_timestamptz",
+    "timestamp_gt_timestamptz",
+    "timestamp_le_timestamptz",
+    "timestamp_lt_timestamptz",
+    "timestamp_ne_timestamptz",
+    "timestamp_timestamptz",
+    "timestamptz_at_local",
+    "timestamptz_cmp_date",
+    "timestamptz_cmp_timestamp",
+    "timestamptz_date",
+    "timestamptz_eq_date",
+    "timestamptz_eq_timestamp",
+    "timestamptz_ge_date",
+    "timestamptz_ge_timestamp",
+    "timestamptz_gt_date",
+    "timestamptz_gt_timestamp",
+    "timestamptz_le_date",
+    "timestamptz_le_timestamp",
+    "timestamptz_lt_date",
+    "timestamptz_lt_timestamp",
+    "timestamptz_mi_interval",
+    "timestamptz_ne_date",
+    "timestamptz_ne_timestamp",
+    "timestamptz_pl_interval",
+    "timestamptz_time",
+    "timestamptz_timestamp",
+    "timestamptz_timetz",
+    "timestamptz_trunc",
+    "timetz_at_local",
+    "timetz_zone",
 ];
 
 /// C functions left out though imported, and why.
@@ -42,9 +106,20 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("unicode_is_normalized", LOCALE),
     ("unicode_normalize_func", LOCALE),
     ("upper", LOCALE),
+    ("interval_hash", HASHINT8),
+    ("interval_hash_extended", HASHINT8),
+    ("time_hash", HASHINT8),
+    ("time_hash_extended", HASHINT8),
+    ("timestamp_hash", HASHINT8),
+    ("timestamp_hash_extended", HASHINT8),
+    ("timestamptz_hash", HASHINT8),
+    ("timestamptz_hash_extended", HASHINT8),
+    ("timetz_hash", HASHINT8),
+    ("timetz_hash_extended", HASHINT8),
     // The server's build decides: NULL without ICU.
     ("icu_unicode_version", "depends on the server's build"),
 ];
+const HASHINT8: &str = "calls hashint8, which isn't imported";
 const LOCALE: &str = "needs the locale provider's tables";
 const SIGN: &str = "only the sign of memcmp's result is defined";
 const NOT_UTF8: &str = "not for UTF8";
@@ -65,6 +140,12 @@ const COLLATION_UNUSED: &[&str] = &[
     "char_bpchar",
     "char_text",
     "extract_date",
+    "extract_interval",
+    "extract_time",
+    "extract_timestamp",
+    "extract_timestamptz",
+    "extract_timetz",
+    "interval_trunc",
     "like_escape",
     "lpad",
     "ltrim",
@@ -91,6 +172,14 @@ const COLLATION_UNUSED: &[&str] = &[
     "textoctetlen",
     "textoverlay",
     "textoverlay_no_len",
+    "timestamp_trunc",
+    "timestamp_zone",
+    "timestamptz_mi_interval_at_zone",
+    "timestamptz_pl_interval_at_zone",
+    "timestamptz_trunc",
+    "timestamptz_trunc_zone",
+    "timestamptz_zone",
+    "timetz_zone",
     "translate",
     "unicode_assigned",
     "unistr",
@@ -143,7 +232,6 @@ pub fn allow_list(catalog: &PgCatalog) -> String {
         };
         if p.prolang != INTERNAL_LANGUAGE
             || p.prokind != ProKind::Function
-            || p.provolatile != ProVolatile::Immutable
             || p.proretset
             || missing.contains(prosrc)
             || excluded.contains(prosrc)
@@ -151,6 +239,11 @@ pub fn allow_list(catalog: &PgCatalog) -> String {
         {
             continue;
         }
+        let volatility = match p.provolatile {
+            ProVolatile::Immutable => "immutable",
+            ProVolatile::Stable if STABLE.contains(&prosrc) => "stable",
+            _ => continue,
+        };
         let args: Option<Vec<&str>> = p.proargtypes.iter().map(|t| type_name(*t)).collect();
         let (Some(args), Some(ret)) = (args, type_name(p.prorettype)) else {
             continue;
@@ -166,7 +259,7 @@ pub fn allow_list(catalog: &PgCatalog) -> String {
         lines.insert(
             p.oid.get(),
             format!(
-                "{} {prosrc}({}) {ret} {collation}",
+                "{} {prosrc}({}) {ret} {collation} {volatility}",
                 p.oid.get(),
                 args.join(",")
             ),
@@ -175,7 +268,8 @@ pub fn allow_list(catalog: &PgCatalog) -> String {
 
     let mut out = String::from(
         "# The functions the evaluator may run: pg_proc.oid, prosrc(arguments), result,\n\
-         # and the collations it may run under (any, a deterministic one, or C only).\n\
+         # the collations it may run under (any, a deterministic one, or C only), and\n\
+         # its volatility.\n\
          # Generated by `cargo run -p typedpg_seed -- allowed`. Do not edit.\n",
     );
     for line in lines.values() {

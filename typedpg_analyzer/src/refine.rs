@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 
 use crate::oid::PgTypeOid;
 use crate::pg_catalog::PgCatalog;
+use crate::pg_catalog::oid::INTERVAL;
 use crate::refine_bounds::{OrdKind, OrdRange};
 
 /// What every non-NULL value of an expression is.
@@ -359,10 +360,10 @@ impl Refinement {
         // values rather than a word.
         let extreme_interval = from == oid::UNKNOWN
             && to == INTERVAL
-            && self.values.as_ref().is_some_and(|vs| {
-                vs.iter()
-                    .any(|v| crate::datetime_input::interval_may_be_infinite(v))
-            });
+            && self
+                .values
+                .as_ref()
+                .is_some_and(|vs| vs.iter().any(|v| may_be_infinite_interval(v)));
         let finite = self.finite
             && !extreme_interval
             && (from == to || pseudo || from == oid::UNKNOWN || (datetime(from) && datetime(to)));
@@ -545,8 +546,47 @@ pub(crate) fn capped(values: Option<BTreeSet<String>>) -> Option<BTreeSet<String
     values.filter(|vs| vs.len() <= MAX_VALUES)
 }
 
-/// PG's `interval` type.
-const INTERVAL: PgTypeOid = PgTypeOid::from_raw(1186);
+/// Whether `text`, read by `interval_in` under any type modifier, may be
+/// `±infinity`: spelled so, or with the extreme field values it is stored as
+/// (`2147483647 months 2147483647 days …`). A type modifier's field
+/// restriction changes how the literal decodes, so every one is tried.
+fn may_be_infinite_interval(text: &str) -> bool {
+    // INTERVAL_MASK of the fields (datetime.h's MONTH, YEAR, …).
+    const MONTH: i32 = 1 << 1;
+    const YEAR: i32 = 1 << 2;
+    const DAY: i32 = 1 << 3;
+    const HOUR: i32 = 1 << 10;
+    const MINUTE: i32 = 1 << 11;
+    const SECOND: i32 = 1 << 12;
+    const FULL_RANGE: i32 = 0x7FFF;
+    const FULL_PRECISION: i32 = 0xFFFF;
+    [
+        FULL_RANGE,
+        YEAR,
+        MONTH,
+        DAY,
+        HOUR,
+        MINUTE,
+        SECOND,
+        YEAR | MONTH,
+        DAY | HOUR,
+        DAY | HOUR | MINUTE,
+        DAY | HOUR | MINUTE | SECOND,
+        HOUR | MINUTE,
+        HOUR | MINUTE | SECOND,
+        MINUTE | SECOND,
+    ]
+    .into_iter()
+    .any(|range| {
+        let typmod = Some(range << 16 | FULL_PRECISION);
+        let session = crate::eval::Session::UNKNOWN;
+        match crate::eval::input(&session, INTERVAL, typmod, text) {
+            crate::eval::Outcome::Error(_) => false,
+            crate::eval::Outcome::Value(_, v) => v.ends_with("infinity"),
+            _ => true,
+        }
+    })
+}
 
 /// Whether a value of `t` is never an infinity: refined so, or of a type
 /// that has none (only the date / time ones, the floats and `numeric` do —

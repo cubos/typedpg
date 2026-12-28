@@ -2178,7 +2178,7 @@ fn value_gated_non_null(
                 )
             );
             let source_finite = matches!(first_type, Some(t)
-                if t == oid::TIMESTAMP || t == oid::TIMESTAMPTZ || t == INTERVAL)
+                if t == oid::TIMESTAMP || t == oid::TIMESTAMPTZ || t == oid::INTERVAL)
                 && args
                     .exprs
                     .first()
@@ -2221,9 +2221,6 @@ fn value_gated_non_null(
         _ => false,
     }
 }
-
-/// PG's `interval` type.
-const INTERVAL: PgTypeOid = PgTypeOid::from_raw(1186);
 
 /// `ARRAY[e1, …, en]` (n ≥ 1, possibly cast to an array type) over
 /// scalar elements: a one-dimensional array of n elements. The elements

@@ -165,6 +165,9 @@ say "generating built-in catalog tables"
 python3 -I "$here/gen_catalog.py" "$src/src/include/catalog/postgres.bki" \
 	>"$out/typedpg/builtin_catalog.c"
 
+say "generating time zone names"
+python3 -I "$here/gen_timezones.py" "$src/src/timezone" >"$out/typedpg/timezone_data.c"
+
 say "generating stubs"
 sh "$here/gen_stubs.sh" >/dev/null
 

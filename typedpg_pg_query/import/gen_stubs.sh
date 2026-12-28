@@ -34,7 +34,7 @@ rm -f "$out/stubs_functions.c" "$out/stubs_variables.c"
 	while IFS= read -r f; do
 		[ -n "$f" ] && printf '%s\n' "$pg/$f"
 	done <"$here/FILES"
-	find "$crate/csrc" -type f -name '*.c' ! -path '*/mmgr/*' | sort
+	find "$crate/csrc" -type f -name '*.c' ! -path '*/wrapped/*' | sort
 	find "$out" -type f -name '*.c' | sort
 } >"$work/sources"
 

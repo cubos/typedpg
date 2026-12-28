@@ -44,7 +44,6 @@ void GetConfigOptionFlags(void) { typedpg_unavailable("GetConfigOptionFlags"); }
 void GetCurrentStatementStartTimestamp(void) { typedpg_unavailable("GetCurrentStatementStartTimestamp"); }
 void GetCurrentSubTransactionId(void) { typedpg_unavailable("GetCurrentSubTransactionId"); }
 void GetCurrentTransactionNestLevel(void) { typedpg_unavailable("GetCurrentTransactionNestLevel"); }
-void GetCurrentTransactionStartTimestamp(void) { typedpg_unavailable("GetCurrentTransactionStartTimestamp"); }
 void GetDefaultOpClass(void) { typedpg_unavailable("GetDefaultOpClass"); }
 void GetIndexAmRoutine(void) { typedpg_unavailable("GetIndexAmRoutine"); }
 void GetIndexAmRoutineByAmId(void) { typedpg_unavailable("GetIndexAmRoutineByAmId"); }
@@ -764,7 +763,6 @@ void gtsvector_union(void) { typedpg_unavailable("gtsvector_union"); }
 void gtsvectorin(void) { typedpg_unavailable("gtsvectorin"); }
 void gtsvectorout(void) { typedpg_unavailable("gtsvectorout"); }
 void guc_free(void) { typedpg_unavailable("guc_free"); }
-void guc_malloc(void) { typedpg_unavailable("guc_malloc"); }
 void guc_strdup(void) { typedpg_unavailable("guc_strdup"); }
 void has_any_column_privilege_id(void) { typedpg_unavailable("has_any_column_privilege_id"); }
 void has_any_column_privilege_id_id(void) { typedpg_unavailable("has_any_column_privilege_id_id"); }

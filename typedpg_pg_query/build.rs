@@ -62,13 +62,21 @@ fn main() {
     configure(&mut quiet, &target);
     let pl_comp_objects = quiet.compile_intermediates();
 
-    // aset.c is compiled through csrc/mmgr/aset.c, which includes it with its
-    // malloc() charged to the evaluation in progress (csrc/pg/eval.c).
-    let aset = postgres.join("src/backend/utils/mmgr/aset.c");
-    let before = pg_sources.len();
-    pg_sources.retain(|source| source != &aset);
-    assert_eq!(before - 1, pg_sources.len(), "import/FILES names aset.c");
-    pg_sources.push(PathBuf::from("csrc/mmgr/aset.c"));
+    // Compiled through a file of csrc/ that includes them: aset.c with its
+    // malloc() charged to the evaluation in progress (csrc/pg/eval.c),
+    // localtime.c with its functions guarded against a time zone nothing is
+    // known of.
+    for (imported, wrapper) in [
+        ("src/backend/utils/mmgr/aset.c", "csrc/wrapped/aset.c"),
+        ("src/timezone/localtime.c", "csrc/wrapped/localtime.c"),
+    ] {
+        let path = postgres.join(imported);
+        let source = pg_sources
+            .iter_mut()
+            .find(|source| **source == path)
+            .unwrap_or_else(|| panic!("import/FILES names {imported}"));
+        *source = PathBuf::from(wrapper);
+    }
 
     let mut build = cc::Build::new();
     build
@@ -77,6 +85,7 @@ fn main() {
         .include(&include)
         .include(&parser)
         .include(&plpgsql)
+        .include("csrc")
         .warnings(false);
     configure(&mut build, &target);
     build.compile("typedpg_postgres");

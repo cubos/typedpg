@@ -36,6 +36,9 @@ fn evaluated(db: &PgCatalog, sql: &str) -> String {
 fn check_on_server(constants: &[(&str, &str)]) {
     let url = std::env::var("POSTGRES_URL").expect("POSTGRES_URL (scripts/run-pg-sanity.sh)");
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .batch_execute("SET IntervalStyle = iso_8601; SET TimeZone = 'UTC'")
+        .unwrap();
     for (sql, expected) in constants {
         let on_server =
             match client.query_one(&format!("SELECT format('%s', {sql}), ({sql}) IS NULL"), &[]) {
@@ -128,7 +131,36 @@ fn constants_give_what_postgresql_gives() {
         ("2 = ANY (ARRAY[1, 2])", "t"),
         ("'yes'::bool", "t"),
         ("1::bool", "t"),
-        // Dates, in ISO form.
+        // Dates and times, in the form every setting reads the same.
+        ("'01/02/2024'::date", "2024-01-02"),
+        (
+            "'2024-01-31'::date + interval '1 month'",
+            "2024-02-29 00:00:00",
+        ),
+        (
+            "'2024-03-10 12:00'::timestamp - '2024-03-01'::timestamp",
+            "P9DT12H",
+        ),
+        ("interval '1 day ago' < interval '0'", "t"),
+        ("- interval '1 day ago'", "P1D"),
+        (
+            "'2024-01-02 10:00+02'::timestamptz AT TIME ZONE 'UTC'",
+            "2024-01-02 08:00:00",
+        ),
+        (
+            "date_trunc('month', '2024-02-29 10:00'::timestamp)",
+            "2024-02-01 00:00:00",
+        ),
+        (
+            "extract(epoch FROM interval '1 day 1 second')",
+            "86401.000000",
+        ),
+        ("'10:00'::time + interval '15 hours'", "01:00:00"),
+        ("'1:30 pm'::time(0)", "13:30:00"),
+        (
+            "GREATEST('2024-01-02'::timestamp, '2023-01-02')",
+            "2024-01-02 00:00:00",
+        ),
         ("'2024-02-28'::date + 2", "2024-03-01"),
         ("'2024-03-01'::date - '2024-02-01'::date", "29"),
         ("make_date(2024, 2, 29)", "2024-02-29"),
@@ -170,6 +202,14 @@ fn constants_give_what_postgresql_gives() {
             "make_date(2024, 2, 30)",
             "22008: date field value out of range: 2024-02-30",
         ),
+        (
+            "interval '178956970 years' + interval '1 year'",
+            "22008: interval out of range",
+        ),
+        (
+            "'294276-12-31'::timestamp + interval '1 year'",
+            "22008: timestamp out of range",
+        ),
         ("chr(0)", "54000: null character not permitted"),
         (
             "substr('abc', 1, -1)",
@@ -194,10 +234,12 @@ fn what_is_not_certain_is_unknown() {
         "upper('i')",
         "upper('i' COLLATE \"C\")",
         "'b' COLLATE \"en_US\" > 'B' COLLATE \"en_US\"",
-        // DateStyle.
-        "'01/02/2024'::date",
-        "'2024-1-2'::date",
+        // Stable: an execution's to run, under its DateStyle.
         "'2024-01-02'::date::text",
+        "'2024-01-02 10:00+00'::timestamptz::date",
+        // The time zone database.
+        "'2024-01-02 10:00 America/Sao_Paulo'::timestamptz",
+        "'2024-01-02 10:00+00'::timestamptz AT TIME ZONE 'Europe/Paris'",
         // The clock, the session.
         "now() IS NULL",
         "CURRENT_DATE = CURRENT_DATE",
@@ -360,4 +402,73 @@ fn columns_parameters_and_variables_take_what_is_known_of_them() {
     ] {
         assert_eq!(evaluate(scope, sql, known), expected, "{sql} {known:?}");
     }
+}
+
+/// What an execution gives depends on the session's settings: the ones the
+/// migrations declare, else PostgreSQL's defaults.
+#[test]
+fn dates_and_times_follow_the_settings_the_migrations_declare() {
+    let run = |db: &PgCatalog, sql: &str| {
+        let session = Session::of(db);
+        shown(executed(&expression(sql), oid::TEXT, None, db, session))
+    };
+    let check = |settings: &str, expected: &[(&str, &str)]| {
+        let mut db = PgCatalog::new().unwrap();
+        // They would stay in the server's own database, for every test.
+        db.skip_pg_sanity();
+        db.apply_sql(settings).unwrap();
+        for (sql, value) in expected {
+            assert_eq!(run(&db, sql), *value, "{sql} after {settings}");
+        }
+    };
+    const NOON: &str = "'2024-02-03 12:00+00'::timestamptz::text";
+    const LOCAL: &str = "'2024-02-03 12:00'::timestamptz = '2024-02-03 15:00+00'";
+    check(
+        "",
+        &[
+            ("'2/3/2024'::date::text", "2024-02-03"),
+            ("interval '1 day ago'::text", "-1 days"),
+            (NOON, "2024-02-03 12:00:00+00"),
+            (LOCAL, "false"),
+            (
+                "'2024-02-30'::text::date::text",
+                "22008: date/time field value out of range: \"2024-02-30\"",
+            ),
+        ],
+    );
+    check(
+        "ALTER DATABASE postgres SET datestyle = 'SQL, DMY';
+         ALTER DATABASE postgres SET intervalstyle = 'sql_standard';
+         ALTER DATABASE postgres SET timezone = 'Etc/GMT+3';",
+        &[
+            ("'2/3/2024'::date::text", "02/03/2024"),
+            ("'2/3/2024'::date = '2024-03-02'", "true"),
+            ("interval '1 day ago'::text", "-1 0:00:00"),
+            (NOON, "03/02/2024 09:00:00 -03"),
+            (LOCAL, "true"),
+        ],
+    );
+    // The migrations' own session isn't the application's.
+    check(
+        "SET datestyle = 'SQL, DMY'; SET TIME ZONE -3;",
+        &[(NOON, "2024-02-03 12:00:00+00"), (LOCAL, "false")],
+    );
+    // An offset that changed over time.
+    check(
+        "ALTER DATABASE postgres SET timezone = 'America/Sao_Paulo';",
+        &[
+            (NOON, "unknown"),
+            (LOCAL, "unknown"),
+            ("'2/3/2024'::date::text", "2024-02-03"),
+        ],
+    );
+    // The application may connect as this role.
+    check(
+        "CREATE ROLE reporting;
+         ALTER ROLE reporting SET datestyle = 'ISO, DMY';",
+        &[
+            ("'2/3/2024'::date::text", "unknown"),
+            ("('2024-02-03'::date = '2024-2-3')::text", "true"),
+        ],
+    );
 }

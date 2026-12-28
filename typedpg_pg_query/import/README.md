@@ -11,10 +11,12 @@ The crate's `build.rs` compiles `import/FILES`, `postgres/typedpg/*.c`,
 `pl_comp.c` is compiled with `plpgsql_dumptree` renamed to
 `typedpg_plpgsql_dumptree` (`csrc/pg/plpgsql_dump.c`, a no-op), so a
 PL/pgSQL body's `#option dump` prints nothing to the analyzer's stdout; the
-imported source stays unmodified. And `src/backend/utils/mmgr/aset.c` is
-compiled through [`csrc/mmgr/aset.c`](../csrc/mmgr/aset.c), which includes it
-with `malloc` and `realloc` renamed to the evaluator's metered ones
-(`csrc/pg/eval.c`). Nothing comes from libpg_query any more, and
+imported source stays unmodified. Two more are compiled through a file of
+[`csrc/wrapped/`](../csrc/wrapped) that includes them:
+`src/backend/utils/mmgr/aset.c` with `malloc` and `realloc` renamed to the
+evaluator's metered ones (`csrc/pg/eval.c`), and `src/timezone/localtime.c`
+with its functions guarded against the zones `csrc/pg/timezone.c` knows by name
+only. Nothing comes from libpg_query any more, and
 the repository no longer carries it as a submodule.
 
 ## Prerequisites
@@ -67,10 +69,13 @@ The script:
 6. writes `postgres/typedpg/builtin_catalog.c` from the release's
    `postgres.bki` — the `pg_type`, `pg_namespace` and built-in `pg_collation`
    rows ([`gen_catalog.py`](gen_catalog.py));
-7. writes `postgres/typedpg/stubs_functions.c` and `stubs_variables.c` for the
+7. writes `postgres/typedpg/timezone_data.c` — the names of the time zones,
+   the abbreviations they have used and the default `timezone_abbreviations` —
+   from the release's `src/timezone` ([`gen_timezones.py`](gen_timezones.py));
+8. writes `postgres/typedpg/stubs_functions.c` and `stubs_variables.c` for the
    symbols the compiled code references but the crate does not define
    ([`gen_stubs.sh`](gen_stubs.sh));
-8. writes `postgres/typedpg/bindings.rs`, the bindgen bindings of the node
+9. writes `postgres/typedpg/bindings.rs`, the bindgen bindings of the node
    structs, `List`/`ListCell`/`Bitmapset`, `NodeTag`, the enums the node fields
    use and the value nodes. Only those types are allowlisted; bindgen pulls in
    what they reference. The output uses `::core::ffi` types, `consts`-style
@@ -82,7 +87,7 @@ The script:
    and keeps the runtime-only ones opaque (`plpgsql.h` declares the executor's
    node structs, which the first run's node tag list would otherwise pull in
    by the hundred);
-9. fails if any build-machine path (`/tmp/...`, `/home/...`, `/nix/store/...`)
+10. fails if any build-machine path (`/tmp/...`, `/home/...`, `/nix/store/...`)
    leaked into the tree.
 
 Running it twice produces identical trees; this is safe to diff:

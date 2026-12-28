@@ -21,6 +21,8 @@ use typedpg_pg_query::ast::{
     VariableSetStmt,
 };
 
+use typedpg_pg_query::eval::{DateOrder, DateStyle, IntervalStyle};
+
 use super::DdlError;
 use super::reloptions::parse_bool;
 use crate::error::AnalyzeError;
@@ -598,9 +600,9 @@ pub(crate) fn variable_set(interp: &mut PgCatalog, stmt: &VariableSetStmt) -> Re
         interp.check_function_bodies = BoolGuc::new(true);
         interp.allow_system_table_mods = BoolGuc::new(false);
         interp.timezone_utc = BoolGuc::new(true);
-        interp.timezone = Guc::new(crate::tz::TzSetting::Default);
-        interp.datestyle = Guc::new(DEFAULT_DATESTYLE);
-        interp.intervalstyle = Guc::new(IntervalStyle::Postgres);
+        interp.timezone.reset();
+        interp.datestyle.reset();
+        interp.intervalstyle.reset();
         interp.custom_settings = CustomSettings::default();
         return Ok(());
     }
@@ -649,53 +651,19 @@ pub(crate) fn variable_set(interp: &mut PgCatalog, stmt: &VariableSetStmt) -> Re
         }
         return Ok(());
     }
-    // `SET TIME ZONE ...` sets `timezone`; LOCAL / DEFAULT resets it.
     if stmt.name.eq_ignore_ascii_case("timezone") {
-        match kind {
-            VariableSetKind::VarSetValue => {
-                if let [arg] = stmt.args.as_slice() {
-                    interp
-                        .timezone_utc
-                        .set(Some(timezone_arg_is_utc(arg.as_ref())), stmt.is_local);
-                    interp
-                        .timezone
-                        .set(Some(timezone_setting(arg.as_ref())), stmt.is_local);
-                } else {
-                    interp
-                        .timezone
-                        .set(Some(crate::tz::TzSetting::Unknown), stmt.is_local);
-                }
-            }
-            VariableSetKind::VarSetDefault | VariableSetKind::VarReset => {
-                interp.timezone_utc.set(None, stmt.is_local);
-                interp.timezone.set(None, stmt.is_local);
-            }
-            _ => {}
+        let utc = match (kind, stmt.args.as_slice()) {
+            (VariableSetKind::VarSetValue, [arg]) => Some(timezone_arg_is_utc(arg.as_ref())),
+            (VariableSetKind::VarSetValue, _) => Some(false),
+            _ => None,
+        };
+        if kind != VariableSetKind::VarSetCurrent {
+            interp.timezone_utc.set(utc, stmt.is_local);
         }
-        return Ok(());
     }
-    if stmt.name.eq_ignore_ascii_case("datestyle")
-        || stmt.name.eq_ignore_ascii_case("intervalstyle")
-    {
-        match kind {
-            VariableSetKind::VarSetValue => {
-                let value: Option<Vec<String>> = stmt
-                    .args
-                    .iter()
-                    .map(|a| const_arg_string(a.as_ref()))
-                    .collect();
-                // A value not known here: printed styles are not known either.
-                let value = value.map(|v| v.join(","));
-                set_output_style(interp, &stmt.name, value.as_deref(), stmt.is_local);
-            }
-            VariableSetKind::VarSetDefault | VariableSetKind::VarReset => {
-                if stmt.name.eq_ignore_ascii_case("datestyle") {
-                    interp.datestyle.set(None, stmt.is_local);
-                } else {
-                    interp.intervalstyle.set(None, stmt.is_local);
-                }
-            }
-            _ => {}
+    if let Some(setting) = TimeSetting::of(interp, stmt) {
+        if kind != VariableSetKind::VarSetCurrent {
+            setting.set(interp, stmt.is_local);
         }
         return Ok(());
     }
@@ -735,8 +703,8 @@ pub(crate) fn variable_set(interp: &mut PgCatalog, stmt: &VariableSetStmt) -> Re
 /// `ALTER DATABASE name SET / RESET ...`: a setting for the database's new
 /// sessions (pg_db_role_setting). The analyzer can't tell which database
 /// the application connects to, so any name is taken as the migrations'
-/// own — the one the application uses. `search_path` and `row_security`
-/// matter.
+/// own — the one the application uses. `search_path`, `row_security` and the
+/// settings dates and times depend on matter.
 pub(crate) fn alter_database_set(
     interp: &mut PgCatalog,
     stmt: &typedpg_pg_query::ast::AlterDatabaseSetStmt,
@@ -750,6 +718,7 @@ pub(crate) fn alter_database_set(
     if kind == VariableSetKind::VarResetAll {
         interp.search_path_guc.database = None;
         interp.database_row_security = None;
+        set_new_sessions(interp, Sessions::Database, set);
         interp.refresh_search_path();
         return Ok(());
     }
@@ -764,6 +733,7 @@ pub(crate) fn alter_database_set(
     {
         super::guc::check_value(interp, &setting, &value)?;
     }
+    set_new_sessions(interp, Sessions::Database, set);
     if is_row_security {
         interp.database_row_security = match kind {
             VariableSetKind::VarSetValue => match set.args.as_slice() {
@@ -935,19 +905,12 @@ fn constant_calls(
             interp
                 .timezone_utc
                 .set(Some(timezone_is_utc(&value)), is_local);
-            let setting = if value
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("interval"))
-            {
-                crate::tz::TzSetting::Unknown
-            } else {
-                crate::tz::TzSetting::Text(value)
-            };
-            interp.timezone.set(Some(setting), is_local);
+            interp.timezone.set(Some(TimeZone::Set(value)), is_local);
         }
         for name in ["DateStyle", "IntervalStyle"] {
             if let Some((value, is_local)) = constant_named_set_config(fc, name) {
-                set_output_style(interp, name, Some(&value), is_local);
+                TimeSetting::styled(name, Some(Some(&value)), interp.datestyle.get())
+                    .set(interp, is_local);
             }
         }
         for name in ["check_function_bodies", "allow_system_table_mods"] {
@@ -1149,23 +1112,100 @@ fn constant_identity_set_config(fc: &FuncCall) -> Option<(String, String, bool)>
     Some((setting.sval, value.sval, is_local))
 }
 
-/// `SET DateStyle` / `SET IntervalStyle` to `value` (`None`: not known).
-fn set_output_style(interp: &mut PgCatalog, name: &str, value: Option<&str>, is_local: bool) {
-    if name.eq_ignore_ascii_case("datestyle") {
-        let style = match value {
-            Some(v) => parse_datestyle(v, interp.datestyle.get()),
-            None => (DateStyle::Unknown, interp.datestyle.get().1),
-        };
-        interp.datestyle.set(Some(style), is_local);
-    } else {
-        let style = match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("postgres") => IntervalStyle::Postgres,
-            Some("postgres_verbose") => IntervalStyle::PostgresVerbose,
-            Some("sql_standard") => IntervalStyle::SqlStandard,
-            Some("iso_8601") => IntervalStyle::Iso8601,
-            _ => IntervalStyle::Unknown,
-        };
-        interp.intervalstyle.set(Some(style), is_local);
+/// What a statement sets one of the settings dates and times are read,
+/// printed and computed under to: `None` back to what it is without it.
+pub(crate) enum TimeSetting {
+    TimeZone(Option<TimeZone>),
+    DateStyle(Option<Option<(DateStyle, DateOrder)>>),
+    IntervalStyle(Option<Option<IntervalStyle>>),
+}
+
+impl TimeSetting {
+    /// What `stmt` (a `SET`, or the one of an `ALTER DATABASE` or `ALTER
+    /// ROLE`) sets of them; `FROM CURRENT` sets the session's value.
+    fn of(interp: &PgCatalog, stmt: &VariableSetStmt) -> Option<TimeSetting> {
+        let name = stmt.name.as_str();
+        let current = stmt.kind == VariableSetKind::VarSetCurrent;
+        let value = stmt.kind == VariableSetKind::VarSetValue;
+        if name.eq_ignore_ascii_case("timezone") {
+            return Some(TimeSetting::TimeZone(if current {
+                Some(interp.timezone.get())
+            } else {
+                value.then(|| match stmt.args.as_slice() {
+                    [arg] => TimeZone::of(interp, arg.as_ref()),
+                    _ => TimeZone::Unknown,
+                })
+            }));
+        }
+        if !name.eq_ignore_ascii_case("datestyle") && !name.eq_ignore_ascii_case("intervalstyle") {
+            return None;
+        }
+        if current {
+            return Some(if name.eq_ignore_ascii_case("datestyle") {
+                TimeSetting::DateStyle(Some(interp.datestyle.get()))
+            } else {
+                TimeSetting::IntervalStyle(Some(interp.intervalstyle.get()))
+            });
+        }
+        let text: Option<Vec<String>> = stmt
+            .args
+            .iter()
+            .map(|a| const_arg_string(a.as_ref()))
+            .collect();
+        let text = text.map(|v| v.join(","));
+        Some(TimeSetting::styled(
+            name,
+            value.then_some(text.as_deref()),
+            interp.datestyle.get(),
+        ))
+    }
+
+    /// `DateStyle` or `IntervalStyle` (`name`) set to `value`, `Some(None)`
+    /// one not known here, over the DateStyle `current`.
+    fn styled(
+        name: &str,
+        value: Option<Option<&str>>,
+        current: Option<(DateStyle, DateOrder)>,
+    ) -> TimeSetting {
+        if name.eq_ignore_ascii_case("datestyle") {
+            TimeSetting::DateStyle(value.map(|v| parse_datestyle(v?, current)))
+        } else {
+            TimeSetting::IntervalStyle(value.map(
+                |v| match v?.trim().to_ascii_lowercase().as_str() {
+                    "postgres" => Some(IntervalStyle::Postgres),
+                    "postgres_verbose" => Some(IntervalStyle::PostgresVerbose),
+                    "sql_standard" => Some(IntervalStyle::SqlStandard),
+                    "iso_8601" => Some(IntervalStyle::Iso8601),
+                    _ => None,
+                },
+            ))
+        }
+    }
+
+    /// `SET [LOCAL]`.
+    fn set(self, interp: &mut PgCatalog, is_local: bool) {
+        match self {
+            TimeSetting::TimeZone(v) => interp.timezone.set(v, is_local),
+            TimeSetting::DateStyle(v) => interp.datestyle.set(v, is_local),
+            TimeSetting::IntervalStyle(v) => interp.intervalstyle.set(v, is_local),
+        }
+    }
+}
+
+/// `ALTER DATABASE` / `ALTER ROLE ... SET` or `RESET` (`stmt`) of the settings
+/// dates and times depend on: what the new sessions of `whose` start with.
+pub(crate) fn set_new_sessions(interp: &mut PgCatalog, whose: Sessions, stmt: &VariableSetStmt) {
+    if stmt.kind == VariableSetKind::VarResetAll {
+        interp.timezone.set_new_sessions(whose, None);
+        interp.datestyle.set_new_sessions(whose, None);
+        interp.intervalstyle.set_new_sessions(whose, None);
+        return;
+    }
+    match TimeSetting::of(interp, stmt) {
+        Some(TimeSetting::TimeZone(v)) => interp.timezone.set_new_sessions(whose, v),
+        Some(TimeSetting::DateStyle(v)) => interp.datestyle.set_new_sessions(whose, v),
+        Some(TimeSetting::IntervalStyle(v)) => interp.intervalstyle.set_new_sessions(whose, v),
+        None => {}
     }
 }
 
@@ -1174,96 +1214,120 @@ fn set_output_style(interp: &mut PgCatalog, name: &str, value: Option<&str>, is_
 /// unless an order is named).
 fn parse_datestyle(
     value: &str,
-    current: (DateStyle, crate::datetime_input::DateOrder),
-) -> (DateStyle, crate::datetime_input::DateOrder) {
-    use crate::datetime_input::DateOrder;
-    let (mut style, mut order) = current;
-    let (mut have_style, mut have_order) = (false, false);
+    current: Option<(DateStyle, DateOrder)>,
+) -> Option<(DateStyle, DateOrder)> {
+    let (mut style, mut order) = (None, None);
     for token in split_identifier_string(value) {
         let t = token.to_ascii_lowercase();
         if t == "iso" {
-            style = DateStyle::Iso;
-            have_style = true;
+            style = Some(DateStyle::Iso);
         } else if t == "sql" {
-            style = DateStyle::Sql;
-            have_style = true;
+            style = Some(DateStyle::Sql);
         } else if t.starts_with("postgres") {
-            style = DateStyle::Postgres;
-            have_style = true;
+            style = Some(DateStyle::Postgres);
         } else if t == "german" {
-            style = DateStyle::German;
-            have_style = true;
-            if !have_order {
-                order = DateOrder::Dmy;
-            }
+            style = Some(DateStyle::German);
+            order = order.or(Some(DateOrder::Dmy));
         } else if t == "ymd" {
-            order = DateOrder::Ymd;
-            have_order = true;
+            order = Some(DateOrder::Ymd);
         } else if t == "dmy" || t.starts_with("euro") {
-            order = DateOrder::Dmy;
-            have_order = true;
+            order = Some(DateOrder::Dmy);
         } else if t == "mdy" || t == "us" || t.starts_with("noneuro") {
-            order = DateOrder::Mdy;
-            have_order = true;
+            order = Some(DateOrder::Mdy);
         } else if t == "default" {
-            if !have_style {
-                style = DEFAULT_DATESTYLE.0;
-            }
-            if !have_order {
-                order = DEFAULT_DATESTYLE.1;
-            }
+            style = style.or(Some(DEFAULT_DATESTYLE.0));
+            order = order.or(Some(DEFAULT_DATESTYLE.1));
         }
     }
-    (style, order)
-}
-
-/// How `DateStyle` prints dates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DateStyle {
-    Iso,
-    Sql,
-    Postgres,
-    German,
-    /// Set to a value not known here.
-    Unknown,
+    Some((
+        style.or(current.map(|c| c.0))?,
+        order.or(current.map(|c| c.1))?,
+    ))
 }
 
 /// The server's `DateStyle`, `ISO, MDY`.
-pub(crate) const DEFAULT_DATESTYLE: (DateStyle, crate::datetime_input::DateOrder) =
-    (DateStyle::Iso, crate::datetime_input::DateOrder::Mdy);
+pub(crate) const DEFAULT_DATESTYLE: (DateStyle, DateOrder) = (DateStyle::Iso, DateOrder::Mdy);
 
-/// `IntervalStyle`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IntervalStyle {
-    Postgres,
-    PostgresVerbose,
-    SqlStandard,
-    Iso8601,
-    /// Set to a value not known here.
+/// `TimeZone`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TimeZone {
+    /// The server's: taken as UTC (see [`PgCatalog::timezone_utc`]).
+    Default,
+    /// As `SET` was given it: a zone's name or POSIX specification, a number
+    /// of hours, or `INTERVAL '…'`.
+    Set(String),
+    /// Not known here.
     Unknown,
 }
 
+impl TimeZone {
+    /// What a `SET TIME ZONE` argument sets.
+    fn of(interp: &PgCatalog, arg: Option<&ast::Node>) -> TimeZone {
+        let text = match arg {
+            // `INTERVAL '…' [HOUR TO MINUTE]`, kept as its value
+            // (flatten_set_variable_args).
+            Some(ast::Node::TypeCast(tc)) => const_arg_string(tc.arg.as_ref()).and_then(|v| {
+                let (t, typmod) = crate::nonnull::cast_target_typmod(tc, interp)?;
+                let session = crate::eval::Session::of(interp);
+                let (_, value) = crate::eval::input(&session, t, typmod, &v).value()?;
+                Some(format!("INTERVAL '{value}'"))
+            }),
+            _ => const_arg_string(arg),
+        };
+        text.map_or(TimeZone::Unknown, TimeZone::Set)
+    }
+}
+
+/// Whose new sessions a setting is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Sessions {
+    /// `ALTER DATABASE ... SET`.
+    Database,
+    /// `ALTER ROLE ALL SET`.
+    AllRoles,
+    /// `ALTER ROLE r SET`.
+    Role(super::roles::RoleId),
+}
+
 /// A setting the session tracks: its boot / RESET value, the session's,
-/// and a `SET LOCAL` one until the transaction ends.
+/// a `SET LOCAL` one until the transaction ends, and what `ALTER DATABASE`
+/// and `ALTER ROLE` make other sessions start with.
 #[derive(Clone, Debug)]
 pub(crate) struct Guc<T> {
     default: T,
     session: T,
     pub(crate) local: Option<T>,
+    database: Option<T>,
+    all_roles: Option<T>,
+    roles: std::collections::BTreeMap<super::roles::RoleId, T>,
 }
 
-impl<T: Clone> Guc<T> {
+impl<T: Clone + PartialEq> Guc<T> {
     pub(crate) fn new(default: T) -> Self {
         Self {
             session: default.clone(),
             default,
             local: None,
+            database: None,
+            all_roles: None,
+            roles: std::collections::BTreeMap::new(),
         }
     }
 
-    /// The value in effect.
+    /// The value in effect in the migrations' session.
     pub(crate) fn get(&self) -> T {
         self.local.clone().unwrap_or_else(|| self.session.clone())
+    }
+
+    /// The value an application's session starts with; `None` when a role
+    /// has one of its own, as any may be the application's.
+    pub(crate) fn of_new_session(&self) -> Option<&T> {
+        let value = self
+            .database
+            .as_ref()
+            .or(self.all_roles.as_ref())
+            .unwrap_or(&self.default);
+        self.roles.values().all(|v| v == value).then_some(value)
     }
 
     /// `SET [LOCAL]` (`value`), or `SET ... TO DEFAULT` / `RESET` (`None`).
@@ -1276,26 +1340,28 @@ impl<T: Clone> Guc<T> {
             self.session = value;
         }
     }
-}
 
-/// The TimeZone a `SET TIME ZONE` argument sets.
-fn timezone_setting(arg: Option<&typedpg_pg_query::ast::Node>) -> crate::tz::TzSetting {
-    use crate::tz::TzSetting;
-    match arg {
-        // `INTERVAL '…' [HOUR TO MINUTE]`: its time, in SQL's sign
-        // convention (months and days are refused).
-        Some(ast::Node::TypeCast(tc)) => match const_arg_string(tc.arg.as_ref())
-            .and_then(|v| crate::datetime_input::interval_value(&v, false))
-        {
-            Some(crate::datetime_input::IntervalValue::Finite(0, 0, usec)) => {
-                TzSetting::Interval(usec / 1_000_000)
+    /// `RESET ALL`.
+    fn reset(&mut self) {
+        self.set(None, false);
+    }
+
+    /// Role `role` was dropped.
+    pub(crate) fn forget_role(&mut self, role: super::roles::RoleId) {
+        self.roles.remove(&role);
+    }
+
+    fn set_new_sessions(&mut self, whose: Sessions, value: Option<T>) {
+        match (whose, value) {
+            (Sessions::Database, value) => self.database = value,
+            (Sessions::AllRoles, value) => self.all_roles = value,
+            (Sessions::Role(role), Some(value)) => {
+                self.roles.insert(role, value);
             }
-            _ => TzSetting::Unknown,
-        },
-        _ => match const_arg_string(arg) {
-            Some(v) => TzSetting::Text(v),
-            None => TzSetting::Unknown,
-        },
+            (Sessions::Role(role), None) => {
+                self.roles.remove(&role);
+            }
+        }
     }
 }
 

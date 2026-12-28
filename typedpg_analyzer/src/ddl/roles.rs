@@ -471,10 +471,11 @@ pub(crate) fn resolve_role_spec(
 
 /// `ALTER ROLE { r | ALL } [IN DATABASE d] SET / RESET ...`
 /// (AlterRoleSet): a setting for the role's new sessions. As for `ALTER
-/// DATABASE ... SET`, any database is taken as the application's. Two
+/// DATABASE ... SET`, any database is taken as the application's. These
 /// settings matter: `search_path`, which decides what the role's statements
-/// resolve their unqualified names to, and `row_security`, whose `off` makes
-/// every statement row security affects fail (`check_enable_rls`).
+/// resolve their unqualified names to, `row_security`, whose `off` makes
+/// every statement row security affects fail (`check_enable_rls`), and those
+/// dates and times depend on ([`session::set_new_sessions`]).
 pub fn alter_role_set(
     interp: &mut PgCatalog,
     stmt: &typedpg_pg_query::ast::AlterRoleSetStmt,
@@ -490,7 +491,9 @@ pub fn alter_role_set(
     let kind = set.kind;
     let is_search_path = set.name.eq_ignore_ascii_case("search_path");
     let is_row_security = set.name.eq_ignore_ascii_case("row_security");
+    let whose = role.map_or(session::Sessions::AllRoles, session::Sessions::Role);
     if kind == VariableSetKind::VarResetAll {
+        session::set_new_sessions(interp, whose, set);
         // RESET ALL drops every setting `pg_db_role_setting` keeps.
         match role {
             Some(id) => {
@@ -515,6 +518,7 @@ pub fn alter_role_set(
     {
         super::guc::check_value(interp, &setting, &value)?;
     }
+    session::set_new_sessions(interp, whose, set);
     if is_row_security {
         let value = match kind {
             VariableSetKind::VarSetValue => match set.args.as_slice() {
@@ -1242,6 +1246,9 @@ pub fn drop_role(
             )));
         }
         interp.roles.remove(id);
+        interp.timezone.forget_role(id);
+        interp.datestyle.forget_role(id);
+        interp.intervalstyle.forget_role(id);
         interp.acls.forget_role(id);
     }
     Ok(())

@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use typedpg_pg_query::eval as pg;
+
 use super::collation::Collation;
 use crate::ddl::cooked::{Cooked, constant};
 use crate::oid::{PgProcOid, PgTypeOid};
@@ -22,6 +24,7 @@ enum Collations {
 struct Allowed {
     prosrc: &'static str,
     collations: Collations,
+    volatility: ProVolatile,
 }
 
 static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
@@ -30,7 +33,7 @@ static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
         .filter(|l| !l.starts_with('#'))
         .map(|l| {
             let mut words = l.split(' ');
-            let mut word = || words.next().expect("allowed.txt: four words a line");
+            let mut word = || words.next().expect("allowed.txt: five words a line");
             let oid = word().parse().expect("allowed.txt: an OID first");
             let (prosrc, _) = word().split_once('(').expect("allowed.txt: a signature");
             word();
@@ -40,7 +43,17 @@ static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
                 "C" => Collations::C,
                 other => panic!("allowed.txt: collation {other}"),
             };
-            (oid, Allowed { prosrc, collations })
+            let volatility = match word() {
+                "immutable" => ProVolatile::Immutable,
+                "stable" => ProVolatile::Stable,
+                other => panic!("allowed.txt: volatility {other}"),
+            };
+            let allowed = Allowed {
+                prosrc,
+                collations,
+                volatility,
+            };
+            (oid, allowed)
         })
         .collect()
 });
@@ -48,12 +61,14 @@ static ALLOWED: LazyLock<HashMap<u32, Allowed>> = LazyLock::new(|| {
 /// Whether running `proc` over arguments of the types `args` with the input
 /// collation `collation` gives what a server's does: it is still the
 /// built-in function the list names (a migration may have replaced,
-/// altered or configured it).
+/// altered or configured it). A stable one is only run by an execution
+/// (`executing`).
 pub(super) fn may_run(
     interp: &PgCatalog,
     proc: &PgProc,
     args: impl Iterator<Item = PgTypeOid>,
     collation: Collation,
+    executing: bool,
 ) -> bool {
     let Some(allowed) = ALLOWED.get(&proc.oid.get()) else {
         return false;
@@ -66,7 +81,8 @@ pub(super) fn may_run(
     collation_fits
         && proc.prolang == INTERNAL_LANGUAGE
         && proc.prosrc.as_deref() == Some(allowed.prosrc)
-        && proc.provolatile == ProVolatile::Immutable
+        && proc.provolatile == allowed.volatility
+        && (executing || allowed.volatility == ProVolatile::Immutable)
         && !interp.procs_with_config.contains(&proc.oid)
         && args.eq(proc.proargtypes.iter().copied())
 }
@@ -113,38 +129,30 @@ pub(super) fn inlined(interp: &PgCatalog, proc: &PgProc) -> Option<(PgProcOid, C
     })
 }
 
-/// Whether `text` is a value of type `t` the evaluator may read: the type is
-/// one whose values it carries, and no setting changes how `text` reads.
+/// Whether `text` is a value of type `t` as the evaluator carries it: of a
+/// date or time, the text that reads the same under every setting (another is
+/// a literal nothing could read).
 pub(super) fn readable(t: PgTypeOid, text: &str) -> bool {
-    match t {
-        oid::DATE => is_iso_date(text),
-        _ => immutable_io(t),
-    }
+    carried(t)
+        && (!super::depends_on_settings(t)
+            || pg::input(&pg::Session::default(), t.get(), None, text)
+                == pg::Outcome::Value(text.to_owned()))
 }
 
-/// Whether type `t`'s input and output functions are immutable (the planner
-/// folds a conversion through them) and imported.
-pub(super) fn immutable_io(t: PgTypeOid) -> bool {
-    [
-        oid::BOOL,
-        oid::INT2,
-        oid::INT4,
-        oid::INT8,
-        oid::NUMERIC,
-        oid::TEXT,
-        oid::VARCHAR,
-        oid::BPCHAR,
-        oid::CHAR,
-    ]
-    .contains(&t)
-}
-
-/// `YYYY-MM-DD`: a date whatever the session's DateStyle.
-fn is_iso_date(text: &str) -> bool {
-    let b = text.as_bytes();
-    b.len() == 10
-        && b.iter().enumerate().all(|(i, c)| match i {
-            4 | 7 => *c == b'-',
-            _ => c.is_ascii_digit(),
-        })
+/// Whether the evaluator carries the values of type `t`: its input and output
+/// functions are imported, and depend on nothing it isn't given.
+pub(super) fn carried(t: PgTypeOid) -> bool {
+    super::depends_on_settings(t)
+        || [
+            oid::BOOL,
+            oid::INT2,
+            oid::INT4,
+            oid::INT8,
+            oid::NUMERIC,
+            oid::TEXT,
+            oid::VARCHAR,
+            oid::BPCHAR,
+            oid::CHAR,
+        ]
+        .contains(&t)
 }

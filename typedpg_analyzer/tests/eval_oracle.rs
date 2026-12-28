@@ -14,7 +14,7 @@ use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
 use typedpg_analyzer::PgCatalog;
-use typedpg_pg_query::eval::{self, Outcome};
+use typedpg_pg_query::eval::{self, DateOrder, DateStyle, IntervalStyle, Outcome, Session};
 
 const SEED: u64 = 0x7065_6470;
 
@@ -56,6 +56,51 @@ const EXTRA: &[(&str, &[&str])] = &[
     ("numeric_fac", &["40"]),
     ("chr", &["55296"]),
     ("chr", &["1114112"]),
+    ("extract_time", &["minute", "23:59:59.999999"]),
+    ("extract_timetz", &["timezone_hour", "12:00:00-03:30"]),
+    ("extract_timestamp", &["epoch", "1969-12-31 23:59:59.5"]),
+    ("extract_timestamp", &["week", "2021-01-03 00:00:00"]),
+    ("extract_timestamptz", &["day", "2024-02-29 23:30:00+00"]),
+    (
+        "extract_timestamptz",
+        &["timezone", "2024-02-29 23:30:00+00"],
+    ),
+    ("extract_interval", &["epoch", "P1Y2M3DT4H5M6.7S"]),
+    ("extract_interval", &["month", "infinity"]),
+    ("interval_trunc", &["day", "P1Y2M3DT4H5M6.7S"]),
+    ("timestamp_trunc", &["quarter", "2024-02-29 23:30:00"]),
+    ("timestamptz_trunc", &["day", "2024-02-29 23:30:00+00"]),
+    (
+        "timestamptz_trunc_zone",
+        &["day", "2024-02-29 23:30:00+00", "Etc/GMT-2"],
+    ),
+    ("timestamp_zone", &["-03", "2024-02-29 23:30:00"]),
+    ("timestamp_zone", &["EST", "2024-02-29 23:30:00"]),
+    ("timestamp_zone", &["nowhere", "2024-02-29 23:30:00"]),
+    ("timestamptz_zone", &["UTC", "2024-02-29 23:30:00+00"]),
+    ("timestamptz_zone", &["+05:30", "2024-02-29 23:30:00+00"]),
+    ("timetz_zone", &["EST", "23:30:00+00"]),
+    ("timestamp_izone", &["PT-3H", "2024-02-29 23:30:00"]),
+    ("timestamptz_izone", &["PT-3H", "2024-02-29 23:30:00+00"]),
+    ("timestamptz_izone", &["P1D", "2024-02-29 23:30:00+00"]),
+    ("timetz_izone", &["PT-3H", "23:30:00+00"]),
+    (
+        "timestamptz_pl_interval_at_zone",
+        &["2024-02-29 23:30:00+00", "P1M", "UTC"],
+    ),
+    (
+        "timestamptz_mi_interval_at_zone",
+        &["2024-02-29 23:30:00+00", "P1M", "Etc/GMT+3"],
+    ),
+    ("date_pl_interval", &["2024-01-31", "P1M"]),
+    (
+        "timestamp_bin",
+        &["PT15M", "2024-02-11 15:44:17", "2001-01-01 00:00:00"],
+    ),
+    (
+        "timestamptz_bin",
+        &["PT15M", "2024-02-11 15:44:17+00", "2001-01-01 00:00:00+00"],
+    ),
 ];
 
 /// Edge values of each type.
@@ -118,6 +163,43 @@ fn edges(t: &str) -> &'static [&'static str] {
             "infinity",
             "-infinity",
         ],
+        "time" => &["00:00:00", "12:34:56.789", "23:59:59.999999", "24:00:00"],
+        "timetz" => &[
+            "00:00:00+00",
+            "12:34:56.789-03",
+            "23:59:59.999999+05:30",
+            "24:00:00-15:59:59",
+        ],
+        "timestamp" => &[
+            "2000-01-01 00:00:00",
+            "2024-02-29 23:30:00",
+            "1999-12-31 23:59:59.999999",
+            "4714-11-24 00:00:00 BC",
+            "294276-12-31 23:59:59.999999",
+            "infinity",
+            "-infinity",
+        ],
+        "timestamptz" => &[
+            "2000-01-01 00:00:00+00",
+            "2024-02-29 23:30:00+00",
+            "1999-12-31 23:59:59.999999+00",
+            "4714-11-24 00:00:00+00 BC",
+            "294276-12-31 23:59:59.999999+00",
+            "infinity",
+            "-infinity",
+        ],
+        "interval" => &[
+            "PT0S",
+            "P1D",
+            "P-1D",
+            "P1M",
+            "P1Y2M3DT4H5M6.7S",
+            "P1M-30DT-24H",
+            "PT-0.000001S",
+            "P178956970Y7M",
+            "infinity",
+            "-infinity",
+        ],
         other => panic!("no values of type {other}"),
     }
 }
@@ -154,15 +236,79 @@ fn random(t: &str, rng: &mut StdRng) -> String {
                 .collect()
         }
         "char" => char::from(rng.random_range(0x20..0x7fu8)).to_string(),
-        "date" => format!(
-            "{:04}-{:02}-{:02}",
-            rng.random_range(1..9999),
-            rng.random_range(1..13),
-            rng.random_range(1..29)
+        "date" => random_date(rng),
+        "time" => random_time(rng),
+        "timetz" => format!(
+            "{}{:+03}:{:02}",
+            random_time(rng),
+            rng.random_range(-15..15),
+            rng.random_range(0..60)
+        ),
+        "timestamp" => format!("{} {}", random_date(rng), random_time(rng)),
+        "timestamptz" => format!("{} {}+00", random_date(rng), random_time(rng)),
+        "interval" => format!(
+            "P{}M{}DT{}.{:06}S",
+            rng.random_range(-40..40),
+            rng.random_range(-400..400),
+            rng.random_range(-200_000..200_000),
+            rng.random_range(0..1_000_000)
         ),
         other => panic!("no values of type {other}"),
     }
 }
+
+fn random_date(rng: &mut StdRng) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        rng.random_range(1..9999),
+        rng.random_range(1..13),
+        rng.random_range(1..29)
+    )
+}
+
+fn random_time(rng: &mut StdRng) -> String {
+    format!(
+        "{:02}:{:02}:{:02}.{:06}",
+        rng.random_range(0..24),
+        rng.random_range(0..60),
+        rng.random_range(0..60),
+        rng.random_range(0..1_000_000)
+    )
+}
+
+/// Units and zones, for the functions that take one with a date or time.
+const UNITS: &[&str] = &[
+    "microseconds",
+    "second",
+    "minute",
+    "hour",
+    "day",
+    "week",
+    "month",
+    "quarter",
+    "year",
+    "decade",
+    "century",
+    "millennium",
+    "dow",
+    "isodow",
+    "doy",
+    "isoyear",
+    "julian",
+    "epoch",
+    "timezone",
+    "timezone_m",
+    "UTC",
+    "utc",
+    "EST",
+    "msk",
+    "-3",
+    "Etc/GMT+3",
+    "America/Sao_Paulo",
+    "<+05>-5",
+    "EST5EDT",
+    "nowhere",
+];
 
 /// A listed function.
 struct Function {
@@ -170,6 +316,7 @@ struct Function {
     prosrc: String,
     args: Vec<String>,
     ret: String,
+    stable: bool,
 }
 
 fn listed() -> Vec<Function> {
@@ -178,7 +325,7 @@ fn listed() -> Vec<Function> {
         .filter(|l| !l.starts_with('#'))
         .map(|l| {
             let words: Vec<&str> = l.split(' ').collect();
-            let [oid, signature, ret, _] = words[..] else {
+            let [oid, signature, ret, _, volatility] = words[..] else {
                 panic!("allowed.txt: {l}");
             };
             let (prosrc, args) = signature.trim_end_matches(')').split_once('(').unwrap();
@@ -191,6 +338,7 @@ fn listed() -> Vec<Function> {
                     .map(str::to_owned)
                     .collect(),
                 ret: ret.to_owned(),
+                stable: volatility == "stable",
             }
         })
         .collect()
@@ -212,9 +360,12 @@ fn calls(f: &Function, strict: bool, rng: &mut StdRng) -> Vec<Args> {
             calls.extend((0..CALLS / 4).map(|_| vec![Some(random(t, rng))]));
         }
         args => calls.extend((0..CALLS).map(|_| {
+            let times = args.iter().any(|t| t.contains("time") || t == "interval");
             args.iter()
                 .map(|t| {
-                    Some(if rng.random_bool(0.7) {
+                    Some(if times && t == "text" {
+                        (*UNITS.choose(rng).unwrap()).to_owned()
+                    } else if rng.random_bool(0.7) {
                         (*edges(t).choose(rng).unwrap()).to_owned()
                     } else {
                         random(t, rng)
@@ -289,6 +440,42 @@ fn on_server(client: &mut Client, expressions: &[String]) -> Vec<Outcome> {
         .collect()
 }
 
+/// The settings of `client`'s session, which nothing it is asked changes.
+fn set(client: &mut Client, session: &Session) {
+    let style = match session.date_style {
+        DateStyle::Iso => "ISO",
+        DateStyle::Sql => "SQL",
+        DateStyle::Postgres => "Postgres",
+        DateStyle::German => "German",
+    };
+    let order = match session.date_order {
+        DateOrder::Mdy => "MDY",
+        DateOrder::Dmy => "DMY",
+        DateOrder::Ymd => "YMD",
+    };
+    let interval = match session.interval_style {
+        IntervalStyle::Postgres => "postgres",
+        IntervalStyle::PostgresVerbose => "postgres_verbose",
+        IntervalStyle::SqlStandard => "sql_standard",
+        IntervalStyle::Iso8601 => "iso_8601",
+    };
+    let zone = session.timezone.as_deref().expect("a zone");
+    client
+        .batch_execute(&format!(
+            "SET DateStyle = {style}, {order}; SET IntervalStyle = {interval};
+             SET TimeZone = '{zone}';"
+        ))
+        .expect("the session's settings");
+}
+
+/// `outcome` with its value as `session` prints it.
+fn printed(session: &Session, t: u32, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Value(v) => eval::output(session, t, &v),
+        other => other,
+    }
+}
+
 fn connect() -> Client {
     let url = std::env::var("POSTGRES_URL").expect("POSTGRES_URL (scripts/run-pg-sanity.sh)");
     let mut client = Client::connect(&url, NoTls).expect("the server");
@@ -340,44 +527,59 @@ fn eval_oracle_every_listed_function_gives_what_postgresql_does() {
         .collect();
     let mut failures = Vec::new();
     let (mut compared, mut unknown) = (0, 0);
-    for f in listed() {
-        // Its own seed: adding a function doesn't change another's cases.
-        let mut rng = StdRng::seed_from_u64(SEED ^ u64::from(f.oid));
-        let row = catalog
-            .pg_proc()
-            .values()
-            .find(|p| p.oid.get() == f.oid)
-            .expect("a function of the catalog");
-        let cases: Vec<(String, Outcome)> = calls(&f, row.proisstrict, &mut rng)
-            .into_iter()
-            .map(|call| {
-                let args: Vec<(u32, Option<&str>)> = f
-                    .args
-                    .iter()
-                    .zip(&call)
-                    .map(|(t, v)| (types[t.as_str()], v.as_deref()))
-                    .collect();
-                let written: Vec<String> = f
-                    .args
-                    .iter()
-                    .zip(&call)
-                    .map(|(t, v)| constant(t, v.as_deref()))
-                    .collect();
-                (
-                    format!("pg_catalog.\"{}\"({})", row.proname, written.join(", ")),
-                    eval::call(f.oid, types[f.ret.as_str()], &args),
-                )
-            })
-            .collect();
-        compared += cases.iter().filter(|(_, o)| *o != Outcome::Unknown).count();
-        unknown += cases.iter().filter(|(_, o)| *o == Outcome::Unknown).count();
-        if !cases.iter().any(|(_, o)| matches!(o, Outcome::Value(_))) {
-            failures.push(format!(
-                "{} ({}): no case gives a value; add one to EXTRA, or drop it from the list",
-                f.prosrc, f.oid
-            ));
+    let zones = ["UTC", "Etc/GMT+3", "<+05:30>-05:30"];
+    let sessions = zones.map(|zone| Session {
+        interval_style: IntervalStyle::Iso8601,
+        timezone: Some(zone.to_owned()),
+        ..Session::default()
+    });
+    for (i, session) in sessions.iter().enumerate() {
+        set(&mut client, session);
+        // (Only a stable function looks at the session.)
+        for f in listed().into_iter().filter(|f| i == 0 || f.stable) {
+            // Its own seed: adding a function doesn't change another's cases.
+            let mut rng = StdRng::seed_from_u64(SEED ^ u64::from(f.oid));
+            let row = catalog
+                .pg_proc()
+                .values()
+                .find(|p| p.oid.get() == f.oid)
+                .expect("a function of the catalog");
+            let ret = types[f.ret.as_str()];
+            let cases: Vec<(String, Outcome)> = calls(&f, row.proisstrict, &mut rng)
+                .into_iter()
+                .map(|call| {
+                    let args: Vec<(u32, Option<&str>)> = f
+                        .args
+                        .iter()
+                        .zip(&call)
+                        .map(|(t, v)| (types[t.as_str()], v.as_deref()))
+                        .collect();
+                    let written: Vec<String> = f
+                        .args
+                        .iter()
+                        .zip(&call)
+                        .map(|(t, v)| constant(t, v.as_deref()))
+                        .collect();
+                    (
+                        format!("pg_catalog.\"{}\"({})", row.proname, written.join(", ")),
+                        printed(session, ret, eval::call(session, f.oid, ret, &args)),
+                    )
+                })
+                .collect();
+            compared += cases.iter().filter(|(_, o)| *o != Outcome::Unknown).count();
+            unknown += cases.iter().filter(|(_, o)| *o == Outcome::Unknown).count();
+            if !cases.iter().any(|(_, o)| matches!(o, Outcome::Value(_))) {
+                failures.push(format!(
+                    "{} ({}): no case gives a value; add one to EXTRA, or drop it from the list",
+                    f.prosrc, f.oid
+                ));
+            }
+            failures.extend(
+                compare(&cases, &mut client)
+                    .into_iter()
+                    .map(|f| format!("{f}\n  TimeZone:   {}", zones[i])),
+            );
         }
-        failures.extend(compare(&cases, &mut client));
     }
     eprintln!("{compared} calls compared, {unknown} left unknown");
     assert!(
@@ -476,21 +678,281 @@ fn eval_oracle_literals_are_read_as_postgresql_does() {
             .get();
         let cases: Vec<(String, Outcome)> = texts
             .iter()
-            .map(|text| (constant(t, Some(text)), eval::input(oid, None, text)))
+            .map(|text| {
+                (
+                    constant(t, Some(text)),
+                    eval::input(&Session::default(), oid, None, text),
+                )
+            })
             .collect();
         failures.extend(compare(&cases, &mut client));
     }
-    // Only what every DateStyle reads the same is read (`eval::allowed`).
-    let dates: Vec<(String, Outcome)> = texts
-        .iter()
-        .filter(|t| t.len() == 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-')
-        .map(|t| (constant("date", Some(t)), eval::input(1082, None, t)))
-        .collect();
-    assert!(dates.len() >= 4);
-    failures.extend(compare(&dates, &mut client));
     assert!(
         failures.is_empty(),
         "{} differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(40)].join("\n")
+    );
+}
+
+/// Dates, times and intervals written every way, under the settings that
+/// change how they are read and printed.
+#[test]
+fn eval_oracle_dates_and_times_are_read_and_printed_as_postgresql_does() {
+    const TEXTS: &[&str] = &[
+        "2024-02-29",
+        "2023-02-29",
+        "2024-13-01",
+        "01/02/2024",
+        "31/12/2024",
+        "12/31/2024",
+        "1/2/3",
+        "99-1-8",
+        "20240229",
+        "240229",
+        "2024.060",
+        "2024-060",
+        "J2451187",
+        "Jan 8, 1999",
+        "8-Jan-1999",
+        "1999-Jan-08",
+        "Thursday January 8 1999",
+        "January 8, 99 BC",
+        "0000-01-01",
+        "0001-01-01 BC",
+        "4714-11-23 BC",
+        "5874898-01-01",
+        "epoch",
+        "infinity",
+        "-infinity",
+        "today",
+        "now",
+        "allballs",
+        "not a date",
+        "",
+        " ",
+        "2024-02-29 24:00",
+        "2024-02-29 25:00",
+        "2024-02-29T12:34:56Z",
+        "2024-02-29 12:34:56.1234567",
+        "2024-02-29 12:34:56+05:30",
+        "2024-02-29 12:34:56-16",
+        "2024-02-29 12:34 PM",
+        "2024-02-29 13:34 PM",
+        "2024-02-29 12:34 EST",
+        "2024-02-29 12:34 EDT",
+        "2024-02-29 12:34 EST DST",
+        "2024-02-29 12:34 MSK",
+        "2024-02-29 12:34 LMT",
+        "2024-02-29 12:34 UTC+3",
+        "2024-02-29 12:34 America/Sao_Paulo",
+        "2024-02-29 12:34 Etc/GMT-2",
+        "2024-02-29 12:34 Asia/Nowhere",
+        "2024-02-29 12:34 US/Eastern",
+        "2024-02-29 12:34 Japan",
+        "2024-02-30 12:34 America/Sao_Paulo",
+        "2024-02-29 America/Sao_Paulo",
+        "2024-02-29 12:34 EST5EDT",
+        "2024-02-29 12:34 XYZ4",
+        "2024-02-29 12:34 foo",
+        "294277-01-01",
+        "294276-12-31 23:59:59.9999999",
+        "12:34",
+        "12:34:60",
+        "12:34:61",
+        "04:05 AM",
+        "040506",
+        "04:05-08:00",
+        "040506-08",
+        "04:05 America/Sao_Paulo",
+        "2024-02-29 04:05 America/Sao_Paulo",
+        "2024-02-29 04:05 UTC",
+        "T04:05",
+        "t040506.789",
+        "1 day ago",
+        "1 day",
+        "-1 day",
+        "1 year 2 months 3 days 4:05:06.7",
+        "1-2 3 4:05:06",
+        "-1-2 +3 -4:05:06",
+        "-1 2:03:04",
+        "- 1 day",
+        "P1Y2M3DT4H5M6S",
+        "P-1DT2H",
+        "P1W",
+        "P0.5M",
+        "P0001-02-03T04:05:06",
+        "1.5 days",
+        "1.5 months",
+        "0.1 years",
+        "1.5 weeks ago",
+        "@ 1 minute",
+        "@ 1 minute ago",
+        "1 mon -1 day",
+        "2 decades",
+        "1 fortnight",
+        "1 day 1 day",
+        "1",
+        "1:2",
+        "1:2:3.4",
+        "12 34",
+        "1 2:3",
+        "99999999999 days",
+        "178956970 years",
+        "178956971 years",
+        "2147483647 months 2147483647 days 9223372036854775807 us",
+        "-0.5 seconds",
+        "1e3 days",
+        "5 days ago 3 hours",
+        "ago",
+        "1 day ago ago",
+        "3 hours 1",
+        "1 millisecond",
+        "7 sec",
+    ];
+    const WORDS: &[&str] = &[
+        "2024-02-29",
+        "29/02/2024",
+        "2/3/24",
+        "Jan",
+        "8",
+        "1999",
+        "24",
+        "12:34",
+        "1:02:03.5",
+        "-1",
+        "+3",
+        "PM",
+        "am",
+        "BC",
+        "EST",
+        "Z",
+        "+05:30",
+        "-03",
+        "day",
+        "days",
+        "month",
+        "years",
+        "hours",
+        "ago",
+        "mon",
+        "sec",
+        "Monday",
+        "T",
+        "1.5",
+        "P1D",
+        "J2451187",
+        "DST",
+        "Europe/Paris",
+        "infinity",
+        "epoch",
+        ",",
+        "@",
+        "/",
+        "noise",
+    ];
+    // An interval's type modifiers change how it is read.
+    const FIELDS: &[(&str, i32)] = &[
+        ("YEAR", 1 << 2),
+        ("DAY", 1 << 3),
+        ("HOUR", 1 << 10),
+        ("YEAR TO MONTH", 1 << 1 | 1 << 2),
+        ("DAY TO HOUR", 1 << 3 | 1 << 10),
+        ("MINUTE TO SECOND", 1 << 11 | 1 << 12),
+    ];
+    let mut client = connect();
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let mut texts: Vec<String> = TEXTS.iter().map(|t| (*t).to_owned()).collect();
+    texts.extend((0..600).map(|_| {
+        let words: Vec<&str> = (0..rng.random_range(1..5))
+            .map(|_| *WORDS.choose(&mut rng).unwrap())
+            .collect();
+        words.join(if rng.random_bool(0.9) { " " } else { "" })
+    }));
+    let session = |date_style, date_order, interval_style, zone: &str| Session {
+        date_style,
+        date_order,
+        interval_style,
+        timezone: Some(zone.to_owned()),
+    };
+    let sessions = [
+        Session::default(),
+        session(
+            DateStyle::Sql,
+            DateOrder::Dmy,
+            IntervalStyle::SqlStandard,
+            "Etc/GMT+3",
+        ),
+        session(
+            DateStyle::Postgres,
+            DateOrder::Mdy,
+            IntervalStyle::PostgresVerbose,
+            "5.5",
+        ),
+        session(
+            DateStyle::Postgres,
+            DateOrder::Dmy,
+            IntervalStyle::Iso8601,
+            "GMT",
+        ),
+        session(
+            DateStyle::German,
+            DateOrder::Ymd,
+            IntervalStyle::Postgres,
+            "<XYZ>-1:30",
+        ),
+        session(
+            DateStyle::Iso,
+            DateOrder::Ymd,
+            IntervalStyle::SqlStandard,
+            "INTERVAL ''-03:00''",
+        ),
+    ];
+    let mut failures = Vec::new();
+    let (mut compared, mut unknown) = (0, 0);
+    for s in &sessions {
+        set(&mut client, s);
+        let s = Session {
+            timezone: s.timezone.as_ref().map(|z| z.replace("''", "'")),
+            ..s.clone()
+        };
+        let mut cases = Vec::new();
+        for (t, oid) in [
+            ("date", 1082),
+            ("time", 1083),
+            ("timestamp", 1114),
+            ("timestamptz", 1184),
+            ("interval", 1186),
+            ("timetz", 1266),
+        ] {
+            cases.extend(texts.iter().map(|text| {
+                let read = eval::input(&s, oid, None, text);
+                (constant(t, Some(text)), printed(&s, oid, read))
+            }));
+        }
+        for (fields, range) in FIELDS {
+            let typmod = Some(range << 16 | 0xFFFF);
+            cases.extend(texts.iter().map(|text| {
+                let read = eval::input(&s, 1186, typmod, text);
+                let text = quoted(text);
+                (
+                    format!("{text}::interval {fields}"),
+                    printed(&s, 1186, read),
+                )
+            }));
+        }
+        compared += cases.iter().filter(|(_, o)| *o != Outcome::Unknown).count();
+        unknown += cases.iter().filter(|(_, o)| *o == Outcome::Unknown).count();
+        failures.extend(
+            compare(&cases, &mut client)
+                .into_iter()
+                .map(|f| format!("{f}\n  under {s:?}")),
+        );
+    }
+    eprintln!("{compared} literals compared, {unknown} left unknown");
+    assert!(
+        failures.is_empty(),
+        "{} of {compared} differ:\n{}",
         failures.len(),
         failures[..failures.len().min(40)].join("\n")
     );

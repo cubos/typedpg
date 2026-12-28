@@ -13,13 +13,13 @@
 use super::*;
 use typedpg_pg_query::ast::{self, PartitionBoundSpec};
 
+use crate::eval::Session;
+
 mod attach_scan;
 mod float;
 mod numeric;
-mod read;
 pub(crate) use attach_scan::attach_scans;
 pub(crate) use numeric::NumericKey;
-use read::Reading;
 
 /// A partitioned table's strategy and key (`pg_partitioned_table`).
 #[derive(Clone, Debug)]
@@ -659,7 +659,7 @@ fn bound_value(
         return Ok(None);
     }
     let datum = v.as_ref().map_or(Datum::Opaque, |v| {
-        normalize(interp, v, key, Reading::migration(interp))
+        normalize(interp, v, key, Session::of(interp))
     });
     // The value coerced to a `varchar(n)` / `char(n)` key: too long is an
     // error unless the excess is blanks, which go.
@@ -707,20 +707,19 @@ fn is_null_cast(v: &ast::Node) -> bool {
 }
 
 // Built-in type OIDs beyond `pg_catalog::oid` (fixed by PG's `pg_type.dat`).
-const INTERVAL: PgTypeOid = PgTypeOid::from_raw(1186);
 const UUID: PgTypeOid = PgTypeOid::from_raw(2950);
 
 /// The comparable form of a bound constant (or of a row's value, read as
 /// the key's type): the value evaluate_expr gives the expression coerced
 /// to the key's type, where the analyzer computes it exactly.
-/// `reading`: the settings of the session reading the value — the
-/// migration's, creating a bound; an application's, whose settings the
-/// analyzer can't know, reading a row ([`Reading::UNKNOWN`]).
+/// `session`: the one evaluating it — the migration's, creating a bound; an
+/// application's, whose settings the analyzer can't know, writing a row
+/// ([`Session::UNKNOWN`]).
 fn normalize(
     interp: &PgCatalog,
     v: &typedpg_pg_query::ast::Node,
     part_key: &PartKey,
-    reading: Reading,
+    session: Session,
 ) -> Datum {
     use crate::pg_catalog::oid;
     if !part_key.builtin_order {
@@ -732,36 +731,25 @@ fn normalize(
         oid::NUMERIC => numeric_value(interp, v, part_key).map(Datum::Numeric),
         oid::FLOAT4 | oid::FLOAT8 => float_value(interp, v, key).map(Datum::Float),
         oid::BOOL => bool_value(interp, v, key).map(|b| Datum::Int(i128::from(b))),
-        // date_in drops the time of day; timestamp(p) rounds the
-        // fraction (AdjustTimestampForTypmod); timestamptz_in reads a
-        // value without a zone in the session's TimeZone, and DateStyle
-        // orders a date's numeric fields: known for the migration's
-        // session, never for an application's. A cast between the date
-        // types converts (through the TimeZone, to or from timestamptz).
-        // What `now` / `today` read depends on when it runs: never known.
+        // Dates and times convert into each other, through the session's
+        // TimeZone to or from a timestamptz, and DateStyle orders a
+        // literal's numeric fields. What `now` / `today` read depends on
+        // when it runs: never known.
         oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ => {
-            date_value(interp, v, key, reading).map(|t| {
-                Datum::Int(read::round_to(
-                    read::DateKind::of(key).unwrap_or(read::DateKind::Date),
-                    t,
-                    part_key.typmod,
-                ))
-            })
+            crate::eval::executed(v, key, part_key.typmod, interp, session)
+                .value()
+                .and_then(|(t, value)| crate::eval::point(t, &value))
+                .map(Datum::Int)
         }
-        // interval_cmp_value: a month is 30 days, a day 24 hours —
-        // ±infinity being the extreme fields, it orders past every finite
-        // value. A typmod truncates the value (AdjustIntervalForTypmod).
-        INTERVAL => read::interval_const(interp, v, part_key.typmod, reading).map(|value| {
-            use crate::datetime_input::IntervalValue;
-            let (months, days, time) = match value {
-                IntervalValue::Finite(m, d, t) => (m, d, t),
-                IntervalValue::Infinity => (i32::MAX, i32::MAX, i64::MAX),
-                IntervalValue::NegInfinity => (i32::MIN, i32::MIN, i64::MIN),
-            };
-            Datum::Int(
-                i128::from(time) + (i128::from(months) * 30 + i128::from(days)) * 86_400_000_000,
-            )
-        }),
+        // interval_cmp_value: a month is 30 days, a day 24 hours — ±infinity
+        // being the extreme fields, it orders past every finite value.
+        oid::INTERVAL => crate::eval::executed(v, key, part_key.typmod, interp, session)
+            .value()
+            .and_then(|(_, value)| crate::eval::interval(&value))
+            .map(|(months, days, time)| {
+                let days = i128::from(months) * 30 + i128::from(days);
+                Datum::Int(i128::from(time) + days * 86_400_000_000)
+            }),
         UUID => key_literal(interp, v, key)
             .and_then(uuid_value)
             .map(Datum::Int),
@@ -822,21 +810,6 @@ fn integer_value(interp: &PgCatalog, v: &ast::Node) -> Option<i128> {
         return round_numeric(&value);
     }
     crate::eval::integer(t, &value)
-}
-
-/// A date-type key's value (days, or microseconds — UTC for
-/// `timestamptz`): an untyped literal read as the key's type, or a
-/// constant of a date type ([`read::date_const`]) converted to it.
-fn date_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid, reading: Reading) -> Option<i128> {
-    let kind = read::DateKind::of(key)?;
-    if let ast::Node::AConst(c) = v
-        && !c.isnull
-        && let Some(ast::AConstValue::String(s)) = &c.val
-    {
-        return read::date_literal(&s.sval, kind, reading);
-    }
-    let (from, value) = read::date_const(interp, v, reading)?;
-    read::convert_date(from, kind, value, reading)
 }
 
 /// An integer or `numeric` expression's value ([`crate::eval`]).
@@ -997,7 +970,7 @@ fn enum_value(interp: &PgCatalog, key: PgTypeOid, label: &str) -> Option<i128> {
         .then(|| i128::from(float_key(f64::from(order))))
 }
 
-/// A string key's value: a string constant ([`read::string_const`]) of the
+/// A string key's value: a string constant of the
 /// key's type or one that converts to it as it is (text / varchar for a
 /// text or varchar key, a `char(n)` value losing its trailing blanks on
 /// the way) — fitted to the key's typmod.
@@ -1008,14 +981,15 @@ fn string_value(
     key: PgTypeOid,
 ) -> Option<Datum> {
     use crate::pg_catalog::oid;
-    let (from, s) = read::string_const(interp, v, key)?;
     let texts = [oid::TEXT, oid::VARCHAR];
-    let s = match from {
-        None => s,
-        Some(f) if f == key => s,
-        Some(oid::BPCHAR) if texts.contains(&key) => s.trim_end_matches(' ').to_owned(),
-        Some(f) if texts.contains(&f) && (texts.contains(&key) || key == oid::BPCHAR) => s,
-        _ => return None,
+    let s = match key_literal(interp, v, key) {
+        Some(s) => s.to_owned(),
+        None => match crate::eval::constant(Some(v), interp).value()? {
+            (t, s) if t == key => s,
+            (oid::BPCHAR, s) if texts.contains(&key) => s.trim_end_matches(' ').to_owned(),
+            (t, s) if texts.contains(&t) && (texts.contains(&key) || key == oid::BPCHAR) => s,
+            _ => return None,
+        },
     };
     // The key's typmod: a `varchar(n)` / `char(n)` value loses the blanks
     // past its `n`th character (more is an error, see `bound_value`); a
@@ -1386,7 +1360,7 @@ fn route_row_opt<'a>(
             Some(_) if interp.domain_has_checks(key.type_oid) => return None,
             // A row's value is read under the application session's
             // DateStyle and TimeZone.
-            Some(v) => match normalize(interp, v, key, Reading::UNKNOWN) {
+            Some(v) => match normalize(interp, v, key, Session::UNKNOWN) {
                 Datum::Opaque => return None,
                 // Out of the key type's range: PG fails on that first
                 // (`integer out of range`).

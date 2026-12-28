@@ -33,7 +33,7 @@ use std::hash::Hash;
 
 use typedpg_pg_query::ast;
 
-use crate::eval::{Collation, Fact, Facts};
+use crate::eval::{Collation, Fact, Facts, Session};
 use crate::expr::ExprType;
 use crate::node_key::NodeKey;
 use crate::oid::{PgClassOid, PgOperatorOid, PgProcOid, PgTypeOid};
@@ -455,6 +455,7 @@ fn cook_under_path(
         relation: Some(relid),
         scope: None,
         facts: &|_| None,
+        session: Session::declared(interp),
         log: &log,
     };
     let node = expr.as_ref()?;
@@ -474,6 +475,8 @@ pub(crate) struct Cooker<'a> {
     scope: Option<&'a crate::scope::Scope>,
     /// What is known of the parts of an expression over a scope.
     facts: &'a Facts<'a>,
+    /// The session a literal is read in.
+    session: Session,
     log: &'a CookLog,
 }
 
@@ -507,6 +510,7 @@ impl Cooker<'_> {
                 relation: None,
                 scope: Some(scope),
                 facts,
+                session: Session::of(interp),
                 log: &log,
             }))
         };
@@ -515,7 +519,16 @@ impl Cooker<'_> {
 
     /// The same cooker, knowing `facts` instead.
     pub(crate) fn knowing<'b>(&'b self, facts: &'b Facts<'b>) -> Cooker<'b> {
-        Cooker { facts, ..*self }
+        Cooker {
+            facts,
+            session: self.session.clone(),
+            ..*self
+        }
+    }
+
+    /// The same, reading literals in `session`.
+    pub(crate) fn in_session(&self, session: Session) -> Cooker<'_> {
+        Cooker { session, ..*self }
     }
 
     /// `node` assigned to a column of type `target` and type modifier
@@ -652,12 +665,13 @@ impl Cooker<'_> {
                 ]
                 .contains(&base) =>
             {
-                Some(crate::eval::input(base, s).value()?.1)
+                Some(crate::eval::input(&self.session, base, None, s).value()?.1)
             }
-            // Evaluating, not comparing what a migration stores: the
-            // session that will read it may have another DateStyle.
-            Some(s) if self.relation.is_none() && base == oid::DATE => Some(
-                crate::eval::input(base, s)
+            // Evaluating, not comparing what a migration stores: one the
+            // session doesn't give a certain value stays as written, which
+            // nothing evaluates.
+            Some(s) if self.relation.is_none() && crate::eval::depends_on_settings(base) => Some(
+                crate::eval::input(&self.session, base, None, s)
                     .value()
                     .map_or_else(|| s.to_owned(), |(_, v)| v),
             ),

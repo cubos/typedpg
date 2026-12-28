@@ -158,7 +158,7 @@ fn null_const_coerced(
     target: PgTypeOid,
     typmod: Option<i32>,
 ) -> Option<(PgTypeOid, i32)> {
-    const INTERVAL: PgTypeOid = PgTypeOid::from_raw(1186);
+    use crate::pg_catalog::oid::INTERVAL;
     let (input_type, input_typmod) = input?;
     let typmod = typmod.unwrap_or(-1);
     if interp

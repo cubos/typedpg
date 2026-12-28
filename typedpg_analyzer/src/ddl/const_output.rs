@@ -6,9 +6,18 @@
 //! the literal as written. [`output`] is what that function prints for
 //! the literal, where it is known here.
 
-use crate::ddl::datetime_output::{self as dt, Settings, Style};
+use crate::eval::{self, Session};
 use crate::oid::PgTypeOid;
-use crate::pg_catalog::{PgCatalog, TypType};
+use crate::pg_catalog::{PgCatalog, TypType, oid};
+
+/// The text wanted of a date or time constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Style {
+    /// The output function's, under the session's settings.
+    Session,
+    /// The one that reads as the same value under every setting.
+    Canonical,
+}
 
 /// What the output function of type `t` prints for the value literal `v`
 /// reads as (its input function, then its output function, in the
@@ -44,7 +53,7 @@ pub(crate) fn depends_on_settings(interp: &PgCatalog, t: PgTypeOid) -> bool {
         return depends_on_settings(interp, elem);
     }
     interp.namespace_name(ty.typnamespace) == Some("pg_catalog")
-        && (dt::is_settings_dependent(&ty.typname)
+        && (eval::depends_on_settings(base)
             || matches!(ty.typname.as_str(), "daterange" | "tsrange" | "tstzrange"))
 }
 
@@ -64,8 +73,11 @@ fn text_of(interp: &PgCatalog, t: PgTypeOid, v: &str, style: Style) -> Option<St
     if interp.namespace_name(ty.typnamespace) != Some("pg_catalog") {
         return None;
     }
-    if dt::is_settings_dependent(&ty.typname) {
-        return dt::output(&ty.typname, v, &Settings::of(interp), style);
+    if eval::depends_on_settings(base) {
+        // (The server's own TimeZone isn't known: a value read in it isn't
+        // either.)
+        let (_, value) = eval::input(&Session::declared(interp), base, None, v).value()?;
+        return datetime_text(interp, base, value, style);
     }
     match ty.typname.as_str() {
         "text" | "varchar" | "bpchar" | "unknown" | "json" => Some(v.to_owned()),
@@ -166,6 +178,14 @@ fn text_of(interp: &PgCatalog, t: PgTypeOid, v: &str, style: Style) -> Option<St
         // xml_out prints the text kept, but a declaration is rewritten.
         "xml" if !v.trim_start().starts_with("<?xml") => Some(v.to_owned()),
         _ => None,
+    }
+}
+
+/// The text of the date or time `value`.
+fn datetime_text(interp: &PgCatalog, t: PgTypeOid, value: String, style: Style) -> Option<String> {
+    match style {
+        Style::Session => eval::output(&Session::of(interp), t, &value),
+        Style::Canonical => Some(value),
     }
 }
 
@@ -779,95 +799,44 @@ fn range_out(interp: &PgCatalog, typname: &str, v: &str, style: Style) -> Option
     if parts.empty {
         return Some("empty".to_owned());
     }
-    // Each bound as an ordered value and its output.
-    enum Val {
-        Int(i128),
-        Num(String),
-        Time(i128),
-    }
-    let settings = Settings::of(interp);
-    let bound = |b: &str| -> Option<(Val, String)> {
-        Some(match typname {
-            "int4range" | "int8range" => {
-                let i = crate::literal_input::parse_pg_integer(b)?;
-                (Val::Int(i), i.to_string())
-            }
-            "numrange" => {
-                let out = numeric_out(b)?;
-                (Val::Num(out.clone()), out)
-            }
-            "daterange" => {
-                let d = dt::date_value(b, &settings)?;
-                (Val::Time(d), dt::value_text("date", d, &settings, style)?)
-            }
-            "tsrange" => {
-                let t = dt::timestamp_value(b, &settings)?;
-                (
-                    Val::Time(t),
-                    dt::value_text("timestamp", t, &settings, style)?,
-                )
-            }
-            "tstzrange" => {
-                let t = dt::timestamptz_value(b, &settings)?;
-                (
-                    Val::Time(t),
-                    dt::value_text("timestamptz", t, &settings, style)?,
-                )
-            }
-            _ => return None,
-        })
+    let t = match typname {
+        "int4range" => oid::INT4,
+        "int8range" => oid::INT8,
+        "numrange" => oid::NUMERIC,
+        "daterange" => oid::DATE,
+        "tsrange" => oid::TIMESTAMP,
+        "tstzrange" => oid::TIMESTAMPTZ,
+        _ => return None,
     };
-    let mut lower = match &parts.lower {
-        Some(b) => Some(bound(b)?),
-        None => None,
+    let session = Session::declared(interp);
+    // `None`: no such bound.
+    let bound = |b: &Option<String>| -> Option<Option<String>> {
+        let Some(b) = b else { return Some(None) };
+        Some(Some(eval::input(&session, t, None, b).value()?.1))
     };
-    let mut upper = match &parts.upper {
-        Some(b) => Some(bound(b)?),
-        None => None,
-    };
+    let (mut lower, mut upper) = (bound(&parts.lower)?, bound(&parts.upper)?);
     let (mut lower_inc, mut upper_inc) = (
         parts.lower_inc && lower.is_some(),
         parts.upper_inc && upper.is_some(),
     );
-    // int4range_canonical / int8range_canonical / daterange_canonical.
-    let step = |b: &(Val, String)| -> Option<(Val, String)> {
-        match b.0 {
-            Val::Int(i) => Some((Val::Int(i + 1), (i + 1).to_string())),
-            Val::Time(d) if typname == "daterange" => {
-                if d == i128::MAX || d == i128::MIN {
-                    return Some((Val::Time(d), b.1.clone()));
-                }
-                Some((
-                    Val::Time(d + 1),
-                    dt::value_text("date", d + 1, &settings, style)?,
-                ))
-            }
-            _ => None,
-        }
-    };
+    // int4range_canonical / int8range_canonical / daterange_canonical: a
+    // lower bound included, an upper one not, but for an infinite date.
     if matches!(typname, "int4range" | "int8range" | "daterange") {
-        if let Some(l) = &lower
-            && !lower_inc
-        {
-            lower = Some(step(l)?);
-            lower_inc = true;
-        }
-        if let Some(u) = &upper
-            && upper_inc
-        {
-            upper = Some(step(u)?);
-            upper_inc = false;
+        for (value, inc, wanted) in [
+            (&mut lower, &mut lower_inc, true),
+            (&mut upper, &mut upper_inc, false),
+        ] {
+            if let Some(v) = value
+                && *inc != wanted
+                && !v.ends_with("infinity")
+            {
+                *v = eval::next(t, v)?;
+                *inc = wanted;
+            }
         }
     }
-    if let (Some((l, _)), Some((u, _))) = (&lower, &upper) {
-        let order = match (l, u) {
-            (Val::Int(a), Val::Int(b)) | (Val::Time(a), Val::Time(b)) => a.cmp(b),
-            (Val::Num(a), Val::Num(b)) => {
-                crate::eval::compare(crate::pg_catalog::oid::NUMERIC, a, b)?
-            }
-            _ => return None,
-        };
-        match order {
+    if let (Some(l), Some(u)) = (&lower, &upper) {
+        match eval::compare(t, l, u)? {
             std::cmp::Ordering::Greater => return None,
             std::cmp::Ordering::Equal if !(lower_inc && upper_inc) => {
                 return Some("empty".to_owned());
@@ -875,6 +844,11 @@ fn range_out(interp: &PgCatalog, typname: &str, v: &str, style: Style) -> Option
             _ => {}
         }
     }
+    let shown = |value: Option<String>| match value {
+        Some(v) if eval::depends_on_settings(t) => datetime_text(interp, t, v, style).map(Some),
+        v => Some(v),
+    };
+    let (lower, upper) = (shown(lower)?, shown(upper)?);
     let escape = |s: &str| -> String {
         let needs = s.is_empty()
             || s.chars().any(|c| {
@@ -896,8 +870,8 @@ fn range_out(interp: &PgCatalog, typname: &str, v: &str, style: Style) -> Option
     Some(format!(
         "{}{},{}{}",
         if lower_inc { '[' } else { '(' },
-        lower.map(|(_, s)| escape(&s)).unwrap_or_default(),
-        upper.map(|(_, s)| escape(&s)).unwrap_or_default(),
+        lower.map(|s| escape(&s)).unwrap_or_default(),
+        upper.map(|s| escape(&s)).unwrap_or_default(),
         if upper_inc { ']' } else { ')' },
     ))
 }

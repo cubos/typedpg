@@ -12,7 +12,7 @@ use typedpg_pg_query::eval as pg;
 
 use super::allowed;
 use super::collation::Collation;
-use super::{Failure, Outcome};
+use super::{Failure, Outcome, Session};
 use crate::coerce::{CoercionContext, CoercionPath, coercion_pathway};
 use crate::ddl::cooked::{Cooked, Kind, Ty, bool_ty, coerced, constant};
 use crate::oid::{PgOperatorOid, PgProcOid, PgTypeOid};
@@ -34,6 +34,11 @@ const COMPARISONS: &[(PgTypeOid, u32)] = &[
     (oid::TEXT, 360),
     (oid::BPCHAR, 1078),
     (oid::DATE, 1092),
+    (oid::TIME, 1107),
+    (oid::TIMETZ, 1358),
+    (oid::TIMESTAMP, 2045),
+    (oid::TIMESTAMPTZ, 1314),
+    (oid::INTERVAL, 1315),
 ];
 
 /// See [`COMPARISONS`].
@@ -44,11 +49,13 @@ pub(super) fn comparison(t: PgTypeOid) -> Option<PgProcOid> {
 
 pub(crate) struct Folder<'a> {
     interp: &'a PgCatalog,
+    session: Session,
     /// An error leaves its node unfolded instead of failing the whole.
     lenient: bool,
     /// Constants are folded before anything runs, so nothing that varies by
     /// row keeps an error in what follows it from happening. Executing, it
-    /// does.
+    /// does. And only an execution runs a stable function, which the session's
+    /// settings may change the result of.
     plans: bool,
 }
 
@@ -95,6 +102,7 @@ impl<'a> Folder<'a> {
     pub(crate) fn planning(interp: &'a PgCatalog) -> Folder<'a> {
         Folder {
             interp,
+            session: Session::of(interp),
             lenient: false,
             plans: true,
         }
@@ -108,12 +116,16 @@ impl<'a> Folder<'a> {
         }
     }
 
+    /// What is folded runs in `session`.
+    pub(crate) fn in_session(self, session: Session) -> Folder<'a> {
+        Folder { session, ..self }
+    }
+
     /// `c` folded, a part that fails left as it is.
     pub(crate) fn leniently(interp: &'a PgCatalog, c: &Cooked) -> Cooked {
         let folder = Folder {
-            interp,
             lenient: true,
-            plans: true,
+            ..Folder::planning(interp)
         };
         folder.fold(c).map_or_else(|_| c.clone(), |f| f.node)
     }
@@ -402,7 +414,8 @@ impl<'a> Folder<'a> {
         let Some(values) = args.iter().map(constant_of).collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
-        if !allowed::may_run(self.interp, row, values.iter().map(|(t, _)| *t), collation)
+        let types = values.iter().map(|(t, _)| *t);
+        if !allowed::may_run(self.interp, row, types, collation, !self.plans)
             || !values
                 .iter()
                 .all(|(t, v)| v.is_none_or(|v| allowed::readable(*t, v)))
@@ -412,7 +425,7 @@ impl<'a> Folder<'a> {
         let values: Vec<(u32, Option<&str>)> = values.iter().map(|(t, v)| (t.get(), *v)).collect();
         self.settle(
             row.prorettype,
-            pg::call(proc.get(), row.prorettype.get(), &values),
+            self.session.call(proc.get(), row.prorettype, &values),
         )
     }
 
@@ -959,7 +972,7 @@ impl<'a> Folder<'a> {
             Some(CoercionPath::Relabel) => match value {
                 None => Some(constant(t, None)),
                 // The same text reads the same in both types.
-                Some(v) if allowed::immutable_io(source) && allowed::immutable_io(t) => {
+                Some(v) if allowed::carried(source) && allowed::carried(t) => {
                     Some(constant(t, Some(v.to_owned())))
                 }
                 Some(_) => None,
@@ -978,10 +991,19 @@ impl<'a> Folder<'a> {
             },
             Some(CoercionPath::CoerceViaIo) => match value {
                 None => Some(constant(t, None)),
-                Some(v) if allowed::immutable_io(source) && allowed::immutable_io(t) => {
-                    self.settle(t, pg::input(t.get(), None, v))?
+                Some(_) if !allowed::carried(source) || !allowed::carried(t) => None,
+                // (The settings make the conversion a stable one.)
+                Some(_)
+                    if self.plans
+                        && (super::depends_on_settings(source)
+                            || super::depends_on_settings(t)) =>
+                {
+                    None
                 }
-                Some(_) => None,
+                Some(v) => match super::output(&self.session, source, v) {
+                    Some(text) => self.settle(t, self.session.input(t, None, &text))?,
+                    None => None,
+                },
             },
             Some(CoercionPath::ArrayCoerce) | None => None,
         };

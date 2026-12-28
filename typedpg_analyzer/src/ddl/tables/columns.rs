@@ -548,7 +548,7 @@ fn coercion_rewrites(
 fn typmod_coercion_rewrites(typ: PgTypeOid, src_typmod: i32, dst_typmod: i32) -> bool {
     use crate::pg_catalog::oid;
     const VARBIT: PgTypeOid = PgTypeOid::from_raw(1562);
-    const INTERVAL: PgTypeOid = PgTypeOid::from_raw(1186);
+    use crate::pg_catalog::oid::INTERVAL;
     if dst_typmod < 0 || dst_typmod == src_typmod {
         return false;
     }
