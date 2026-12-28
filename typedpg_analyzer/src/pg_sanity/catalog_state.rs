@@ -913,6 +913,7 @@ pub(crate) fn normalize(seed: &PgCatalogSeed, model: &PgCatalog, aux: &Aux) -> D
                 ("provolatile", format!("{:?}", p.provolatile)),
                 ("prolang", n.lang(p.prolang.get())),
                 ("prosupport", n.proc_(p.prosupport.map_or(0, |t| t.get()))),
+                ("prosrc", p.prosrc.clone().unwrap_or_default()),
             ]),
         );
     }

@@ -927,6 +927,11 @@ pub struct PgProc {
     /// (`SupportRequestSimplify`), dropping its arguments' evaluation.
     #[serde(with = "crate::oid::oid_or_zero")]
     pub prosupport: Option<PgProcOid>,
+    /// Of a `LANGUAGE internal` function, the C function it runs
+    /// (`prosrc`): what identifies it to the evaluator, whatever a
+    /// migration replaced. `None` in any other language, whose body the
+    /// catalog doesn't keep here.
+    pub prosrc: Option<String>,
 }
 
 /// `pg_aggregate`: extra metadata for aggregate `pg_proc` rows.

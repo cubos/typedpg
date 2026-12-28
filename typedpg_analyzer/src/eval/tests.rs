@@ -1,0 +1,363 @@
+//! What the evaluator answers for whole expressions. Under `pg_sanity`
+//! every known answer is compared with a real server's (the functions
+//! themselves are by `tests/eval_oracle.rs`).
+
+use typedpg_pg_query::ast;
+
+use super::*;
+use crate::scope::Scope;
+
+fn expression(sql: &str) -> ast::Node {
+    let parsed = typedpg_pg_query::parse(&format!("SELECT {sql}")).unwrap();
+    let Some(ast::Node::SelectStmt(s)) = parsed.tree.stmts[0].stmt.clone() else {
+        panic!("{sql}");
+    };
+    match s.target_list.first().cloned() {
+        Some(Some(ast::Node::ResTarget(t))) => t.val.clone().unwrap(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+fn shown(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Value(_, v) => v,
+        Outcome::Null => "NULL".to_owned(),
+        Outcome::Unknown => "unknown".to_owned(),
+        Outcome::Error(e) => format!("{}: {}", e.sqlstate, e.message),
+    }
+}
+
+fn evaluated(db: &PgCatalog, sql: &str) -> String {
+    shown(constant(Some(&expression(sql)), db))
+}
+
+/// `constants` evaluate to these on a server too.
+#[cfg(feature = "pg_sanity")]
+fn check_on_server(constants: &[(&str, &str)]) {
+    let url = std::env::var("POSTGRES_URL").expect("POSTGRES_URL (scripts/run-pg-sanity.sh)");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for (sql, expected) in constants {
+        let on_server =
+            match client.query_one(&format!("SELECT format('%s', {sql}), ({sql}) IS NULL"), &[]) {
+                Ok(row) if row.get(1) => "NULL".to_owned(),
+                Ok(row) => row.get(0),
+                Err(e) => {
+                    let e = e.as_db_error().expect("an error of the server");
+                    // As `Failure::new` joins them.
+                    let detail = e.detail().map(|d| {
+                        let d = d.trim_end_matches('.');
+                        format!(": {}{}", d[..1].to_lowercase(), &d[1..])
+                    });
+                    format!(
+                        "{}: {}{}",
+                        e.code().code(),
+                        e.message(),
+                        detail.unwrap_or_default()
+                    )
+                }
+            };
+        assert_eq!(on_server, *expected, "PostgreSQL: {sql}");
+    }
+}
+
+fn check(constants: &[(&str, &str)]) {
+    let db = PgCatalog::new().unwrap();
+    let wrong: Vec<String> = constants
+        .iter()
+        .map(|(sql, expected)| (sql, expected, evaluated(&db, sql)))
+        .filter(|(_, expected, got)| *expected != got)
+        .map(|(sql, expected, got)| format!("{sql}: {got}, not {expected}"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    #[cfg(feature = "pg_sanity")]
+    check_on_server(constants);
+}
+
+#[test]
+fn constants_give_what_postgresql_gives() {
+    check(&[
+        // Integers: each operand's own type, division towards zero.
+        ("2 + 3 * 4", "14"),
+        (r#"'abc'::"char""#, "a"),
+        ("-7 / 2", "-3"),
+        ("-7 % 2", "-1"),
+        ("2147483647::int8 + 1", "2147483648"),
+        ("abs(-5)", "5"),
+        ("gcd(12, 18)", "6"),
+        ("5 # 3", "6"),
+        ("1 << 40", "256"),
+        // numeric: PostgreSQL's scale.
+        ("1.10 + 2.205", "3.305"),
+        ("1.10 * 2.0", "2.200"),
+        ("1::numeric / 3", "0.33333333333333333333"),
+        ("round(2.5)", "3"),
+        ("round(-2.5)", "-3"),
+        ("trunc(2.9)", "2"),
+        ("lpad('7', 3)", "  7"),
+        ("1.255::numeric(3,2)", "1.26"),
+        ("trunc(-1.999, 2)", "-1.99"),
+        ("1e3 = 1000", "t"),
+        ("sqrt(2::numeric)", "1.414213562373095"),
+        ("7::int2", "7"),
+        ("2.5::int4", "3"),
+        // Text.
+        ("'a' || 'b' || 1", "ab1"),
+        ("true || 'x'", "truex"),
+        ("quote_literal(1.50)", "'1.50'"),
+        ("quote_nullable(NULL::int)", "NULL"),
+        ("length('日本')", "2"),
+        ("'abc'::varchar(2)", "ab"),
+        ("'ab'::char(4) || 'c'", "abc"),
+        ("substr('abcdef', 2, 3)", "bcd"),
+        ("'abc' LIKE 'a%'", "t"),
+        ("'b' COLLATE \"C\" > 'B' COLLATE \"C\"", "t"),
+        // Booleans, NULLs, three-valued logic.
+        ("NULL AND false", "f"),
+        ("NULL OR true", "t"),
+        ("NOT NULL::bool", "NULL"),
+        ("1 + NULL", "NULL"),
+        ("NULL::int IS NULL", "t"),
+        ("1 IS DISTINCT FROM NULL", "t"),
+        ("NULLIF(1, 1)", "NULL"),
+        ("COALESCE(NULL, 2)", "2"),
+        ("GREATEST(1, NULL, 3)", "3"),
+        ("LEAST('b' COLLATE \"C\", 'a')", "a"),
+        ("1 IN (2, NULL)", "NULL"),
+        ("1 NOT IN (2, 3)", "t"),
+        ("2 BETWEEN 1 AND 3", "t"),
+        ("2 = ANY (ARRAY[1, 2])", "t"),
+        ("'yes'::bool", "t"),
+        ("1::bool", "t"),
+        // Dates, in ISO form.
+        ("'2024-02-28'::date + 2", "2024-03-01"),
+        ("'2024-03-01'::date - '2024-02-01'::date", "29"),
+        ("make_date(2024, 2, 29)", "2024-02-29"),
+        ("extract(year FROM '2024-03-01'::date)", "2024"),
+        // A branch that isn't taken isn't run.
+        ("CASE WHEN true THEN 1 ELSE 1 / 0 END", "1"),
+        ("CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' END", "b"),
+        ("COALESCE(1, 1 / 0)", "1"),
+        ("true OR 1 / 0 = 1", "t"),
+        // Errors, with their SQLSTATE.
+        ("1 / 0", "22012: division by zero"),
+        ("1 % 0", "22012: division by zero"),
+        ("2147483647 + 1", "22003: integer out of range"),
+        ("40000::int2", "22003: smallint out of range"),
+        ("(-2147483648) / (-1)", "22003: integer out of range"),
+        ("9223372036854775807 + 1", "22003: bigint out of range"),
+        (
+            "123.45::numeric(4,2)",
+            "22003: numeric field overflow: a field with precision 4, scale 2 must round to an \
+             absolute value less than 10^2",
+        ),
+        (
+            "'NaN'::numeric::int",
+            "0A000: cannot convert NaN to integer",
+        ),
+        (
+            "'x'::text::int",
+            "22P02: invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            "'40000'::text::int2",
+            "22003: value \"40000\" is out of range for type smallint",
+        ),
+        (
+            "sqrt(-1::numeric)",
+            "2201F: cannot take square root of a negative number",
+        ),
+        (
+            "make_date(2024, 2, 30)",
+            "22008: date field value out of range: 2024-02-30",
+        ),
+        ("chr(0)", "54000: null character not permitted"),
+        (
+            "substr('abc', 1, -1)",
+            "22011: negative substring length not allowed",
+        ),
+    ]);
+}
+
+/// Answers a server's settings, locale, clock or data may change, and
+/// functions that aren't proven: nothing is said, and nothing refused.
+#[test]
+fn what_is_not_certain_is_unknown() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2';
+         CREATE DOMAIN small AS int CHECK (VALUE < 10);",
+    )
+    .unwrap();
+    for sql in [
+        // The database's collation isn't known: it orders and maps case.
+        "'b' > 'B'",
+        "upper('i')",
+        "upper('i' COLLATE \"C\")",
+        "'b' COLLATE \"en_US\" > 'B' COLLATE \"en_US\"",
+        // DateStyle.
+        "'01/02/2024'::date",
+        "'2024-1-2'::date",
+        "'2024-01-02'::date::text",
+        // The clock, the session.
+        "now() IS NULL",
+        "CURRENT_DATE = CURRENT_DATE",
+        "current_setting('x')",
+        // libm.
+        "ln(2.0)",
+        "2.0 ^ 3.0",
+        // Functions and types that aren't listed.
+        "twice(2)",
+        "sqrt(2.0::float8)",
+        "md5('a')",
+        // A domain's CHECK may refuse the value.
+        "50::small",
+        // A budget.
+        "repeat('ab', 500000000)",
+        // What reads rows.
+        "(SELECT 1)",
+        "$1::int + 1",
+    ] {
+        assert_eq!(evaluated(&db, sql), "unknown", "{sql}");
+    }
+    // Decided whatever is unknown in them.
+    for (sql, expected) in [
+        ("now() IS NULL AND false", "f"),
+        ("CASE WHEN true THEN 1 ELSE twice(2) END", "1"),
+        ("twice(NULL) IS NULL OR true", "t"),
+    ] {
+        assert_eq!(evaluated(&db, sql), expected, "{sql}");
+    }
+    // An error a condition nobody knows may skip isn't one.
+    for sql in [
+        "CASE WHEN now() IS NULL THEN 1 / 0 ELSE 1 END",
+        "now() IS NULL AND 1 / 0 = 1",
+        "COALESCE(twice(1), 1 / 0)",
+    ] {
+        assert_eq!(evaluated(&db, sql), "unknown", "{sql}");
+    }
+    // Long expressions exceed the budget.
+    let long = format!("1{}", " + 1".repeat(MAX_NODES));
+    assert_eq!(evaluated(&db, &long), "unknown");
+}
+
+#[test]
+fn a_replaced_function_is_unknown() {
+    let mut db = PgCatalog::new().unwrap();
+    assert_eq!(evaluated(&db, "abs(-1)"), "1");
+    db.apply_sql("ALTER FUNCTION pg_catalog.abs(int) VOLATILE;")
+        .unwrap();
+    assert_eq!(evaluated(&db, "abs(-1)"), "unknown");
+    db.apply_sql(
+        "CREATE FUNCTION public.lower(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 7';",
+    )
+    .unwrap();
+    assert_eq!(evaluated(&db, "lower(1)"), "unknown");
+    // The C function is strict still: it must not be given the NULL.
+    db.apply_sql("ALTER FUNCTION pg_catalog.length(text) CALLED ON NULL INPUT;")
+        .unwrap();
+    assert_eq!(evaluated(&db, "length(NULL::text) = 3"), "unknown");
+    assert_eq!(evaluated(&db, "length('abc') = 3"), "t");
+}
+
+/// The columns, parameters and variables of an expression, wherever they
+/// come from, reach the evaluator with what its caller knows of them; the
+/// others stay unknown and leave the rest standing.
+#[test]
+fn columns_parameters_and_variables_take_what_is_known_of_them() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE a (id int, x int, note text);
+         CREATE TABLE b (id int, a_id int, price numeric(6,2));",
+    )
+    .unwrap();
+    let attributes = |table: &str| {
+        let (relid, _) = db
+            .pg_class
+            .iter()
+            .find(|(_, c)| c.relname == table)
+            .unwrap();
+        db.attributes_of(*relid).to_vec()
+    };
+    let scope_of = |sources: &[(&str, &str)]| {
+        let mut scope = Scope::default();
+        for (alias, table) in sources {
+            let name = crate::qualified_name::QualifiedName::new("public", *table);
+            scope.add_dml_target(&db, alias, name, &attributes(table));
+        }
+        scope
+    };
+    // A join, a trigger's rows, a function's variables (columns of a
+    // relation named as its block).
+    let join = scope_of(&[("l", "a"), ("r", "b")]);
+    let trigger = scope_of(&[("old", "a"), ("new", "a")]);
+    let variables = scope_of(&[("fn", "b")]);
+    let evaluate = |scope: &Scope, sql: &str, known: &[(&str, Option<&str>)]| {
+        let node = expression(sql);
+        let facts = |n: &ast::Node| {
+            let name = match n {
+                ast::Node::ColumnRef(c) => crate::expr::extract_string_fields(&c.fields).join("."),
+                ast::Node::ParamRef(p) => format!("${}", p.number),
+                _ => return None,
+            };
+            let (_, value) = known.iter().find(|(k, _)| *k == name)?;
+            Some(value.map_or(Fact::Null, |v| Fact::Value(v.to_owned())))
+        };
+        let cooked = Cooker::over_scope(&db, scope, &node, &facts, |c| c.cook(&node)).unwrap();
+        shown(Folder::executing(&db).outcome(&cooked))
+    };
+    for (scope, sql, known, expected) in [
+        (
+            &join,
+            "l.x + r.a_id * 2",
+            &[("l.x", Some("1")), ("r.a_id", Some("3"))][..],
+            "7",
+        ),
+        (&join, "l.x + r.a_id", &[("l.x", Some("1"))], "unknown"),
+        (&join, "r.price > 9.5", &[("r.price", Some("10.00"))], "t"),
+        (&join, "l.x + 1", &[("l.x", None)], "NULL"),
+        // What isn't known doesn't stop the rest.
+        (&join, "r.price > 5 AND l.x = 2", &[("l.x", Some("1"))], "f"),
+        (&join, "l.x IS NULL OR r.id = 1", &[("l.x", None)], "t"),
+        (
+            &join,
+            "10 / l.x",
+            &[("l.x", Some("0"))],
+            "22012: division by zero",
+        ),
+        (
+            &join,
+            "r.id > 0 AND 10 / l.x = 1",
+            &[("l.x", Some("0"))],
+            "unknown",
+        ),
+        (
+            &join,
+            "l.x + $1",
+            &[("l.x", Some("1")), ("$1", Some("41"))],
+            "42",
+        ),
+        (&join, "$1::text IS NULL", &[("$1", None)], "t"),
+        (&join, "$1::int + 1", &[], "unknown"),
+        (
+            &trigger,
+            "NEW.x IS DISTINCT FROM OLD.x",
+            &[("new.x", Some("1")), ("old.x", None)],
+            "t",
+        ),
+        (
+            &trigger,
+            "NEW.x = OLD.x",
+            &[("new.x", Some("1"))],
+            "unknown",
+        ),
+        (&variables, "a_id % 2 = 0", &[("a_id", Some("4"))], "t"),
+        (
+            &variables,
+            "fn.price::int + a_id",
+            &[("fn.price", Some("2.50")), ("a_id", Some("1"))],
+            "4",
+        ),
+    ] {
+        assert_eq!(evaluate(scope, sql, known), expected, "{sql} {known:?}");
+    }
+}

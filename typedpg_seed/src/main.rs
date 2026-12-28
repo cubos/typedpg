@@ -9,6 +9,12 @@
 //! `pg_catalog` table almost 1:1 into the analyzer's `PgCatalogSeed`, then
 //! stops + removes the container (via `Drop`). The output is written to
 //! `typedpg_analyzer/src/seed.json`.
+//!
+//!   cargo run -p typedpg_seed -- allowed
+//!
+//! Writes the evaluator's list of functions (see `lib.rs`) from the seed
+//! alone, without a server: after a new seed, or a change to the imported
+//! sources (`typedpg_pg_query/import/FILES`).
 
 use testcontainers::GenericImage;
 use testcontainers::ImageExt;
@@ -18,6 +24,14 @@ use testcontainers::runners::SyncRunner;
 use typedpg_analyzer::{PgCatalog, PgCatalogSeed, PgTypeOid, QualifiedName};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("allowed") {
+        let catalog = PgCatalog::new().expect("failed to load the seed");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../typedpg_analyzer/src/eval/allowed.txt");
+        std::fs::write(&path, typedpg_seed::allow_list(&catalog))
+            .expect("failed to write allowed.txt");
+        return;
+    }
     // The PostgreSQL release typedpg targets: the seed must describe the
     // same server the parser speaks for.
     let tag = typedpg_pg_query::PG_VERSION;

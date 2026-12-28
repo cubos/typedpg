@@ -3,7 +3,7 @@
 //! CTE it inlines or materializes.
 //!
 //! What fails when the planner folds a constant fails every execution
-//! (see [`crate::fold`]), but only where the planner plans it. A pulled-up
+//! (see [`crate::eval`]), but only where the planner plans it. A pulled-up
 //! subquery's WHERE joins the outer query's quals, planned whatever the
 //! outer query reads; its outputs replace the outer query's references to
 //! them, so one is planned where, and only where, the outer query reads it

@@ -503,7 +503,7 @@ fn varchar_typmod_string_literal_too_long_should_be_rejected() {
         .unwrap();
     assert_analyze_err!(
         db.analyze("INSERT INTO t (slug) VALUES ('toolong')"),
-        AnalyzeError::Invalid(_),
+        AnalyzeError::Evaluation { .. },
         "value too long for type character varying(3)",
     );
 }
@@ -723,7 +723,7 @@ fn numeric_constants_folded_into_a_typmod_overflow_are_rejected() {
     // A string cast to text keeps its length; to varchar(n), it doesn't.
     assert_err_prefix!(
         db.analyze("INSERT INTO s (k, v) VALUES (1, 'abcd'::text)"),
-        AnalyzeError::Invalid(_),
+        AnalyzeError::Evaluation { .. },
         "value too long for type character varying(3)"
     );
     db.analyze("INSERT INTO s (k, n) VALUES (1, 98 + 1)")
@@ -1135,7 +1135,11 @@ fn text_constants_converted_through_io_are_folded() {
             "value \"40000\" is out of range for type smallint",
         ),
     ] {
-        assert_err_prefix!(db.analyze(sql), AnalyzeError::InvalidLiteral(_), msg);
+        assert_err_prefix!(
+            db.analyze(sql),
+            AnalyzeError::InvalidLiteral(_) | AnalyzeError::NumericValueOutOfRange(_),
+            msg
+        );
     }
     for sql in [
         "SELECT ' 12 '::text::int8",
@@ -1330,7 +1334,7 @@ fn a_default_the_planner_folds_fails_the_statements_writing_it() {
     }
     assert_err_prefix!(
         db.analyze("INSERT INTO dv (k) VALUES (1)"),
-        AnalyzeError::Invalid(_),
+        AnalyzeError::Evaluation { .. },
         "value too long for type character varying(3)"
     );
     assert_err_prefix!(

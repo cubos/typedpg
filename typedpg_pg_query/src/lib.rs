@@ -26,6 +26,7 @@ mod bindings;
 mod catalog;
 mod convert;
 mod equal;
+pub mod eval;
 mod node;
 mod node_box;
 pub mod plpgsql;

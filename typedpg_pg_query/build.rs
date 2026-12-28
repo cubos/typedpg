@@ -62,6 +62,14 @@ fn main() {
     configure(&mut quiet, &target);
     let pl_comp_objects = quiet.compile_intermediates();
 
+    // aset.c is compiled through csrc/mmgr/aset.c, which includes it with its
+    // malloc() charged to the evaluation in progress (csrc/pg/eval.c).
+    let aset = postgres.join("src/backend/utils/mmgr/aset.c");
+    let before = pg_sources.len();
+    pg_sources.retain(|source| source != &aset);
+    assert_eq!(before - 1, pg_sources.len(), "import/FILES names aset.c");
+    pg_sources.push(PathBuf::from("csrc/mmgr/aset.c"));
+
     let mut build = cc::Build::new();
     build
         .files(&pg_sources)
@@ -151,6 +159,9 @@ fn configure(build: &mut cc::Build, target: &str) {
         // signed overflow wraps and differently-typed pointers may alias.
         build.flag_if_supported("-fno-strict-aliasing");
         build.flag_if_supported("-fwrapv");
+        // A fused multiply-add rounds once where two operations round twice:
+        // the same float expression would differ between targets.
+        build.flag_if_supported("-ffp-contract=off");
         if target.starts_with("aarch64") && target.contains("musl") {
             // musl-gcc's aarch64 atomics call libgcc's out-of-line helpers
             // (__aarch64_swp4_sync, ...), which the musl toolchain the

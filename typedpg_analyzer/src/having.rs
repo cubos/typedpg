@@ -4,7 +4,8 @@
 
 use typedpg_pg_query::ast;
 
-use crate::decimal::Decimal;
+use crate::ddl::cooked::Cooker;
+use crate::eval::{Fact, Folder};
 use crate::expr;
 use crate::nonnull::Col;
 use crate::pg_catalog::PgCatalog;
@@ -185,17 +186,26 @@ pub(crate) fn having_facts(
             }
         }
     });
-    let mut facts = HavingFacts {
-        input_not_empty: eval(having, &Hypothesis::Empty, scope, snapshot).rejects(),
-        nonnull_inputs: Vec::new(),
+    let mut facts = HavingFacts::default();
+    let Some(having) = having else {
+        return facts;
     };
-    for col in candidates {
-        if eval(having, &Hypothesis::AllNull(&col), scope, snapshot).rejects() {
-            // A row with a non-NULL value is a row.
-            facts.input_not_empty = true;
-            facts.nonnull_inputs.push(col);
+    // Evaluated knowing of its aggregates what `h` says of them.
+    let folder = Folder::executing(snapshot);
+    let rejected = |cooker: &Cooker<'_>, h: &Hypothesis<'_>| {
+        let known = |n: &ast::Node| aggregate_under(n, h, scope, snapshot);
+        folder.rejects(&cooker.knowing(&known).cook(having))
+    };
+    Cooker::over_scope(snapshot, scope, having, &|_| None, |cooker| {
+        facts.input_not_empty = rejected(cooker, &Hypothesis::Empty);
+        for col in candidates {
+            if rejected(cooker, &Hypothesis::AllNull(&col)) {
+                // A row with a non-NULL value is a row.
+                facts.input_not_empty = true;
+                facts.nonnull_inputs.push(col);
+            }
         }
-    }
+    });
     facts
 }
 
@@ -206,244 +216,36 @@ enum Hypothesis<'a> {
     AllNull(&'a Col),
 }
 
-/// A HAVING sub-expression's possible values under a hypothesis.
-#[derive(Debug, Clone, Copy)]
-enum Val {
-    /// Certainly NULL.
-    Null,
-    /// This integer or `numeric` value (never a float: see [`Decimal`]).
-    Num(Decimal),
-    /// A boolean among these outcomes (`T`, `F`, `N` bits).
-    Bool(u8),
-    /// Anything, NULL included.
-    Any,
-}
-
-const T: u8 = 1;
-const F: u8 = 2;
-const N: u8 = 4;
-
-impl Val {
-    fn mask(self) -> u8 {
-        match self {
-            Val::Null => N,
-            Val::Bool(m) => m,
-            Val::Num(_) => T | F,
-            Val::Any => T | F | N,
-        }
-    }
-
-    /// Whether the qual can only be FALSE or NULL (the row is dropped).
-    fn rejects(self) -> bool {
-        self.mask() & T == 0
-    }
-}
-
-/// Whether every operator named `name` is a strict `pg_catalog` one: then
-/// a NULL operand makes the result NULL, and numbers compare as numbers.
-fn builtin_strict_operator(name: &str, snapshot: &PgCatalog) -> bool {
-    let Some(catalog) = snapshot.pg_catalog_oid() else {
-        return false;
+/// The value `h` gives the aggregate call `node`, if it does.
+fn aggregate_under(
+    node: &ast::Node,
+    h: &Hypothesis<'_>,
+    scope: &Scope,
+    snapshot: &PgCatalog,
+) -> Option<Fact> {
+    let ast::Node::FuncCall(fc) = node else {
+        return None;
     };
-    let mut any = false;
-    for op in snapshot.pg_operator.values().filter(|o| o.oprname == name) {
-        any = true;
-        if op.oprnamespace != catalog
-            || !op
-                .oprcode
-                .and_then(|c| snapshot.pg_proc.get(&c))
-                .is_some_and(|p| p.proisstrict)
-        {
-            return false;
+    let name =
+        builtin_aggregate_name(fc, snapshot).filter(|_| is_current_level(Some(node), scope))?;
+    let zero = || Fact::Value("0".to_owned());
+    match (h, aggregate_class(name)) {
+        (_, AggregateClass::Hypothetical) => None,
+        (Hypothesis::Empty, AggregateClass::Count) => Some(zero()),
+        (Hypothesis::Empty, AggregateClass::NullKeeping | AggregateClass::Strict) => {
+            Some(Fact::Null)
         }
-    }
-    any
-}
-
-fn eval(node: Option<&ast::Node>, h: &Hypothesis<'_>, scope: &Scope, snapshot: &PgCatalog) -> Val {
-    use typedpg_pg_query::ast::AConstValue as C;
-    let sub = |n: Option<&ast::Node>| eval(n, h, scope, snapshot);
-    let Some(inner) = node else {
-        return Val::Any;
-    };
-    match inner {
-        ast::Node::AConst(c) if c.isnull => Val::Null,
-        ast::Node::AConst(c) => match &c.val {
-            Some(C::Integer(i)) => Val::Num(Decimal::int(i64::from(i.ival))),
-            Some(C::Float(f)) => Decimal::parse(&f.fval).map_or(Val::Any, Val::Num),
-            Some(C::Boolean(b)) => Val::Bool(if b.boolval { T } else { F }),
-            _ => Val::Any,
-        },
-        ast::Node::TypeCast(c) => {
-            // An exact target: an integer one rounds, `numeric` (without a
-            // typmod, which would round too) keeps the value. A float one
-            // is inexact — what its arithmetic gives isn't tracked.
-            let target = c.type_name.as_ref().and_then(|tn| {
-                let names = expr::extract_string_fields(&tn.names);
-                match names.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-                    _ if !tn.typmods.is_empty() || !tn.array_bounds.is_empty() => None,
-                    ["pg_catalog", t @ ("int2" | "int4" | "int8" | "numeric")] => {
-                        Some(t == "numeric")
-                    }
-                    _ => None,
-                }
-            });
-            match (c.arg.is_some().then(|| sub(c.arg.as_ref())), target) {
-                // A cast of NULL is NULL (or fails, to a domain): not TRUE.
-                (Some(Val::Null), _) => Val::Null,
-                (Some(v @ Val::Num(_)), Some(true)) => v,
-                (Some(Val::Num(d)), Some(false)) => d.round().map_or(Val::Any, Val::Num),
-                _ => Val::Any,
-            }
-        }
-        ast::Node::FuncCall(fc) => {
-            let Some(name) =
-                builtin_aggregate_name(fc, snapshot).filter(|_| is_current_level(node, scope))
-            else {
-                return Val::Any;
-            };
-            let class = aggregate_class(name);
-            match h {
-                Hypothesis::Empty => match class {
-                    AggregateClass::Count => Val::Num(Decimal::ZERO),
-                    AggregateClass::Hypothetical => Val::Any,
-                    AggregateClass::NullKeeping | AggregateClass::Strict => Val::Null,
-                },
-                Hypothesis::AllNull(col) => {
-                    let reads_col = aggregated_args(fc, name)
-                        .into_iter()
-                        .any(|a| column_of(a, scope).as_ref() == Some(*col));
-                    match class {
-                        // (`count(*)` reads no column.)
-                        AggregateClass::Count if reads_col && !fc.agg_star => {
-                            Val::Num(Decimal::ZERO)
-                        }
-                        AggregateClass::Strict if reads_col => Val::Null,
-                        _ => Val::Any,
-                    }
-                }
-            }
-        }
-        ast::Node::AExpr(e) if e.kind == ast::AExprKind::AexprOp => {
-            let op = match e.name.as_slice() {
-                [n] => string_of(n.as_ref()),
-                [s, n] if string_of(s.as_ref()) == Some("pg_catalog") => string_of(n.as_ref()),
+        (Hypothesis::AllNull(col), class) => {
+            // (`count(*)` reads no column.)
+            let reads_col = !fc.agg_star
+                && aggregated_args(fc, name)
+                    .into_iter()
+                    .any(|a| column_of(a, scope).as_ref() == Some(*col));
+            match class {
+                AggregateClass::Count if reads_col => Some(zero()),
+                AggregateClass::Strict if reads_col => Some(Fact::Null),
                 _ => None,
-            };
-            let Some(op) = op.filter(|op| builtin_strict_operator(op, snapshot)) else {
-                return Val::Any;
-            };
-            let r = sub(e.rexpr.as_ref());
-            let l = match e.lexpr.as_ref() {
-                Some(_) => sub(e.lexpr.as_ref()),
-                // A prefix operator.
-                None => {
-                    return match (op, r) {
-                        (_, Val::Null) => Val::Null,
-                        ("-", Val::Num(x)) => x.checked_neg().map_or(Val::Any, Val::Num),
-                        ("+", Val::Num(x)) => Val::Num(x),
-                        _ => Val::Any,
-                    };
-                }
-            };
-            if matches!(l, Val::Null) || matches!(r, Val::Null) {
-                return Val::Null;
-            }
-            let (Val::Num(a), Val::Num(b)) = (l, r) else {
-                return Val::Any;
-            };
-            let num = |d: Option<Decimal>| d.map_or(Val::Any, Val::Num);
-            let cmp = |holds: fn(std::cmp::Ordering) -> bool| match a.compare(b) {
-                Some(o) => Val::Bool(if holds(o) { T } else { F }),
-                None => Val::Any,
-            };
-            match op {
-                "<" => cmp(std::cmp::Ordering::is_lt),
-                "<=" => cmp(std::cmp::Ordering::is_le),
-                ">" => cmp(std::cmp::Ordering::is_gt),
-                ">=" => cmp(std::cmp::Ordering::is_ge),
-                "=" => cmp(std::cmp::Ordering::is_eq),
-                "<>" | "!=" => cmp(std::cmp::Ordering::is_ne),
-                "+" => num(a.checked_add(b)),
-                "-" => num(a.checked_sub(b)),
-                "*" => num(a.checked_mul(b)),
-                _ => Val::Any,
             }
         }
-        ast::Node::BoolExpr(b) => {
-            let masks: Vec<u8> = b.args.iter().map(|a| sub(a.as_ref()).mask()).collect();
-            match b.boolop {
-                ast::BoolExprType::NotExpr => {
-                    let m = masks.first().copied().unwrap_or(T | F | N);
-                    let mut out = 0;
-                    if m & T != 0 {
-                        out |= F;
-                    }
-                    if m & F != 0 {
-                        out |= T;
-                    }
-                    if m & N != 0 {
-                        out |= N;
-                    }
-                    Val::Bool(out)
-                }
-                ast::BoolExprType::AndExpr => Val::Bool(fold_3vl(&masks, true)),
-                ast::BoolExprType::OrExpr => Val::Bool(fold_3vl(&masks, false)),
-            }
-        }
-        ast::Node::NullTest(t) => {
-            let Some(arg) = t.arg.as_ref() else {
-                return Val::Any;
-            };
-            // A row-valued test (`ROW(…) IS NULL`) reads fields: unknown.
-            if matches!(arg, ast::Node::RowExpr(_)) {
-                return Val::Any;
-            }
-            let m = sub(t.arg.as_ref()).mask();
-            let is_null_test = t.nulltesttype == ast::NullTestType::IsNull;
-            let mut out = 0;
-            if m & N != 0 {
-                out |= if is_null_test { T } else { F };
-            }
-            if m & (T | F) != 0 {
-                out |= if is_null_test { F } else { T };
-            }
-            Val::Bool(out)
-        }
-        _ => Val::Any,
     }
-}
-
-/// The possible outcomes of an AND (`and = true`) or OR over operands
-/// with the given possible outcomes, in three-valued logic.
-fn fold_3vl(masks: &[u8], and: bool) -> u8 {
-    let mut acc: u8 = if and { T } else { F };
-    for &m in masks {
-        let mut next = 0;
-        for a in [T, F, N] {
-            if acc & a == 0 {
-                continue;
-            }
-            for b in [T, F, N] {
-                if m & b == 0 {
-                    continue;
-                }
-                next |= if and {
-                    match (a, b) {
-                        (F, _) | (_, F) => F,
-                        (N, _) | (_, N) => N,
-                        _ => T,
-                    }
-                } else {
-                    match (a, b) {
-                        (T, _) | (_, T) => T,
-                        (N, _) | (_, N) => N,
-                        _ => F,
-                    }
-                };
-            }
-        }
-        acc = next;
-    }
-    acc
 }

@@ -304,6 +304,11 @@ pub enum AnalyzeError {
     /// SQLSTATE 22012 (`division_by_zero`).
     #[error("{0}")]
     DivisionByZero(String),
+
+    /// Any other error a built-in function raises over constants, with its
+    /// SQLSTATE (`22008`, `2201F`, …).
+    #[error("{message}")]
+    Evaluation { sqlstate: String, message: String },
 }
 
 /// A copy of the error: the planner's errors a subquery's output or a rule
@@ -356,6 +361,10 @@ impl Clone for AnalyzeError {
             CheckViolation(m) => CheckViolation(m.clone()),
             WithCheckOptionViolation(m) => WithCheckOptionViolation(m.clone()),
             DivisionByZero(m) => DivisionByZero(m.clone()),
+            Evaluation { sqlstate, message } => Evaluation {
+                sqlstate: sqlstate.clone(),
+                message: message.clone(),
+            },
             TypeMismatch {
                 actual,
                 expected,
@@ -387,7 +396,7 @@ impl AnalyzeError {
     /// Only that oracle and the `pgmsg` unit tests consult it, so a plain
     /// build legitimately has no caller.
     #[cfg_attr(not(any(test, feature = "pg_sanity")), allow(dead_code))]
-    pub(crate) fn sqlstate(&self) -> Option<&'static str> {
+    pub(crate) fn sqlstate(&self) -> Option<&str> {
         use AnalyzeError::*;
         match self {
             Lex(_) | Parse(_) | SyntaxError(_) => Some("42601"),
@@ -426,6 +435,7 @@ impl AnalyzeError {
             WithCheckOptionViolation(_) => Some("44000"),
             NumericValueOutOfRange(_) => Some("22003"),
             DivisionByZero(_) => Some("22012"),
+            Evaluation { sqlstate, .. } => Some(sqlstate),
             TypeMismatch { .. }
             | Invalid(_)
             | InvalidLiteral(_)

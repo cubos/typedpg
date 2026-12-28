@@ -1274,6 +1274,7 @@ pub fn create_range(interp: &mut PgCatalog, stmt: &CreateRangeStmt) -> Result<()
             oid,
             false,
             false,
+            "range_constructor2",
         ),
         (
             &name,
@@ -1282,13 +1283,40 @@ pub fn create_range(interp: &mut PgCatalog, stmt: &CreateRangeStmt) -> Result<()
             oid,
             false,
             false,
+            "range_constructor3",
         ),
-        (&mr_name, nsoid, vec![], mr_oid, true, false),
-        (&mr_name, nsoid, vec![oid], mr_oid, true, false),
-        (&mr_name, nsoid, vec![range_array], mr_oid, true, true),
+        (
+            &mr_name,
+            nsoid,
+            vec![],
+            mr_oid,
+            true,
+            false,
+            "multirange_constructor0",
+        ),
+        (
+            &mr_name,
+            nsoid,
+            vec![oid],
+            mr_oid,
+            true,
+            false,
+            "multirange_constructor1",
+        ),
+        (
+            &mr_name,
+            nsoid,
+            vec![range_array],
+            mr_oid,
+            true,
+            true,
+            "multirange_constructor2",
+        ),
     ];
     let mut range_to_multirange = None;
-    for (proname, pronamespace, proargtypes, prorettype, proisstrict, variadic) in constructors {
+    for (proname, pronamespace, proargtypes, prorettype, proisstrict, variadic, prosrc) in
+        constructors
+    {
         let proc_oid = crate::oid::PgProcOid::from_nonzero(interp.alloc_oid()?);
         // A constructor is part of the type it builds (DEPENDENCY_INTERNAL)
         // and depends on its argument types like any function.
@@ -1337,6 +1365,7 @@ pub fn create_range(interp: &mut PgCatalog, stmt: &CreateRangeStmt) -> Result<()
             proargdefaulttypes: Vec::new(),
             prolang: crate::pg_catalog::INTERNAL_LANGUAGE,
             prosupport: None,
+            prosrc: Some(prosrc.to_owned()),
         });
         // `ProcedureCreate` gives the constructors the bootstrap superuser as
         // owner (`makeRangeConstructors` passes `BOOTSTRAP_SUPERUSERID`), with

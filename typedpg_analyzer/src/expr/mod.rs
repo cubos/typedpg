@@ -1364,7 +1364,7 @@ pub(crate) fn infer_expr(
     let _estimated = plan_fold::enter_estimated(node);
     let inferred = crate::stack::step(|| infer_expr_here(node, ctx, params, goal));
     if let (Some(log), Some(node), Ok(t)) = (ctx.cook_log, node, &inferred) {
-        log.note_type(node, t.type_oid, t.typmod);
+        log.note_type(ctx.snapshot, node, t);
     }
     inferred
 }
@@ -3076,12 +3076,13 @@ pub(crate) fn capture_plan_time_errors<R>(f: impl FnOnce() -> R) -> (R, Vec<Plan
 /// The error the planner raises folding the constants of `node` (a cast
 /// or an operator, its operands already checked), under
 /// [`with_plan_time_checks`]: `40000::int2`, `2147483647 + 1`, `1 / 0`
-/// fail every execution (see [`crate::fold`]).
+/// fail every execution (see [`crate::eval`]).
 fn check_folding(node: Option<&ast::Node>, ctx: Ctx<'_>) -> Result<(), AnalyzeError> {
     if plan_time_checks()
-        && let Some(e) = crate::fold::error_in(node, ctx.snapshot, &|cr| {
+        && let Some(e) = crate::eval::constant_in(node, ctx.snapshot, &|cr| {
             plan_fold::substituted_column(cr, ctx)
         })
+        .error()
         && let Some(e) = plan_time_error(crate::error::node_location(node), e.at(node))
     {
         return Err(e);
@@ -3112,10 +3113,7 @@ fn check_io_coercion(cast: &ast::TypeCast, ctx: Ctx<'_>) -> Result<(), AnalyzeEr
     let Some(target) = crate::ddl::util::resolve_type_name(tn, snapshot) else {
         return Ok(());
     };
-    if !matches!(
-        target,
-        oid::INT2 | oid::INT4 | oid::INT8 | oid::NUMERIC | oid::BOOL | oid::FLOAT4 | oid::FLOAT8
-    ) {
+    if !matches!(target, oid::FLOAT4 | oid::FLOAT8) {
         return Ok(());
     }
     let Some(text) = text_constant(cast.arg.as_ref(), ctx) else {

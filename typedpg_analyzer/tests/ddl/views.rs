@@ -1681,6 +1681,18 @@ fn not_null_domain_column_of_a_view_is_nullable() {
     assert!(q.columns[0].nullable);
 }
 
+/// A domain with a collation of its own gives it to a value cast to it,
+/// whatever collation the value had (parse_collate.c's CoerceToDomain): the
+/// column's collation doesn't change here.
+#[test]
+fn a_cast_to_a_domain_with_a_collation_takes_it() {
+    build(&[(
+        "0001.sql",
+        "CREATE VIEW v AS SELECT ('x'::text)::information_schema.sql_identifier AS b;
+         CREATE OR REPLACE VIEW v AS SELECT ('x'::name)::information_schema.sql_identifier AS b;",
+    )]);
+}
+
 #[test]
 fn view_and_materialized_view_ddl_follows_postgres_checks() {
     let t = "CREATE TABLE t (a int, b text);";

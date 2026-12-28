@@ -1251,7 +1251,7 @@ pub(crate) fn transform_container_subscripts(
             // `integer`, a conversion the planner folds.
             if plan_time_checks()
                 && let Some(e) =
-                    crate::fold::conversion_error(bound.as_ref(), oid::INT4, None, snapshot)
+                    crate::eval::conversion(bound.as_ref(), oid::INT4, None, snapshot).error()
                 && let Some(e) = super::plan_time_error(
                     crate::error::node_location(bound.as_ref()),
                     e.at(bound.as_ref()),

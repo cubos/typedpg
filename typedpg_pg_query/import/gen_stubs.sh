@@ -34,15 +34,16 @@ rm -f "$out/stubs_functions.c" "$out/stubs_variables.c"
 	while IFS= read -r f; do
 		[ -n "$f" ] && printf '%s\n' "$pg/$f"
 	done <"$here/FILES"
-	find "$crate/csrc" -type f -name '*.c' | sort
+	find "$crate/csrc" -type f -name '*.c' ! -path '*/mmgr/*' | sort
 	find "$out" -type f -name '*.c' | sort
 } >"$work/sources"
 
-while IFS= read -r f; do
-	obj=$(printf '%s' "${f#"$crate"/}" | tr '/' '_')
-	# shellcheck disable=SC2086 # CF is a flag list
-	gcc $CF -c "$f" -o "$work/$obj.o"
-done <"$work/sources"
+# In parallel: one compiler per CPU, one file each.
+export CF crate work
+# shellcheck disable=SC2016 # expanded by the inner shell; CF is a flag list
+xargs -P "$(nproc)" -n 1 sh -c '
+	obj=$(printf "%s" "${1#"$crate"/}" | tr "/" "_")
+	gcc $CF -c "$1" -o "$work/$obj.o"' _ <"$work/sources"
 
 # --- symbols referenced but defined nowhere --------------------------------
 

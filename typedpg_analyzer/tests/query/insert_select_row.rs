@@ -124,7 +124,7 @@ fn insert_select_storing_a_constant_out_of_range_is_rejected() {
     ] {
         assert_err_prefix!(
             db.analyze(sql),
-            AnalyzeError::Invalid(_),
+            AnalyzeError::Evaluation { .. },
             "value too long for type character varying(2)"
         );
     }

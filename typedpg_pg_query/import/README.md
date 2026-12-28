@@ -11,7 +11,10 @@ The crate's `build.rs` compiles `import/FILES`, `postgres/typedpg/*.c`,
 `pl_comp.c` is compiled with `plpgsql_dumptree` renamed to
 `typedpg_plpgsql_dumptree` (`csrc/pg/plpgsql_dump.c`, a no-op), so a
 PL/pgSQL body's `#option dump` prints nothing to the analyzer's stdout; the
-imported source stays unmodified. Nothing comes from libpg_query any more, and
+imported source stays unmodified. And `src/backend/utils/mmgr/aset.c` is
+compiled through [`csrc/mmgr/aset.c`](../csrc/mmgr/aset.c), which includes it
+with `malloc` and `realloc` renamed to the evaluator's metered ones
+(`csrc/pg/eval.c`). Nothing comes from libpg_query any more, and
 the repository no longer carries it as a submodule.
 
 ## Prerequisites
@@ -154,7 +157,7 @@ the target triple.
 ## What gets imported
 
 - `postgres/VERSION`, `postgres/COPYRIGHT`.
-- The 78 files listed in [`FILES`](FILES), whole and unmodified, at their
+- The 90 files listed in [`FILES`](FILES), whole and unmodified, at their
   PostgreSQL paths under `src/backend/`, `src/common/`, `src/port/` and
   `src/pl/plpgsql/src/`.
 - The private and generated headers next to them (`gram.h`, `kwlist_d.h`,
@@ -173,9 +176,12 @@ and build the catalog rows as heap tuples; `csrc/pg/` holds the server
 services the copied sources call (`vars.c` for globals, `server.c` for the
 superuser ACL checks, the syscache callbacks and no-op locks, `syscache.c` for
 the syscache itself, `type_cache.c` for `lookup_type_cache`, `parse_defaults.c`
-for the parameter-default transformers the crate skips, and `shim.c` for the
-C entry points); `csrc/plpgsql/` holds libpg_query's PL/pgSQL driver
-(BSD-3-Clause, see the LICENSE there), adapted. `gen_stubs.sh`
+for the parameter-default transformers the crate skips, `shim.c` for the
+C entry points, `eval.c` for the entry point that runs a built-in function over
+constants and its budgets, `locale.c` for the C collation, the only one it
+runs under, and `timezone.c` for the time zones that need no zone files);
+`csrc/plpgsql/` holds libpg_query's PL/pgSQL driver (BSD-3-Clause, see the
+LICENSE there), adapted. `gen_stubs.sh`
 compiles all of them too, so anything they define is subtracted from the stub
 list; adding a file there needs no other change.
 

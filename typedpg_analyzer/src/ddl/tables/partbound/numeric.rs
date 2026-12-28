@@ -97,13 +97,6 @@ impl NumericKey {
         }
     }
 
-    pub(crate) fn of(value: &crate::fold::Value) -> Option<NumericKey> {
-        match value {
-            crate::fold::Value::Int(i, _) => Some(NumericKey::int(*i)),
-            crate::fold::Value::Numeric(raw) => NumericKey::parse(raw),
-        }
-    }
-
     /// `apply_typmod` / `apply_typmod_special` (numeric.c) under
     /// `numeric(precision, scale)`: rounded (halves away from zero) to
     /// `scale` fractional digits. `None` when it doesn't fit (`numeric

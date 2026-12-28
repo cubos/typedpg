@@ -417,39 +417,34 @@ impl Cmp {
 
 /// A constant operand. Only constants of the same kind are compared: an
 /// integer and a decimal literal resolve to different operand types, which
-/// PG may not relate through one operator family. A decimal literal is a
-/// `numeric`, compared exactly.
+/// PG may not relate through one operator family.
 enum Constant {
-    Int(i64),
-    Decimal(crate::decimal::Decimal),
+    Int(String),
+    Numeric(String),
     Text(String),
 }
 
 impl Constant {
     fn of(n: Option<&ast::Node>) -> Option<Constant> {
-        use ast::AConstValue;
         let Some(ast::Node::AConst(c)) = n else {
             return None;
         };
-        if c.isnull {
-            return None;
+        if let Some(ast::AConstValue::String(s)) = &c.val {
+            return Some(Constant::Text(s.sval.clone()));
         }
-        Some(match c.val.as_ref()? {
-            AConstValue::Integer(i) => Constant::Int(i64::from(i.ival)),
-            AConstValue::Float(f) => match f.fval.parse::<i64>() {
-                // An integer too wide for int4 is still an integer literal.
-                Ok(i) if !f.fval.contains(['.', 'e', 'E']) => Constant::Int(i),
-                _ => Constant::Decimal(crate::decimal::Decimal::parse(&f.fval)?),
-            },
-            AConstValue::String(s) => Constant::Text(s.sval.clone()),
-            _ => return None,
+        let (t, value) = crate::eval::number(c)?;
+        Some(if t == oid::NUMERIC {
+            Constant::Numeric(value)
+        } else {
+            Constant::Int(value)
         })
     }
 
     fn compare(&self, other: &Constant) -> Option<std::cmp::Ordering> {
         match (self, other) {
-            (Constant::Int(a), Constant::Int(b)) => Some(a.cmp(b)),
-            (Constant::Decimal(a), Constant::Decimal(b)) => a.compare(*b),
+            (Constant::Int(a), Constant::Int(b)) | (Constant::Numeric(a), Constant::Numeric(b)) => {
+                crate::eval::compare(oid::NUMERIC, a, b)
+            }
             _ => None,
         }
     }

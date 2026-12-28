@@ -25,7 +25,7 @@
 //! relcache, which folds their constants (RelationGetIndexExpressions /
 //! RelationGetIndexPredicate run `eval_const_expressions`), so there
 //! `(a + (1 + 1))` is `(a + 2)`: [`same_index_expr`] folds the cooked trees
-//! first, as far as [`Folder`] models it.
+//! first, as far as [`crate::eval`] knows their values.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,6 +33,8 @@ use std::hash::Hash;
 
 use typedpg_pg_query::ast;
 
+use crate::eval::{Collation, Fact, Facts};
+use crate::expr::ExprType;
 use crate::node_key::NodeKey;
 use crate::oid::{PgClassOid, PgOperatorOid, PgProcOid, PgTypeOid};
 use crate::pg_catalog::{PgCatalog, TypType, oid};
@@ -43,6 +45,7 @@ use crate::pg_catalog::{PgCatalog, TypType, oid};
 #[derive(Debug, Default)]
 pub(crate) struct CookLog {
     types: RefCell<HashMap<NodeKey<ast::Node>, Option<Ty>>>,
+    collations: RefCell<HashMap<NodeKey<ast::Node>, Option<Collation>>>,
     operators: RefCell<HashMap<NodeKey<ast::AExpr>, Option<PgOperatorOid>>>,
     in_lists: RefCell<HashMap<NodeKey<ast::AExpr>, Option<InList>>>,
     between: RefCell<HashMap<NodeKey<ast::AExpr>, Option<Vec<PgOperatorOid>>>>,
@@ -75,15 +78,20 @@ type InList = (
 );
 
 impl CookLog {
-    pub(crate) fn note_type(&self, node: &ast::Node, type_oid: PgTypeOid, typmod: Option<i32>) {
+    pub(crate) fn note_type(&self, interp: &PgCatalog, node: &ast::Node, t: &ExprType) {
+        let key = NodeKey::of(node);
         record(
             &self.types,
-            NodeKey::of(node),
+            key,
             Ty {
-                oid: type_oid,
-                typmod,
+                oid: t.type_oid,
+                typmod: t.typmod,
             },
         );
+        // (Only what the scope holds is asked for its collation.)
+        if matches!(node, ast::Node::ColumnRef(_) | ast::Node::ParamRef(_)) {
+            record(&self.collations, key, Collation::of(interp, t));
+        }
     }
 
     pub(crate) fn note_operator(&self, expr: &ast::AExpr, op: PgOperatorOid) {
@@ -123,9 +131,9 @@ impl CookLog {
 
 /// A node's type and type modifier (`None`: PG's -1).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Ty {
-    oid: PgTypeOid,
-    typmod: Option<i32>,
+pub(crate) struct Ty {
+    pub(crate) oid: PgTypeOid,
+    pub(crate) typmod: Option<i32>,
 }
 
 /// A transformed expression, as far as `equal()` tells two apart. Two
@@ -133,17 +141,21 @@ struct Ty {
 /// forms aside, which `equal()` ignores).
 #[derive(Clone, Debug)]
 pub(crate) struct Cooked {
-    kind: Kind,
+    pub(crate) kind: Kind,
     /// The node's type (`exprType` / `exprTypmod`), where known. Not
     /// compared: the kind determines it.
-    ty: Option<Ty>,
+    pub(crate) ty: Option<Ty>,
 }
 
 #[derive(Clone, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     /// A column of the relation (a `Var`, by name: the relations compared
     /// share their columns' names and types, not their attnums).
     Var(String),
+    /// What a scope holds — a column of any of its relations, NEW's and
+    /// OLD's among them, a parameter, a variable — with no value known.
+    /// Never equal to anything.
+    Variable(Variable),
     /// A constant of a type, its value in a canonical text form (`None`:
     /// NULL).
     Const(PgTypeOid, Option<String>),
@@ -195,11 +207,20 @@ enum Kind {
     Raw(Option<ast::Node>),
 }
 
+/// See [`Kind::Variable`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Variable {
+    pub(crate) collation: Collation,
+    /// The planner may know its value: a parameter, a column it may replace
+    /// by a subquery's output.
+    pub(crate) may_be_constant: bool,
+}
+
 /// How a [`Kind::Call`] was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CallForm {
+pub(crate) struct CallForm {
     /// `funcvariadic`: its last argument is the variadic array.
-    variadic: bool,
+    pub(crate) variadic: bool,
     /// `COERCE_SQL_SYNTAX` (`EXTRACT(… FROM …)`, `SUBSTRING(…)`): not a
     /// difference `equal()` sees.
     sql_syntax: bool,
@@ -285,7 +306,7 @@ impl Cooked {
     pub(crate) fn fully_cooked(&self) -> bool {
         let all = |args: &[Cooked]| args.iter().all(Cooked::fully_cooked);
         match &self.kind {
-            Kind::Raw(_) => false,
+            Kind::Raw(_) | Kind::Variable(_) => false,
             Kind::Var(_) => true,
             // A constant is canonical only where `literal` knows the
             // input function's canonical form: NULL, an integer, a
@@ -431,7 +452,9 @@ fn cook_under_path(
     inferred.ok()?;
     let cooker = Cooker {
         interp,
-        relid,
+        relation: Some(relid),
+        scope: None,
+        facts: &|_| None,
         log: &log,
     };
     let node = expr.as_ref()?;
@@ -442,13 +465,135 @@ fn cook_under_path(
     })
 }
 
-struct Cooker<'a> {
+pub(crate) struct Cooker<'a> {
     interp: &'a PgCatalog,
-    relid: PgClassOid,
+    /// The relation whose row a stored expression reads; `None` for an
+    /// expression over a scope ([`Self::over_scope`]).
+    relation: Option<PgClassOid>,
+    /// The scope of the others.
+    scope: Option<&'a crate::scope::Scope>,
+    /// What is known of the parts of an expression over a scope.
+    facts: &'a Facts<'a>,
     log: &'a CookLog,
 }
 
 impl Cooker<'_> {
+    /// Analyze `node` over `scope` and cook it with `f`, knowing `facts` of
+    /// its parts. `None` when it doesn't analyze. (Nothing the analysis
+    /// finds is reported or recorded: the expression's own did.)
+    pub(crate) fn over_scope<R>(
+        interp: &PgCatalog,
+        scope: &crate::scope::Scope,
+        node: &ast::Node,
+        facts: &Facts<'_>,
+        f: impl FnOnce(&Cooker<'_>) -> R,
+    ) -> Option<R> {
+        let log = CookLog::default();
+        let null_ctx = crate::nullability::NullabilityContext::default();
+        let ctx = crate::expr::Ctx::new(scope, &null_ctx, interp).cooking(&log);
+        let mut params = crate::param_collector::ParamCollector::default();
+        // (Cooking resolves the operators and the routines again.)
+        let analysis = || {
+            {
+                let _level = crate::resolve::QueryLevel::enter();
+                crate::expr::may_skip(|| {
+                    let goal = crate::expr::TypeGoal::NONE;
+                    crate::expr::infer_expr(Some(node), ctx, &mut params, goal)
+                })
+                .ok()?;
+            }
+            Some(f(&Cooker {
+                interp,
+                relation: None,
+                scope: Some(scope),
+                facts,
+                log: &log,
+            }))
+        };
+        crate::pg_catalog::without_lint_facts(|| crate::ddl::depend::collect(analysis)).0
+    }
+
+    /// The same cooker, knowing `facts` instead.
+    pub(crate) fn knowing<'b>(&'b self, facts: &'b Facts<'b>) -> Cooker<'b> {
+        Cooker { facts, ..*self }
+    }
+
+    /// `node` assigned to a column of type `target` and type modifier
+    /// `typmod` (coerce_to_target_type): coerced to the type, then to its
+    /// length.
+    pub(crate) fn assigned(
+        &self,
+        node: &ast::Node,
+        target: PgTypeOid,
+        typmod: Option<i32>,
+    ) -> Cooked {
+        let c = self.arg(node, Some(target));
+        // (A domain's own type modifier is part of the coercion to it.)
+        match typmod.filter(|_| self.interp.unwrap_domain(target) == target) {
+            Some(typmod) if c.ty.is_some_and(|t| t.typmod != Some(typmod)) => Cooked {
+                kind: Kind::Coerce(target, Box::new(c), false),
+                ty: Some(Ty {
+                    oid: target,
+                    typmod: Some(typmod),
+                }),
+            },
+            _ => c,
+        }
+    }
+
+    /// Whether column `cr` of the scope is read from a row, not replaced by
+    /// a subquery's output.
+    fn is_stored(&self, cr: &ast::ColumnRef) -> bool {
+        let names = crate::expr::extract_string_fields(&cr.fields);
+        let (table, column) = match names.as_slice() {
+            [c] => (None, c.as_str()),
+            [t, c] => (Some(t.as_str()), c.as_str()),
+            _ => return false,
+        };
+        self.scope
+            .and_then(|s| s.resolve_column(table, column, None).ok())
+            .is_some_and(|c| {
+                !c.planned_unknown && c.deferred.substitution == crate::scope::Substitution::Never
+            })
+    }
+
+    /// What `node` is known to be, else what it is over the scope.
+    fn known(&self, node: &ast::Node) -> Option<Cooked> {
+        if self.relation.is_some() {
+            return None;
+        }
+        self.known_as(node, self.ty(node)?)
+    }
+
+    /// [`Self::known`] of a node of type `ty`.
+    fn known_as(&self, node: &ast::Node, ty: Ty) -> Option<Cooked> {
+        if let Some(fact) = (self.facts)(node) {
+            return Some(Cooked {
+                kind: Kind::Const(
+                    ty.oid,
+                    match fact {
+                        Fact::Value(v) => Some(v),
+                        Fact::Null => None,
+                    },
+                ),
+                ty: Some(ty),
+            });
+        }
+        let may_be_constant = match node {
+            ast::Node::ColumnRef(cr) => !self.is_stored(cr),
+            ast::Node::ParamRef(_) => true,
+            _ => return None,
+        };
+        Some(Cooked {
+            kind: Kind::Variable(Variable {
+                collation: recorded(&self.log.collations, &NodeKey::of(node))
+                    .unwrap_or(Collation::Unknown),
+                may_be_constant,
+            }),
+            ty: Some(ty),
+        })
+    }
+
     fn ty(&self, node: &ast::Node) -> Option<Ty> {
         recorded(&self.log.types, &NodeKey::of(node))
     }
@@ -460,8 +605,10 @@ impl Cooker<'_> {
         }
     }
 
-    fn cook(&self, node: &ast::Node) -> Cooked {
-        self.try_cook(node).unwrap_or_else(|| self.raw(node))
+    pub(crate) fn cook(&self, node: &ast::Node) -> Cooked {
+        self.known(node)
+            .or_else(|| self.try_cook(node))
+            .unwrap_or_else(|| self.raw(node))
     }
 
     fn cook_opt(&self, node: Option<&ast::Node>) -> Cooked {
@@ -494,16 +641,25 @@ impl Cooker<'_> {
         let base = self.interp.unwrap_domain(t);
         let value = match text {
             None => None,
-            Some(s) if [oid::INT2, oid::INT4, oid::INT8].contains(&base) => {
-                Some(crate::literal_input::parse_pg_integer(s)?.to_string())
+            Some(s)
+                if [
+                    oid::INT2,
+                    oid::INT4,
+                    oid::INT8,
+                    oid::NUMERIC,
+                    oid::BOOL,
+                    oid::CHAR,
+                ]
+                .contains(&base) =>
+            {
+                Some(crate::eval::input(base, s).value()?.1)
             }
-            Some(s) if base == oid::BOOL => Some(
-                if crate::ddl::reloptions::parse_bool(s)? {
-                    "t"
-                } else {
-                    "f"
-                }
-                .to_owned(),
+            // Evaluating, not comparing what a migration stores: the
+            // session that will read it may have another DateStyle.
+            Some(s) if self.relation.is_none() && base == oid::DATE => Some(
+                crate::eval::input(base, s)
+                    .value()
+                    .map_or_else(|| s.to_owned(), |(_, v)| v),
             ),
             // A reg* input function: the object it names, however it is
             // named (`'r'` and `'public.r'` are one `regclass` constant),
@@ -558,6 +714,17 @@ impl Cooker<'_> {
     /// coerce_type): an untyped literal becomes a constant of the type,
     /// another type is coerced to it. `None`: a pseudo-type or not known.
     fn arg(&self, node: &ast::Node, decl: Option<PgTypeOid>) -> Cooked {
+        // A parameter without a type of its own takes the declared one.
+        if matches!(node, ast::Node::ParamRef(_))
+            && let Some(d) = decl.filter(|d| self.relation.is_none() && !self.is_pseudo(*d))
+            && self.ty(node).is_none_or(|t| t.oid == oid::UNKNOWN)
+        {
+            let ty = Ty {
+                oid: d,
+                typmod: None,
+            };
+            return self.known_as(node, ty).unwrap_or_else(|| self.raw(node));
+        }
         // Of a type the analysis doesn't know: whether PG coerces it isn't
         // known either.
         if decl.is_some_and(|d| !self.is_pseudo(d))
@@ -607,7 +774,7 @@ impl Cooker<'_> {
             // their left operand, never the node itself).
             ast::Node::ColumnRef(cr) => match cr.fields.as_slice() {
                 [Some(ast::Node::String(s))] => {
-                    let attr = self.interp.attribute_by_name(self.relid, &s.sval)?;
+                    let attr = self.interp.attribute_by_name(self.relation?, &s.sval)?;
                     return Some(Cooked {
                         kind: Kind::Var(s.sval.clone()),
                         ty: Some(Ty {
@@ -775,11 +942,7 @@ impl Cooker<'_> {
     fn constant(&self, ac: &ast::AConst) -> Option<Cooked> {
         let (t, value) = match ac.val.as_ref()? {
             _ if ac.isnull => return None,
-            ast::AConstValue::Integer(i) => (oid::INT4, i.ival.to_string()),
-            ast::AConstValue::Float(f) => match f.fval.parse::<i64>() {
-                Ok(i) if !f.fval.contains(['.', 'e', 'E']) => (oid::INT8, i.to_string()),
-                _ => (oid::NUMERIC, f.fval.clone()),
-            },
+            ast::AConstValue::Integer(_) | ast::AConstValue::Float(_) => crate::eval::number(ac)?,
             ast::AConstValue::Boolean(b) => (oid::BOOL, if b.boolval { "t" } else { "f" }.into()),
             // `B'101'` / `X'1F'`: a `bit` constant of that many bits.
             ast::AConstValue::BitString(b) => (BIT, b.bsval.clone()),
@@ -809,10 +972,24 @@ impl Cooker<'_> {
         {
             return self.typmod_cast(tc, tn);
         }
-        let target = crate::nonnull::cast_target(tc, self.interp)?;
+        let target = crate::ddl::util::resolve_type_name(tc.type_name.as_ref()?, self.interp)?;
+        // An array of a domain with a type modifier applies it to each
+        // element (a domain's own is part of the coercion to it).
+        if self
+            .interp
+            .get_type(target)
+            .and_then(|t| t.typelem)
+            .is_some_and(|e| self.interp.effective_typmod(e, None).is_some())
+        {
+            return None;
+        }
         let arg = tc.arg.as_ref()?;
         if let Some((_, text)) = Self::untyped(arg) {
-            return self.literal(target, text);
+            // (A domain's coercion is the cast as written.)
+            return self.literal(target, text).map(|c| match c.kind {
+                Kind::Coerce(t, constant, _) => cast_to(t, *constant),
+                _ => c,
+            });
         }
         if let ast::Node::AArrayExpr(a) = arg {
             let elem = crate::expr::array_element_type(self.interp, target)?;
@@ -848,7 +1025,13 @@ impl Cooker<'_> {
                 }),
             });
         }
-        let c = self.cook(arg);
+        // (A parameter without a type of its own takes the cast's.)
+        let c = match arg {
+            ast::Node::ParamRef(_) if self.ty(arg).is_none_or(|t| t.oid == oid::UNKNOWN) => {
+                self.arg(arg, Some(target))
+            }
+            _ => self.cook(arg),
+        };
         let t = c.ty?;
         if t.oid == oid::UNKNOWN {
             return None;
@@ -868,7 +1051,9 @@ impl Cooker<'_> {
         // already, as it is for a constant or an operator's or function's
         // result.
         let default_typmod = match &c.kind {
-            Kind::Var(_) | Kind::Subscript(..) | Kind::Field(..) => t.typmod.is_none(),
+            Kind::Var(_) | Kind::Variable(_) | Kind::Subscript(..) | Kind::Field(..) => {
+                t.typmod.is_none()
+            }
             Kind::Const(..)
             | Kind::Op(..)
             | Kind::ScalarArrayOp(..)
@@ -1309,7 +1494,7 @@ impl Cooker<'_> {
     }
 }
 
-fn bool_ty() -> Ty {
+pub(crate) fn bool_ty() -> Ty {
     Ty {
         oid: oid::BOOL,
         typmod: None,
@@ -1317,7 +1502,7 @@ fn bool_ty() -> Ty {
 }
 
 /// `c` coerced to `t` (implicitly).
-fn coerced(t: PgTypeOid, c: Cooked) -> Cooked {
+pub(crate) fn coerced(t: PgTypeOid, c: Cooked) -> Cooked {
     Cooked {
         kind: Kind::Coerce(t, Box::new(c), false),
         ty: Some(Ty {
@@ -1338,490 +1523,16 @@ fn cast_to(t: PgTypeOid, c: Cooked) -> Cooked {
     }
 }
 
-/// The planner's constant folding (`eval_const_expressions`, clauses.c) of
-/// a cooked tree, as the relcache applies it to an index's expressions and
-/// predicate (RelationGetIndexExpressions / RelationGetIndexPredicate) —
-/// never to CHECKs, defaults or statistics, which PG compares unfolded.
-///
-/// Only what is certain is folded: a strict routine over a NULL constant,
-/// the built-in integer arithmetic and comparisons and integer / `numeric`
-/// casts over constants, relabelings (stacked ones collapsed), a domain
-/// without constraints, an ARRAY of integer or boolean constants, AND / OR
-/// / NOT and IS [NOT] NULL over constants, `negate_clause`, `bool =
-/// constant`. Whatever else PG folds (SQL function inlining, support
-/// functions, CASE / COALESCE, other types' constants) stays as is and
-/// compares different — never the reverse: two trees equal here are equal
-/// once PG folds them.
-/// (`canonicalize_qual`, which the predicate goes through too, isn't
-/// modeled either.)
-struct Folder<'a> {
-    interp: &'a PgCatalog,
-}
-
-/// `BooleanEqualOperator` / `BooleanNotEqualOperator` (`bool = bool`,
-/// `bool <> bool`).
-const BOOLEAN_EQUAL: u32 = 91;
-const BOOLEAN_NOT_EQUAL: u32 = 85;
-
 /// `bit`.
 const BIT: PgTypeOid = PgTypeOid::from_raw(1560);
 
-/// `FirstNormalObjectId`: below, what initdb made.
-const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
-
-fn constant(t: PgTypeOid, value: Option<String>) -> Cooked {
+pub(crate) fn constant(t: PgTypeOid, value: Option<String>) -> Cooked {
     Cooked {
         kind: Kind::Const(t, value),
         ty: Some(Ty {
             oid: t,
             typmod: None,
         }),
-    }
-}
-
-/// makeBoolConst.
-fn bool_const(value: Option<bool>) -> Cooked {
-    constant(
-        oid::BOOL,
-        value.map(|b| if b { "t" } else { "f" }.to_owned()),
-    )
-}
-
-impl Cooked {
-    /// A non-NULL boolean constant's value.
-    fn as_bool(&self) -> Option<bool> {
-        match &self.kind {
-            Kind::Const(t, Some(v)) if *t == oid::BOOL => match v.as_str() {
-                "t" => Some(true),
-                "f" => Some(false),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn is_null_const(&self) -> bool {
-        matches!(self.kind, Kind::Const(_, None))
-    }
-
-    /// An integer constant's value.
-    fn as_int(&self) -> Option<i128> {
-        match &self.kind {
-            Kind::Const(t, Some(v)) if crate::fold::IntType::of(*t).is_some() => v.parse().ok(),
-            _ => None,
-        }
-    }
-}
-
-impl Folder<'_> {
-    fn fold(&self, c: Cooked) -> Cooked {
-        crate::stack::step(|| self.fold_here(c))
-    }
-
-    fn fold_all(&self, args: Vec<Cooked>) -> Vec<Cooked> {
-        args.into_iter().map(|a| self.fold(a)).collect()
-    }
-
-    fn fold_here(&self, c: Cooked) -> Cooked {
-        let ty = c.ty;
-        match c.kind {
-            Kind::Op(op, args) => {
-                let args = self.fold_all(args);
-                let row = self.interp.pg_operator.get(&op);
-                let result = row
-                    .and_then(|r| r.oprresult)
-                    .filter(|t| !crate::polymorphic::is_polymorphic(*t))
-                    .or(ty.map(|t| t.oid));
-                if let Some(folded) = row
-                    .and_then(|r| r.oprcode)
-                    .and_then(|proc| self.call(proc, result, &args))
-                {
-                    return folded;
-                }
-                // simplify_boolean_equality.
-                if matches!(op.get(), BOOLEAN_EQUAL | BOOLEAN_NOT_EQUAL)
-                    && let [l, r] = args.as_slice()
-                {
-                    let equal = op.get() == BOOLEAN_EQUAL;
-                    if let Some(b) = l.as_bool() {
-                        return self.equal_to(b == equal, r.clone());
-                    }
-                    if let Some(b) = r.as_bool() {
-                        return self.equal_to(b == equal, l.clone());
-                    }
-                }
-                Cooked {
-                    kind: Kind::Op(op, args),
-                    ty,
-                }
-            }
-            Kind::Func(proc, args) => {
-                let args = self.fold_all(args);
-                let result = self
-                    .interp
-                    .pg_proc
-                    .get(&proc)
-                    .map(|r| r.prorettype)
-                    .filter(|t| !crate::polymorphic::is_polymorphic(*t))
-                    .or(ty.map(|t| t.oid));
-                self.call(proc, result, &args).unwrap_or(Cooked {
-                    kind: Kind::Func(proc, args),
-                    ty,
-                })
-            }
-            // ece_generic_processing; the operator over constants isn't
-            // evaluated.
-            Kind::ScalarArrayOp(op, use_or, args) => Cooked {
-                kind: Kind::ScalarArrayOp(op, use_or, self.fold_all(args)),
-                ty,
-            },
-            Kind::Coerce(t, arg, _) => self.coerce(t, self.fold(*arg)),
-            Kind::Array(elem, elems) => {
-                let elems = self.fold_all(elems);
-                self.array(elem, &elems, ty).unwrap_or(Cooked {
-                    kind: Kind::Array(elem, elems),
-                    ty,
-                })
-            }
-            Kind::Bool(op, args) if op == ast::BoolExprType::NotExpr as u8 => {
-                match <[_; 1]>::try_from(args) {
-                    Ok([arg]) => self.negate(self.fold(arg)),
-                    Err(args) => Cooked {
-                        kind: Kind::Bool(op, args),
-                        ty,
-                    },
-                }
-            }
-            Kind::Bool(op, args) => self.and_or(op == ast::BoolExprType::AndExpr as u8, args),
-            Kind::NullTest(is_null, arg) => {
-                let arg = self.fold(*arg);
-                if !self.is_row(&arg) {
-                    // A constant, or what is never NULL (expr_is_nonnullable,
-                    // without a planner root: no column is).
-                    let non_null = match &arg.kind {
-                        Kind::Const(_, v) => Some(v.is_some()),
-                        Kind::Array(..) | Kind::NullTest(..) => Some(true),
-                        _ => None,
-                    };
-                    if let Some(non_null) = non_null {
-                        return bool_const(Some(non_null != is_null));
-                    }
-                }
-                Cooked {
-                    kind: Kind::NullTest(is_null, Box::new(arg)),
-                    ty,
-                }
-            }
-            // Not folded (PG folds a CASE, a COALESCE… over constants): such
-            // a tree compares different, never wrongly equal.
-            kind @ (Kind::Var(_)
-            | Kind::Const(..)
-            | Kind::Raw(_)
-            | Kind::Case(..)
-            | Kind::Coalesce(..)
-            | Kind::MinMax(..)
-            | Kind::NullIf(..)
-            | Kind::Distinct(..)
-            | Kind::Row(..)
-            | Kind::BoolTest(..)
-            | Kind::Collate(..)
-            | Kind::Subscript(..)
-            | Kind::Field(..)
-            | Kind::Call(..)) => Cooked { kind, ty },
-        }
-    }
-
-    /// Whether `c` is of a row type (`type_is_rowtype`: NullTest's
-    /// `argisrow`); unknown counts as one, which nothing folds.
-    fn is_row(&self, c: &Cooked) -> bool {
-        let Some(t) = c.ty else {
-            return true;
-        };
-        let base = self.interp.unwrap_domain(t.oid);
-        base == oid::RECORD
-            || self
-                .interp
-                .get_type(base)
-                .is_none_or(|ty| ty.typtype == TypType::Composite)
-    }
-
-    /// evaluate_function: routine `proc`, returning `result`, over the
-    /// folded `args` — NULL when it is strict and one is a NULL constant,
-    /// its value when it is built-in integer arithmetic over constants.
-    fn call(&self, proc: PgProcOid, result: Option<PgTypeOid>, args: &[Cooked]) -> Option<Cooked> {
-        let row = self.interp.pg_proc.get(&proc)?;
-        if row.proretset || row.prorettype == oid::RECORD {
-            return None;
-        }
-        if row.proisstrict && args.iter().any(Cooked::is_null_const) {
-            return Some(constant(result?, None));
-        }
-        if row.provolatile != crate::pg_catalog::ProVolatile::Immutable
-            || proc.get() >= FIRST_NORMAL_OBJECT_ID
-            || self.interp.namespace_name(row.pronamespace) != Some("pg_catalog")
-        {
-            return None;
-        }
-        let ints = args
-            .iter()
-            .map(Cooked::as_int)
-            .collect::<Option<Vec<_>>>()?;
-        if row.prorettype == oid::BOOL
-            && let [a, b] = ints.as_slice()
-        {
-            return crate::fold::int_comparison(&row.proname, *a, *b).map(|v| bool_const(Some(v)));
-        }
-        let ret = crate::fold::IntType::of(row.prorettype)?;
-        match crate::fold::int_function(&row.proname, &ints, ret)? {
-            Ok(crate::fold::Value::Int(v, _)) => {
-                Some(constant(row.prorettype, Some(v.to_string())))
-            }
-            // An error (an overflow) is left to execution.
-            _ => None,
-        }
-    }
-
-    /// `other = b` simplified (simplify_boolean_equality): `other` itself when
-    /// `b` is true, else `NOT other` (negate_clause).
-    fn equal_to(&self, b: bool, other: Cooked) -> Cooked {
-        if b { other } else { self.negate(other) }
-    }
-
-    /// negate_clause: `NOT c`, pushed down where PG does.
-    fn negate(&self, c: Cooked) -> Cooked {
-        use ast::BoolExprType::{AndExpr, NotExpr, OrExpr};
-        let negator =
-            |op: &PgOperatorOid| self.interp.pg_operator.get(op).and_then(|r| r.oprnegate);
-        let kind = match &c.kind {
-            Kind::Const(t, v)
-                if *t == oid::BOOL && v.as_deref().is_none_or(|v| v == "t" || v == "f") =>
-            {
-                return bool_const(v.as_deref().map(|v| v == "f"));
-            }
-            Kind::Op(op, args) => negator(op).map(|n| Kind::Op(n, args.clone())),
-            Kind::ScalarArrayOp(op, use_or, args) => {
-                negator(op).map(|n| Kind::ScalarArrayOp(n, !use_or, args.clone()))
-            }
-            // make_orclause / make_andclause: not flattened.
-            Kind::Bool(op, args) if *op == AndExpr as u8 || *op == OrExpr as u8 => {
-                let flipped = if *op == AndExpr as u8 {
-                    OrExpr
-                } else {
-                    AndExpr
-                };
-                Some(Kind::Bool(
-                    flipped as u8,
-                    args.iter().map(|a| self.negate(a.clone())).collect(),
-                ))
-            }
-            Kind::Bool(op, args) if *op == NotExpr as u8 && args.len() == 1 => {
-                return args[0].clone();
-            }
-            Kind::NullTest(is_null, arg) if !self.is_row(arg) => {
-                Some(Kind::NullTest(!is_null, arg.clone()))
-            }
-            _ => None,
-        };
-        match kind {
-            Some(kind) => Cooked { kind, ty: c.ty },
-            // What negate_clause can't push into gets a NOT.
-            None => Cooked {
-                kind: Kind::Bool(NotExpr as u8, vec![c]),
-                ty: Some(bool_ty()),
-            },
-        }
-    }
-
-    /// simplify_and_arguments / simplify_or_arguments over the folded
-    /// arguments: nested ANDs (ORs) flattened, TRUE (FALSE) dropped, FALSE
-    /// (TRUE) deciding, NULLs reduced to one NULL constant at the end; no
-    /// argument left is TRUE (FALSE), one is itself.
-    fn and_or(&self, is_and: bool, args: Vec<Cooked>) -> Cooked {
-        let op = if is_and {
-            ast::BoolExprType::AndExpr
-        } else {
-            ast::BoolExprType::OrExpr
-        } as u8;
-        let mut pending: std::collections::VecDeque<Cooked> = self.fold_all(args).into();
-        let mut out = Vec::new();
-        let mut have_null = false;
-        while let Some(arg) = pending.pop_front() {
-            if let Kind::Bool(k, sub) = &arg.kind
-                && *k == op
-            {
-                for s in sub.iter().rev() {
-                    pending.push_front(s.clone());
-                }
-                continue;
-            }
-            if arg.is_null_const() && arg.ty.is_some_and(|t| t.oid == oid::BOOL) {
-                have_null = true;
-                continue;
-            }
-            match arg.as_bool() {
-                Some(b) if b != is_and => return bool_const(Some(b)),
-                Some(_) => continue,
-                None => out.push(arg),
-            }
-        }
-        if have_null {
-            out.push(bool_const(None));
-        }
-        match out.len() {
-            0 => bool_const(Some(is_and)),
-            1 => out.pop().expect("one argument"),
-            _ => Cooked {
-                kind: Kind::Bool(op, out),
-                ty: Some(bool_ty()),
-            },
-        }
-    }
-
-    /// `arg` (folded) coerced to `t`: a constant converted where PG's
-    /// coercion folds it — a relabeling (between `text`, `varchar` and
-    /// `bpchar`, or a domain and its base), an integer / `numeric` cast
-    /// function, a strict cast function over NULL; a domain without
-    /// constraints is a relabeling (eval_const_expressions'
-    /// CoerceToDomain).
-    fn coerce(&self, t: PgTypeOid, arg: Cooked) -> Cooked {
-        let unfolded = |arg: Cooked| coerced(t, arg);
-        let is_domain = self
-            .interp
-            .get_type(t)
-            .is_some_and(|ty| ty.typtype == TypType::Domain);
-        if is_domain {
-            let base = self.interp.unwrap_domain(t);
-            let Some(arg_ty) = arg.ty else {
-                return unfolded(arg);
-            };
-            // Coerced to the base type first (coerce_to_domain).
-            let inner = if self.interp.unwrap_domain(arg_ty.oid) == base {
-                match &arg.kind {
-                    Kind::Const(_, v) => constant(base, v.clone()),
-                    _ if self.is_relabel(t, Some(arg_ty)) => return self.relabel(t, arg),
-                    _ => return unfolded(arg),
-                }
-            } else {
-                self.coerce(base, arg.clone())
-            };
-            return match inner.kind {
-                Kind::Const(_, v)
-                    if !crate::ddl::tables::domain_has_constraints(self.interp, t) =>
-                {
-                    constant(t, v)
-                }
-                Kind::Const(..) => unfolded(inner),
-                _ => unfolded(arg),
-            };
-        }
-        let Kind::Const(arg_t, value) = &arg.kind else {
-            if self.is_relabel(t, arg.ty) {
-                return self.relabel(t, arg);
-            }
-            return unfolded(arg);
-        };
-        // A domain's value relabeled to its base first.
-        let source = self.interp.unwrap_domain(*arg_t);
-        if source == t {
-            return constant(t, value.clone());
-        }
-        let text_like = [oid::TEXT, oid::VARCHAR, oid::BPCHAR];
-        let numbers = [oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC];
-        use crate::coerce::{CoercionContext, CoercionPath, coercion_pathway};
-        match coercion_pathway(t, source, CoercionContext::Explicit, self.interp) {
-            Some(CoercionPath::Relabel) if value.is_none() => constant(t, None),
-            Some(CoercionPath::Relabel)
-                if text_like.contains(&source) && text_like.contains(&t) =>
-            {
-                constant(t, value.clone())
-            }
-            Some(CoercionPath::Func) => {
-                let Some(func) = self
-                    .interp
-                    .cast_by_pair
-                    .get(&(source, t))
-                    .and_then(|c| self.interp.pg_cast.get(c))
-                    .and_then(|c| c.castfunc)
-                    .and_then(|f| self.interp.pg_proc.get(&f))
-                else {
-                    return unfolded(arg);
-                };
-                let builtin = func.oid.get() < FIRST_NORMAL_OBJECT_ID
-                    && func.provolatile == crate::pg_catalog::ProVolatile::Immutable;
-                match value {
-                    None if func.proisstrict => constant(t, None),
-                    Some(v) if builtin && numbers.contains(&source) && numbers.contains(&t) => {
-                        let from = match crate::fold::IntType::of(source) {
-                            Some(it) => v.parse().ok().map(|i| crate::fold::Value::Int(i, it)),
-                            None => Some(crate::fold::Value::Numeric(v.clone())),
-                        };
-                        match from.and_then(|f| crate::fold::convert(&f, t, None, self.interp)) {
-                            Some(Ok(crate::fold::Value::Int(i, _))) => {
-                                constant(t, Some(i.to_string()))
-                            }
-                            Some(Ok(crate::fold::Value::Numeric(n))) => constant(t, Some(n)),
-                            _ => unfolded(arg),
-                        }
-                    }
-                    _ => unfolded(arg),
-                }
-            }
-            _ => unfolded(arg),
-        }
-    }
-
-    /// Whether coercing a value of type `src` to `t` is a `RelabelType`
-    /// once folded: a binary coercion, or a domain over `src`'s base
-    /// without constraints (CoerceToDomain → applyRelabelType).
-    fn is_relabel(&self, t: PgTypeOid, src: Option<Ty>) -> bool {
-        use crate::coerce::{CoercionContext, CoercionPath, coercion_pathway};
-        let Some(src) = src else {
-            return false;
-        };
-        let is_domain = self
-            .interp
-            .get_type(t)
-            .is_some_and(|ty| ty.typtype == TypType::Domain);
-        if is_domain {
-            self.interp.unwrap_domain(t) == self.interp.unwrap_domain(src.oid)
-                && !crate::ddl::tables::domain_has_constraints(self.interp, t)
-        } else {
-            coercion_pathway(t, src.oid, CoercionContext::Explicit, self.interp)
-                == Some(CoercionPath::Relabel)
-        }
-    }
-
-    /// applyRelabelType: `arg` relabeled to `t` — the relabelings already
-    /// on it stripped, and none at all when what is left is of type `t`
-    /// (with the default type modifier).
-    fn relabel(&self, t: PgTypeOid, arg: Cooked) -> Cooked {
-        let mut arg = arg;
-        while let Kind::Coerce(d, inner, _) = &arg.kind
-            && self.is_relabel(*d, inner.ty)
-        {
-            arg = (**inner).clone();
-        }
-        match arg.ty {
-            Some(ty) if ty.oid == t && ty.typmod.is_none() => arg,
-            _ => coerced(t, arg),
-        }
-    }
-
-    /// An ARRAY of constants is evaluated (ece_evaluate_expr): its value in
-    /// `array_out`'s form, for integer and boolean elements.
-    fn array(&self, elem: PgTypeOid, elems: &[Cooked], ty: Option<Ty>) -> Option<Cooked> {
-        if ![oid::INT2, oid::INT4, oid::INT8, oid::BOOL].contains(&elem) {
-            return None;
-        }
-        let mut items = Vec::new();
-        for e in elems {
-            match &e.kind {
-                Kind::Const(t, v) if *t == elem => items.push(v.as_deref().unwrap_or("NULL")),
-                _ => return None,
-            }
-        }
-        let array = ty?.oid;
-        Some(constant(array, Some(format!("{{{}}}", items.join(",")))))
     }
 }
 
@@ -1872,7 +1583,7 @@ fn cook_index_expr(
     expr: Option<&ast::Node>,
 ) -> Option<Cooked> {
     let cooked = cook(interp, rel, expr, None)?;
-    Some(Folder { interp }.fold(cooked))
+    Some(crate::eval::Folder::leniently(interp, &cooked))
 }
 
 /// Whether two index expressions (or predicates), over relations `rel_a`
@@ -1912,7 +1623,7 @@ pub(crate) fn index_predicate_is_true(
     rel: PgClassOid,
     pred: Option<&ast::Node>,
 ) -> bool {
-    cook_index_expr(interp, rel, pred).is_some_and(|c| c.as_bool() == Some(true))
+    cook_index_expr(interp, rel, pred).is_some_and(|c| crate::eval::is_true(&c))
 }
 
 // ─── Deparsing (ruleutils) ─────────────────────────────────────────────────
@@ -2457,6 +2168,8 @@ impl<'a> Printer<'a> {
     fn write(&self, buf: &mut String, c: &Cooked, show: bool) -> Option<()> {
         match &c.kind {
             Kind::Var(name) => buf.push_str(&typedpg_core::quote_identifier(name)),
+            // (Only of an expression over a scope, which nothing prints.)
+            Kind::Variable(_) => return None,
             Kind::Const(t, value) => buf.push_str(&self.constant(*t, value.as_deref(), true)),
             Kind::Coerce(t, arg, explicit) => {
                 if !explicit && !show {
@@ -2751,6 +2464,7 @@ mod tests {
         db.apply_sql(
             "CREATE FUNCTION pos(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0';
              CREATE DOMAIN dbool AS bool;
+             CREATE DOMAIN short AS varchar(2);
              CREATE TABLE t (a int, b smallint, c varchar(10), d text, f bool, bd dbool);",
         )
         .unwrap();
@@ -2759,6 +2473,14 @@ mod tests {
             ("pos(b)", "pos((b)::integer)"),
             ("c = 'x'", "((c)::text = 'x'::text)"),
             ("bd AND f", "(bd AND f)"),
+            (
+                "d <> 'abc'::short",
+                "(d <> (('abc'::character varying)::short)::text)",
+            ),
+            (
+                "bd = 't'::dbool",
+                "((bd)::boolean = ((true)::dbool)::boolean)",
+            ),
             (
                 "COALESCE(a, b, 0) > 0",
                 "(COALESCE(a, (b)::integer, 0) > 0)",

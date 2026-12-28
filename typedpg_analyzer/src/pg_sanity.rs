@@ -3372,7 +3372,7 @@ fn within_bounds(
 /// caller.
 fn check_error_prefix(
     our_msg: &str,
-    our_code: Option<&'static str>,
+    our_code: Option<&str>,
     pg_err: &postgres::Error,
     sql: &str,
     kind: &str,

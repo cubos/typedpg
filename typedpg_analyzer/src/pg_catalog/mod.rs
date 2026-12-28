@@ -37,6 +37,8 @@ pub(crate) mod oid {
     use crate::oid::PgTypeOid;
 
     pub const BOOL: PgTypeOid = PgTypeOid::from_raw(16);
+    /// `"char"`.
+    pub const CHAR: PgTypeOid = PgTypeOid::from_raw(18);
     pub const NAME: PgTypeOid = PgTypeOid::from_raw(19);
     pub const INT8: PgTypeOid = PgTypeOid::from_raw(20);
     pub const INT2: PgTypeOid = PgTypeOid::from_raw(21);
@@ -3655,6 +3657,16 @@ thread_local! {
     /// outside `query_view`.
     static LINT_FACTS: std::cell::RefCell<Option<LintFacts>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, an analysis of what the query's own already covers, recording
+/// none of those facts: what one is told of an expression (a group's, a
+/// row's) the other may not be.
+pub(crate) fn without_lint_facts<R>(f: impl FnOnce() -> R) -> R {
+    let before = LINT_FACTS.take();
+    let out = f();
+    LINT_FACTS.set(before);
+    out
 }
 
 /// Run `f`, collecting the column-binding and `CASE` condition facts it

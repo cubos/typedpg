@@ -88,11 +88,11 @@ say "configuring (no ICU, readline, compression or SSL)"
 )
 
 say "generating headers and parsers"
-make -s -C "$src/src/backend" generated-headers >/dev/null
-make -s -C "$src/src/backend/utils" fmgr-stamp >/dev/null
-make -s -C "$src/src/backend/parser" gram.c scan.c >/dev/null
-make -s -C "$src/src/common" kwlist_d.h >/dev/null
-make -s -C "$src/src/pl/plpgsql/src" \
+make -j "$(nproc)" -s -C "$src/src/backend" generated-headers >/dev/null
+make -j "$(nproc)" -s -C "$src/src/backend/utils" fmgr-stamp >/dev/null
+make -j "$(nproc)" -s -C "$src/src/backend/parser" gram.c scan.c >/dev/null
+make -j "$(nproc)" -s -C "$src/src/common" kwlist_d.h >/dev/null
+make -j "$(nproc)" -s -C "$src/src/pl/plpgsql/src" \
 	pl_gram.c pl_gram.h plerrcodes.h \
 	pl_reserved_kwlist_d.h pl_unreserved_kwlist_d.h >/dev/null
 
@@ -187,18 +187,14 @@ EOF
 	} >"$work/compile-files"
 )
 
-: >"$work/deps"
 (
 	cd "$crate"
-	while IFS= read -r f; do
-		gcc -MM -std=gnu11 -D_GNU_SOURCE \
-			-Ipostgres/include \
-			-Ipostgres/src/backend/parser \
-			-Ipostgres/src/pl/plpgsql/src \
-			-Icsrc \
-			"$f" >>"$work/deps" || fail "gcc -MM failed on $f"
-	done <"$work/compile-files"
-)
+	xargs gcc -MM -std=gnu11 -D_GNU_SOURCE \
+		-Ipostgres/include \
+		-Ipostgres/src/backend/parser \
+		-Ipostgres/src/pl/plpgsql/src \
+		-Icsrc <"$work/compile-files" >"$work/deps"
+) || fail "gcc -MM failed"
 
 tr '\\' ' ' <"$work/deps" | tr ' ' '\n' |
 	sed -n 's|^postgres/include/||p' | grep -v '^$' | sort -u >"$work/needed"

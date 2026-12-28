@@ -814,7 +814,7 @@ fn dummy_input_pseudo_type(t: PgTypeOid, snapshot: &PgCatalog) -> Option<bool> {
 /// the value already has, which keeps its state — none included; any other
 /// coercion is a node over the value, deriving its own (a value without a
 /// collation takes the type's default). A CoerceToDomain takes the
-/// domain's collation when it differs from its base type's, and passes its
+/// domain's collation unless it is the default one, and passes its
 /// input's state through otherwise (assign_collations_walker).
 fn cast_collation(
     inner: &ExprType,
@@ -829,10 +829,13 @@ fn cast_collation(
     if base == target {
         return derive_collation([inner], target, snapshot);
     }
-    let typcollation = |t| snapshot.get_type(t).and_then(|t| t.typcollation);
-    if typcollation(target) != typcollation(base) {
+    let domain_collation = snapshot
+        .get_type(target)
+        .and_then(|t| t.typcollation)
+        .filter(|c| *c != super::DEFAULT_COLLATION);
+    if domain_collation.is_some() {
         return Ok(super::DerivedCollation {
-            collation: typcollation(target),
+            collation: domain_collation,
             explicit: false,
             missing: None,
         });

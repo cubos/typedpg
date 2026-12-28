@@ -15,6 +15,8 @@
 #include "pgtime.h"
 #include "utils/guc.h"
 
+#include "shim_internal.h"
+
 #include <stdlib.h>
 
 char	   *application_name = NULL;
@@ -70,7 +72,9 @@ char	   *GUC_check_errhint_string = NULL;
 void
 typedpg_unavailable(const char *name)
 {
-	elog(ERROR, "typedpg: %s is not available outside a server", name);
+	ereport(ERROR,
+			(errcode(ERRCODE_TYPEDPG_UNAVAILABLE),
+			 errmsg_internal("typedpg: %s is not available outside a server", name)));
 	pg_unreachable();
 }
 
