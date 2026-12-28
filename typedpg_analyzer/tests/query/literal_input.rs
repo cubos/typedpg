@@ -760,6 +760,12 @@ fn money_rejects_out_of_range_values() {
          '92233720368547758.074'::money AS x",
     )
     .unwrap();
+    // What isn't a digit may be a currency's symbol, which has no bracket.
+    db.analyze("SELECT '12 EUR'::money AS v").unwrap();
+    assert_first_line!(
+        db.analyze("SELECT '(1,2]'::money"),
+        "invalid input syntax for type money: \"(1,2]\""
+    );
 }
 
 /// parse_snapshot checks xmin and xmax with FullTransactionIdIsValid, which

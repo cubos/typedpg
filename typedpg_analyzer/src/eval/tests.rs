@@ -260,7 +260,7 @@ fn what_is_not_certain_is_unknown() {
         // by dots; what isn't a digit may be a currency.
         "'92233720368547758.08'::money",
         "'1.2.3'::money",
-        "'(1,2]'::money",
+        "'12 EUR'::money",
         // A domain's CHECK may refuse the value.
         "50::small",
         // A budget.

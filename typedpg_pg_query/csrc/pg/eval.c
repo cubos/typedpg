@@ -210,7 +210,9 @@ GetCurrentTransactionStartTimestamp(void)
 
 /*
  * A currency symbol may be about anything, before or after the amount: only
- * where there is none, or no amount, does a literal read the same everywhere.
+ * where there is none, or no amount, does a literal read the same everywhere —
+ * or where it holds what no locale's symbol, sign or separator is, and none
+ * reads.
  */
 struct lconv *
 PGLC_localeconv(void)
@@ -218,6 +220,7 @@ PGLC_localeconv(void)
 	const char *amount = typedpg_money_literal;
 
 	if (amount && strpbrk(amount, "0123456789") &&
+		!strpbrk(amount, "[]{}<>|\\!?#%&*=@^_~`\";:") &&
 		amount[strspn(amount, "0123456789+-.,() \t\n\r\v\f")] != '\0')
 		typedpg_unavailable("the currency symbol");
 	world_read = true;
