@@ -85,6 +85,13 @@ typedpg_need_offsets(const pg_tz *tz)
 bool
 typedpg_may_be_zone_abbrev(const char *abbrev)
 {
+	/*
+	 * A zone with no letters for a time names it by its offset ("-03",
+	 * "+0530": tzdata's %z), and typedpg_zone_abbrevs has the letters only.
+	 */
+	if ((abbrev[0] == '+' || abbrev[0] == '-') &&
+		isdigit((unsigned char) abbrev[1]))
+		return true;
 	if (!is_among(abbrev, typedpg_zone_abbrevs, typedpg_zone_abbrevs_count))
 		return false;
 	/* Any offset does, when the server's own table has one. */

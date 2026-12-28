@@ -424,6 +424,13 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
     const NOON: &str = "'2024-02-03 12:00+00'::timestamptz::text";
     const LOCAL: &str = "'2024-02-03 12:00'::timestamptz = '2024-02-03 15:00+00'";
     const LOCAL_TIME: &str = "'12:00'::timetz::text";
+    // An abbreviation of the session's zone where it has no letters for its
+    // time, else POSIX's offset, west of Greenwich.
+    const NAMED: &str =
+        "'2024-02-03 12:00+00'::timestamptz AT TIME ZONE '-03' = '2024-02-03 09:00'::timestamp";
+    const NAMED_TIME: &str = "('12:00+00'::timetz AT TIME ZONE '-03')::text";
+    const TRUNCATED: &str = "date_trunc('day', '2024-02-03 23:30+00'::timestamptz, '-03') \
+                             = '2024-02-03 21:00+00'";
     // `initdb` writes DateStyle and TimeZone after the machine's locale and
     // zone: only what is the same under all of them is certain.
     check(
@@ -440,6 +447,13 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             (NOON, "unknown"),
             (LOCAL, "unknown"),
             (LOCAL_TIME, "unknown"),
+            (NAMED, "unknown"),
+            (NAMED_TIME, "unknown"),
+            (TRUNCATED, "unknown"),
+            (
+                "('2024-02-03 12:00+00'::timestamptz AT TIME ZONE '+0530')::text",
+                "unknown",
+            ),
             ("'12:00-03'::timetz::text", "12:00:00-03"),
             (
                 "'2024-02-03 12:00+00'::timestamptz = '2024-02-03 15:00+03'",
@@ -462,7 +476,17 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
             (NOON, "03/02/2024 09:00:00 -03"),
             (LOCAL, "true"),
             (LOCAL_TIME, "12:00:00-03"),
+            (NAMED, "true"),
+            (NAMED_TIME, "09:00:00-03"),
         ],
+    );
+    check(
+        "ALTER DATABASE postgres SET timezone = 'America/Sao_Paulo';",
+        &[(NAMED, "unknown"), (NAMED_TIME, "unknown")],
+    );
+    check(
+        "ALTER DATABASE postgres SET timezone = 'UTC';",
+        &[(NAMED, "false"), (NAMED_TIME, "15:00:00+03")],
     );
     // The migrations' own session isn't the application's.
     check(

@@ -372,6 +372,9 @@ fn having_false_over_no_rows_proves_rows() {
         "rank(1) WITHIN GROUP (ORDER BY a) > 0",
         // Its offset is the server's TimeZone.
         "count(*) > 0 OR '12:00'::timetz::text <> '12:00:00+00'",
+        // `-03` names an offset east or west by it.
+        "count(*) > 0 OR (timestamptz '2024-02-03 12:00+00' AT TIME ZONE '-03') \
+         <> timestamp '2024-02-03 15:00'",
     ] {
         assert_nullable(
             &db,
