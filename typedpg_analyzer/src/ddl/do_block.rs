@@ -5,10 +5,10 @@
 //! in order for as long as what they do is certain: SQL statements that
 //! don't read the block's variables, `EXECUTE` of a string whose value it
 //! knows, `PERFORM`, `RAISE`, assignments, nested `BEGIN ... END` blocks,
-//! `RETURN`, an `IF`, `CASE` or `EXIT WHEN` whose condition it can decide,
-//! and loops, iteration by iteration: `LOOP`, `WHILE`, `FOR i IN 1..3`,
-//! `FOREACH x [SLICE n] IN ARRAY <known array>`, `FOR r IN SELECT * FROM
-//! (VALUES ...)`.
+//! `RETURN`, an `IF` or `EXIT WHEN` whose condition it can decide, and loops
+//! over values it knows, iteration by iteration: `FOR i IN 1..3`, `FOREACH x
+//! [SLICE n] IN ARRAY <known array>`, `FOR r IN SELECT * FROM (VALUES ...)`.
+//! `LOOP`, `WHILE` and `CASE` are not followed.
 //!
 //! A variable has the values it may hold ([`super::symbolic`]), and an
 //! expression gives, for each, what [`crate::eval`] says: what it folds is
@@ -90,6 +90,8 @@ struct Variable {
     type_name: Option<String>,
     /// The declared type (`None` for records and rows).
     ty: Option<Type>,
+    /// `NOT NULL`.
+    notnull: bool,
     /// The DEFAULT expression (`default_val`).
     default: Option<String>,
     /// The current value (see [`Val`]); NULL to start with.
@@ -118,7 +120,11 @@ impl Variable {
         self.record = None;
         self.value = Val::any();
         if let Some(ty) = self.ty {
-            self.value = value.assigned_to(ty, interp)?;
+            let value = value.assigned_to(ty, interp)?;
+            if self.notnull && value.as_known() == Some(&None) {
+                return Err(Failure::null_in_not_null_variable(&self.name));
+            }
+            self.value = value;
         }
         Ok(())
     }
@@ -446,6 +452,7 @@ fn variables(function: &plpgsql::Function) -> Vec<Variable> {
                     let typmod = (t.atttypmod >= 0).then_some(t.atttypmod);
                     Some((PgTypeOid::new(t.typoid)?, typmod))
                 }),
+                notnull: matches!(datum, Datum::Var(v) if v.notnull),
                 default: default.map(|e| e.query.clone()),
                 // A variable starts out NULL; its DEFAULT is evaluated at
                 // block entry.
@@ -1186,9 +1193,6 @@ impl Run {
                 }
                 _ => self.unknown(interp, stmt),
             },
-            Stmt::While(s) => self.repeat(interp, stmt, s.label.as_ref(), s.cond.as_ref(), &s.body),
-            Stmt::Loop(s) => self.repeat(interp, stmt, s.label.as_ref(), None, &s.body),
-            Stmt::Case(s) => self.case_statement(interp, stmt, s),
             Stmt::Call(s) => self.call(interp, stmt, s),
             // _SPI_commit / _SPI_rollback: an atomic context can't end its
             // transaction.
@@ -1295,76 +1299,6 @@ impl Run {
             };
         }
         Ok(Some(values))
-    }
-
-    /// `WHILE condition LOOP`, or a plain `LOOP`, for as long as whether it
-    /// goes on is known.
-    fn repeat(
-        &mut self,
-        interp: &mut PgCatalog,
-        stmt: &Stmt,
-        label: Option<&String>,
-        condition: Option<&plpgsql::Expr>,
-        body: &[Stmt],
-    ) -> Result<Flow, DdlError> {
-        let ours = |l: &Option<String>| l.is_none() || l.as_ref() == label;
-        for _ in 0..MAX_ITERATIONS {
-            if !may_iterate(1) {
-                break;
-            }
-            if condition.is_some() {
-                match self.holds(interp, expr_query(condition))? {
-                    Some(true) => {}
-                    Some(false) => return Ok(Flow::Done),
-                    None => return self.unknown(interp, stmt),
-                }
-            }
-            match self.statements(interp, body)? {
-                Flow::Done => {}
-                Flow::Continue(l) if ours(&l) => {}
-                Flow::Exit(l) if ours(&l) => return Ok(Flow::Done),
-                // The remaining iterations may run.
-                Flow::Unknown => {
-                    self.unknown(interp, stmt)?;
-                    return Ok(Flow::Unknown);
-                }
-                other => return Ok(other),
-            }
-        }
-        self.unknown(interp, stmt)
-    }
-
-    /// `CASE` (exec_stmt_case): the first WHEN that holds selects its
-    /// statements; with none, and no ELSE, it fails.
-    fn case_statement(
-        &mut self,
-        interp: &mut PgCatalog,
-        stmt: &Stmt,
-        s: &plpgsql::StmtCase,
-    ) -> Result<Flow, DdlError> {
-        let before = self.clone();
-        if let Some(query) = expr_query(s.t_expr.as_ref()) {
-            let value = self.value(interp, query)?;
-            // (Its variable takes the type of the value.)
-            if let Some(v) = self.variable_mut(s.t_varno) {
-                v.ty = value.ty.map(|t| (t, None));
-                v.value = value.val;
-            }
-        }
-        for when in &s.case_when_list {
-            match self.holds(interp, expr_query(when.expr.as_ref()))? {
-                Some(true) => return self.statements(interp, &when.stmts),
-                Some(false) => {}
-                None => {
-                    *self = before;
-                    return self.unknown(interp, stmt);
-                }
-            }
-        }
-        if !s.have_else {
-            return Err(DdlError::UnsupportedDdl("case not found".into()));
-        }
-        self.statements(interp, &s.else_stmts)
     }
 
     /// Run a loop over values the analyzer knows, iteration by iteration

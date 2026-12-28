@@ -986,12 +986,25 @@ pub(crate) fn expression_column(
 /// A boolean constant true as transformExpr leaves it: `true`, or a typed
 /// literal of boolean (`'t'::boolean`, `boolean 'yes'`).
 fn is_true_constant(node: &ast::Node, db: &PgCatalog) -> bool {
+    // A literal coerced to `boolean` is a Const; a cast of a typed constant
+    // (`1::bool`) is a function call and one to a domain a CoerceToDomain,
+    // which make_ands_implicit keeps.
     let literal = match node {
-        ast::Node::TypeCast(tc) => tc.arg.as_ref(),
+        ast::Node::TypeCast(tc)
+            if crate::nonnull::cast_target(tc, db) == Some(crate::pg_catalog::oid::BOOL) =>
+        {
+            tc.arg.as_ref()
+        }
+        ast::Node::TypeCast(_) => None,
         node => Some(node),
     };
-    matches!(literal, Some(ast::Node::AConst(_)))
-        && crate::eval::truth(Some(node), db, &|_| None) == Some(Some(true))
+    matches!(
+        literal,
+        Some(ast::Node::AConst(c)) if matches!(
+            c.val,
+            Some(ast::AConstValue::Boolean(_) | ast::AConstValue::String(_))
+        )
+    ) && crate::eval::truth(Some(node), db, &|_| None) == Some(Some(true))
 }
 
 pub(crate) fn define_constraint_index(

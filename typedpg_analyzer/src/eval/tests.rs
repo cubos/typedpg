@@ -692,3 +692,160 @@ fn an_execution_runs_stable_functions() {
     #[cfg(feature = "pg_sanity")]
     check_on_server(&constants);
 }
+
+/// Arrays are taken apart and joined here, not by PostgreSQL's functions:
+/// random expressions of them give what a server does.
+#[cfg(feature = "pg_sanity")]
+#[test]
+fn array_operations_give_what_postgresql_gives() {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    const CASES: usize = 4000;
+    fn element(text: bool, rng: &mut StdRng) -> String {
+        const WORDS: &[&str] = &["a", "", "NULL", "b c", r#"q"\\"#, "{x,y}", "é", "Z"];
+        match (rng.random_range(0..6), text) {
+            (0, _) => "NULL".to_owned(),
+            (_, true) => format!("'{}'", WORDS[rng.random_range(0..WORDS.len())]),
+            (_, false) => rng.random_range(-3..4).to_string(),
+        }
+    }
+    /// A one-dimensional array, or one of `rows` rows of `columns`.
+    fn array(text: bool, nested: bool, rng: &mut StdRng) -> String {
+        let t = if text { "text" } else { "int4" };
+        let constructed = |n: usize, rng: &mut StdRng| {
+            let items: Vec<String> = (0..n).map(|_| element(text, rng)).collect();
+            format!("ARRAY[{}]", items.join(", "))
+        };
+        let lower = rng.random_range(-2..4);
+        let kind = if nested { 3..8 } else { 0..12 };
+        match rng.random_range(kind) {
+            0 => format!("NULL::{t}[]"),
+            1 => format!("'{{}}'::{t}[]"),
+            2 => format!("'[{lower}:{}]={{1,NULL,3}}'::{t}[]", lower + 2),
+            3 => format!(
+                "'[{lower}:{}][2:3]={{{{1,2}},{{NULL,4}}}}'::{t}[]",
+                lower + 1
+            ),
+            4 => format!("'{{{{{{1,2}},{{3,4}}}},{{{{5,6}},{{7,8}}}}}}'::{t}[]"),
+            5..=7 => {
+                let columns = rng.random_range(1..3);
+                let rows: Vec<String> = (0..rng.random_range(1..3))
+                    .map(|_| constructed(columns, rng))
+                    .collect();
+                format!("ARRAY[{}]::{t}[]", rows.join(", "))
+            }
+            _ => {
+                let n = rng.random_range(0..5);
+                format!("{}::{t}[]", constructed(n, rng))
+            }
+        }
+    }
+    let mut rng = StdRng::seed_from_u64(19);
+    let mut cases = Vec::new();
+    const OPERATIONS: &[&str] = &[
+        "[i]",
+        "[i][j]",
+        "[i:j]",
+        "[:j]",
+        "[i:]",
+        "[i:j][k:l]",
+        "a||b",
+        "a||e",
+        "e||a",
+        "append",
+        "prepend",
+        "cat",
+        "ndims",
+        "cardinality",
+        "length",
+        "lower",
+        "upper",
+        "compare",
+    ];
+    for case in 0..CASES {
+        let text = rng.random_bool(0.4);
+        let t = if text { "text" } else { "int4" };
+        let operation = OPERATIONS[case % OPERATIONS.len()];
+        let nested = matches!(operation, "[i][j]" | "[i:j][k:l]");
+        let a = array(text, nested, &mut rng);
+        let b = array(text, false, &mut rng);
+        let e = format!("{}::{t}", element(text, &mut rng));
+        let [i, j, k, l] = std::array::from_fn(|_| rng.random_range(-1..4));
+        let sql = match operation {
+            "[i]" => format!("({a})[{i}]"),
+            "[i][j]" => format!("({a})[{i}][{j}]"),
+            "[i:j]" => format!("({a})[{i}:{j}]"),
+            "[:j]" => format!("({a})[:{j}]"),
+            "[i:]" => format!("({a})[{i}:]"),
+            "[i:j][k:l]" => format!("({a})[{i}:{j}][{k}:{l}]"),
+            "a||b" => format!("{a} || {b}"),
+            "a||e" => format!("{a} || {e}"),
+            "e||a" => format!("{e} || {a}"),
+            "append" => format!("array_append({a}, {e})"),
+            "prepend" => format!("array_prepend({e}, {a})"),
+            "cat" => format!("array_cat({a}, {b})"),
+            "ndims" | "cardinality" => format!(
+                "{}({a})",
+                if operation == "ndims" {
+                    "array_ndims"
+                } else {
+                    operation
+                }
+            ),
+            "length" | "lower" | "upper" => format!("array_{operation}({a}, {})", k.min(3)),
+            _ => {
+                let operator = ["=", "<>", "<", "<=", ">", ">="][rng.random_range(0..6)];
+                let collate = if text { " COLLATE \"C\"" } else { "" };
+                format!("({a}){collate} {operator} ({b}){collate}")
+            }
+        };
+        cases.push((operation, sql));
+    }
+
+    let db = PgCatalog::new().unwrap();
+    let known: Vec<(&str, &str, Outcome)> = cases
+        .iter()
+        .map(|(operation, sql)| {
+            let outcome = constant(Some(&expression(sql)), &db);
+            (*operation, sql.as_str(), outcome)
+        })
+        .filter(|(_, _, outcome)| !matches!(outcome, Outcome::Unknown))
+        .collect();
+    for operation in OPERATIONS {
+        let values = known
+            .iter()
+            .filter(|(o, _, outcome)| o == operation && matches!(outcome, Outcome::Value(..)))
+            .count();
+        assert!(values >= 10, "{operation}: only {values} values");
+    }
+    let url = std::env::var("POSTGRES_URL").expect("POSTGRES_URL (scripts/run-pg-sanity.sh)");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let wrong: Vec<String> = known
+        .into_iter()
+        .filter_map(|(_, sql, ours)| {
+            // (`IS NULL` tells a NULL from an empty text.)
+            let on_server = client.query_one(
+                &format!("SELECT format('%s', x), x IS NULL FROM (SELECT {sql}) s (x)"),
+                &[],
+            );
+            let on_server = match on_server {
+                Ok(row) if row.get(1) => "NULL value".to_owned(),
+                Ok(row) => row.get(0),
+                Err(e) => e
+                    .as_db_error()
+                    .expect("an error of the server")
+                    .code()
+                    .code()
+                    .to_owned(),
+            };
+            let ours = match ours {
+                Outcome::Null => "NULL value".to_owned(),
+                Outcome::Error(e) => e.sqlstate.clone(),
+                outcome => shown(outcome),
+            };
+            (ours != on_server).then(|| format!("{sql}: {ours}, PostgreSQL: {on_server}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

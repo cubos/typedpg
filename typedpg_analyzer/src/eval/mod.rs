@@ -88,6 +88,17 @@ impl Failure {
         }
     }
 
+    /// exec_assign_value's, of the variable `name`.
+    pub(crate) fn null_in_not_null_variable(name: &str) -> Failure {
+        Failure {
+            sqlstate: "22004".to_owned(),
+            primary: format!(
+                "null value cannot be assigned to variable \"{name}\" declared NOT NULL"
+            ),
+            detail: None,
+        }
+    }
+
     /// The message and what its detail adds, which says which limit: `numeric
     /// field overflow: a field with precision 4, scale 2 must round to …`.
     pub(crate) fn message(&self) -> String {

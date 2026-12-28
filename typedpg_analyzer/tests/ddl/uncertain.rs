@@ -2558,17 +2558,16 @@ fn a_do_block_over_known_values_is_followed_to_its_end() {
            row record;
          BEGIN
            -- Arithmetic, and a loop on what it gives.
-           WHILE i <= 10 LOOP
-             total := total + i * i;
-             i := i + 3;
+           FOR k IN 1 .. 3 * 4 BY 3 LOOP
+             total := total + k * k;
+             i := k + 3;
              CONTINUE WHEN i % 2 = 0;
              EXECUTE format('CREATE TABLE %I (a int)', lower(prefix) || lpad(i::text, 3, '0'));
            END LOOP;
            EXECUTE 'CREATE TABLE sum_' || total || ' (a int)';
-           LOOP
-             i := i - 5;
-             EXIT WHEN i < 0;
-             EXECUTE format('CREATE TABLE down_%s (a int)', i);
+           FOR k IN REVERSE i - 5 .. -100 BY 5 LOOP
+             EXIT WHEN k < 0;
+             EXECUTE format('CREATE TABLE down_%s (a int)', k);
            END LOOP;
            -- Text and arrays.
            FOR n IN 1 .. array_length(ARRAY[1, 2, 3], 1) - 3 LOOP
@@ -2578,10 +2577,11 @@ fn a_do_block_over_known_values_is_followed_to_its_end() {
              EXECUTE format('CREATE TABLE %-5s (%I int)', name, substr(name || 'col', 1, 4));
            END LOOP;
            FOR row IN SELECT * FROM (VALUES (1, 'one'), (2, 'two')) v (n, word) LOOP
-             CASE row.n * 10
-               WHEN 10, 11 THEN EXECUTE 'CREATE TABLE ten_' || row.word || ' (a int)';
-               ELSE EXECUTE 'CREATE TABLE other_' || row.word || ' (a int)';
-             END CASE;
+             IF row.n * 10 IN (10, 11) THEN
+               EXECUTE 'CREATE TABLE ten_' || row.word || ' (a int)';
+             ELSE
+               EXECUTE 'CREATE TABLE other_' || row.word || ' (a int)';
+             END IF;
            END LOOP;
            IF prefix LIKE 'W%' AND length(names[2]) = 1 THEN
              EXECUTE concat_ws(' ', 'CREATE TABLE', 'done', '(a int)');
@@ -2646,6 +2646,47 @@ fn a_constant_part_of_an_expression_fails_whatever_the_variables_are() {
 }
 
 #[test]
+fn an_expression_with_a_sub_select_fails_only_where_it_is_evaluated() {
+    // It isn't simple (exec_simple_check_plan): the plan cache plans it for the
+    // variables' values.
+    for (name, body) in [
+        (
+            "sub_if",
+            "IF (SELECT v > 0 AND 1 / 0 = 1) THEN NULL; END IF;",
+        ),
+        (
+            "sub_assign",
+            "v := (SELECT CASE WHEN v = 0 THEN 5 ELSE 1 / 0 END);",
+        ),
+        (
+            "sub_exists",
+            "IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'sub_nobody')
+                OR (v > 0 AND 1 / 0 = 1) THEN NULL; END IF;",
+        ),
+    ] {
+        let sql =
+            format!("DO $$ DECLARE v int := 0; BEGIN {body} CREATE TABLE {name} (a int); END $$;");
+        let db = build_db(&[("0001.sql", &sql)]);
+        db.analyze(&format!("SELECT a FROM {name}")).unwrap();
+    }
+}
+
+#[test]
+fn a_not_null_variable_takes_no_null() {
+    for sql in [
+        "DO $$ DECLARE v int NOT NULL := 1; BEGIN v := NULL; END $$;",
+        "DO $$ DECLARE v text NOT NULL := 'a'; BEGIN v := nullif(v, 'a'); END $$;",
+        "DO $$ DECLARE v int NOT NULL := nullif(1, 1); BEGIN NULL; END $$;",
+    ] {
+        let err = try_apply(&[("0001.sql", sql)]).expect_err(sql).to_string();
+        assert!(
+            err.starts_with("null value cannot be assigned to variable \"v\" declared NOT NULL"),
+            "{sql}\n  got: {err}"
+        );
+    }
+}
+
+#[test]
 fn a_do_block_reading_data_stays_uncertain() {
     for body in [
         "SELECT count(*) INTO n FROM t; EXECUTE 'CREATE TABLE t_' || n || ' (a int)';",
@@ -2654,6 +2695,10 @@ fn a_do_block_reading_data_stays_uncertain() {
         "n := 0; FOR i IN 1..900 LOOP FOR j IN 1..900 LOOP n := n + j; END LOOP; END LOOP;
          EXECUTE 'CREATE TABLE t_' || n || ' (a int)';",
         "n := random() * 10; WHILE n > 0 LOOP n := n - 1; EXECUTE 'DROP TABLE t'; END LOOP;",
+        // Not followed, whatever is known.
+        "n := 1; WHILE n > 0 LOOP n := n - 1; EXECUTE 'CREATE TABLE t_' || n || ' (a int)'; END LOOP;",
+        "n := 1; LOOP EXIT WHEN n = 0; n := n - 1; EXECUTE 'CREATE TABLE t_' || n || ' (a int)'; END LOOP;",
+        "n := 1; CASE n WHEN 1 THEN EXECUTE 'CREATE TABLE t_' || n || ' (a int)'; END CASE;",
     ] {
         fails_structurally(
             &[(

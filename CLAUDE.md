@@ -213,9 +213,9 @@ literal's value): ask it. What must hold:
   (a column being NULL, each value it may hold). `tests/query/conditions.rs`
   holds the same conditions evaluated in each place.
 - **A PL/pgSQL expression goes through `eval::plpgsql`**, each variable a
-  parameter with the values it may hold. PostgreSQL plans it once for any
-  values: a constant part that fails raises whatever they are (`v > 0 AND 1/0
-  = 1`).
+  parameter with the values it may hold. PostgreSQL plans one without a
+  sub-select once for any values: a constant part that fails raises whatever
+  they are (`v > 0 AND 1/0 = 1`). With a sub-select that isn't certain.
 - **A value travels as text every setting reads the same** (an ISO date, an
   instant in UTC, an ISO 8601 interval, a float's shortest digits). Only a
   literal being read and a text being written go through the session's
@@ -226,7 +226,10 @@ literal's value): ask it. What must hold:
   it to `EXCLUDED` in `typedpg_seed/src/lib.rs` with the reason.
 - **A listed function is proven**: `tests/eval_oracle.rs` compares each with a
   real PostgreSQL over edge and random values, and fails for one no case gets
-  a value from (`scripts/run-pg-sanity.sh eval_oracle`).
+  a value from (`scripts/run-pg-sanity.sh eval_oracle`). Arrays are taken
+  apart and joined in Rust (`eval/array.rs`), since PostgreSQL's functions over
+  them look the element's type up in a catalog; `eval/tests.rs` compares random
+  expressions of them with the server.
 
 ### Compile-time pipeline (`sql!` macro)
 

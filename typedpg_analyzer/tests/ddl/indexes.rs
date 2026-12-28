@@ -2865,3 +2865,22 @@ const REWRITE_CASES_TEMPORAL: &[(bool, &str, &str, &str)] = &[
         "alter table t alter column c type interval(3)",
     ),
 ];
+
+/// make_ands_implicit drops a predicate transformExpr left a TRUE constant; a
+/// cast that is a function call or a domain's stays (the mirror compares it).
+#[test]
+fn a_true_predicate_is_dropped_only_as_a_constant() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE DOMAIN bd AS bool;
+         CREATE TABLE t (a int, b int);
+         CREATE INDEX dropped_1 ON t (a) WHERE true;
+         CREATE INDEX dropped_2 ON t (a) WHERE 'yes'::bool;
+         CREATE INDEX dropped_3 ON t (a) WHERE true::bool;
+         CREATE INDEX kept_1 ON t (a) WHERE 1::bool;
+         CREATE INDEX kept_2 ON t (a) WHERE 't'::bd;",
+    )
+    .unwrap();
+    // The predicate keeps the domain.
+    assert!(db.apply_sql("DROP DOMAIN bd").is_err());
+}

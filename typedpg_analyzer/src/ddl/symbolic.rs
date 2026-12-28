@@ -310,6 +310,7 @@ fn evaluated(scope: &dyn Scope, node: &Node) -> Result<Option<Typed>, Failure> {
         scope,
         types: Vec::new(),
         values: Vec::new(),
+        simple: true,
     };
     let Some(node) = reads.replaced(node) else {
         return Ok(None);
@@ -331,7 +332,7 @@ fn evaluated(scope: &dyn Scope, node: &Node) -> Result<Option<Typed>, Failure> {
             })
             .collect();
     }
-    let outcomes = eval::plpgsql(&node, &reads.types, &rows, scope.interp());
+    let outcomes = eval::plpgsql(&node, &reads.types, &rows, reads.simple, scope.interp());
     let mut ty = None;
     let mut values = Vec::new();
     for outcome in outcomes {
@@ -357,6 +358,8 @@ struct Reads<'a> {
     types: Vec<Type>,
     /// The values each may have (`None`: one that isn't known).
     values: Vec<Vec<Option<Fact>>>,
+    /// No sub-select: what exec_simple_check_plan takes.
+    simple: bool,
 }
 
 impl Reads<'_> {
@@ -394,6 +397,7 @@ impl Reads<'_> {
                 Node::ParamRef(_) => None,
                 Node::SubLink(link) => match self.sublink(link) {
                     Some(replaced) => {
+                        self.simple = false;
                         *n = replaced;
                         return;
                     }
@@ -795,6 +799,7 @@ fn partly_known_call(scope: &dyn Scope, call: &ast::FuncCall) -> Typed {
                 scope,
                 types: Vec::new(),
                 values: Vec::new(),
+                simple: true,
             };
             scope
                 .catalog()

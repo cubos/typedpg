@@ -29,12 +29,13 @@ pub(crate) fn read(i: usize) -> ast::Node {
 /// What the PL/pgSQL expression `node`, which reads [`read`]s of the types
 /// `types`, gives for each of `values` (`None`: a value that isn't known).
 ///
-/// exec_eval_simple_expr plans it once, for any values: an error of a constant
-/// part is raised whatever they are (`v > 0 AND 1/0 = 1`).
+/// exec_eval_simple_expr plans a `simple` one once, for any values: an error of
+/// a constant part is raised whatever they are (`v > 0 AND 1/0 = 1`).
 pub(crate) fn plpgsql(
     node: &ast::Node,
     types: &[(PgTypeOid, Option<i32>)],
     values: &[Vec<Option<Fact>>],
+    simple: bool,
     interp: &PgCatalog,
 ) -> Vec<Outcome> {
     let all = |outcome: Outcome| vec![outcome; values.len()];
@@ -74,8 +75,11 @@ pub(crate) fn plpgsql(
     );
     let evaluated = crate::privileges::suspended(|| {
         over_scope(node, &scope, interp, |e| {
+            // Only a simple expression is certainly planned for any values:
+            // one with a sub-select goes through the plan cache, whose custom
+            // plans fold the variables' values first.
             if let error @ Outcome::Error(_) = e.planned() {
-                return all(error);
+                return all(if simple { error } else { Outcome::Unknown });
             }
             values
                 .iter()
