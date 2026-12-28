@@ -352,6 +352,16 @@ impl ClauseSet {
         if clauses.is_empty() {
             return false;
         }
+        // (An atom no clause names settles nothing: evaluating it, for every
+        // row a migration writes, is waste.)
+        let mut grounds = grounds.into_inner();
+        grounds.retain(|key, _| {
+            subjects.borrow().contains_key(key)
+                || clauses
+                    .iter()
+                    .flat_map(|c| c.arms.iter().flatten())
+                    .any(|l| matches!(l, Lit::Atom { key: k, .. } if k == key))
+        });
         // Every clause is solved, those about an expression subject too
         // (`length(name) > 1`): the question is whether any row can be
         // the one `k` describes, not what holds of expressions.
@@ -363,7 +373,7 @@ impl ClauseSet {
             subjects.into_inner(),
             false,
         )
-        .with_grounds(grounds.into_inner(), attrs);
+        .with_grounds(grounds, attrs);
         // A row no value can be (an enum column given no label of it) is
         // rejected before any constraint is evaluated.
         let nothing = RelationChecks {
