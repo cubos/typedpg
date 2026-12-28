@@ -514,7 +514,7 @@ impl Cooker<'_> {
                 relation: None,
                 scope: Some(scope),
                 facts,
-                session: Session::of(interp),
+                session: Session::declared(interp),
                 stored: false,
                 log: &log,
             }))

@@ -118,6 +118,18 @@ impl Session {
         session
     }
 
+    /// The session that executes an expression: of one a migration stores — a
+    /// view's, whose columns' nullability is proven as it is created — whoever
+    /// reads it later, under settings the migration's own say nothing of, and
+    /// which a later migration may declare.
+    pub(crate) fn executing(interp: &PgCatalog) -> Session {
+        if interp.in_migration {
+            Session::UNKNOWN
+        } else {
+            Session::of(interp)
+        }
+    }
+
     /// What `f` gives under the session's settings, and under every one of
     /// `candidates` for those not known here: nothing certain when they give
     /// different results, unless each is an error.

@@ -1452,7 +1452,7 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
         "SET TimeZone = 'UTC'",
         "SET TimeZone = 'America/Sao_Paulo'",
         "SET TimeZone = 'Asia/Kolkata'",
-        "SET DateStyle = 'ISO, DMY'",
+        "SET DateStyle = 'SQL, DMY'",
         "SET IntervalStyle = 'iso_8601'",
         "SET extra_float_digits = -3",
         "SET bytea_output = 'escape'",
@@ -1469,7 +1469,21 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
         CREATE TABLE parted (at timestamptz) PARTITION BY RANGE (at);
         CREATE TABLE parted_2024 PARTITION OF parted
             FOR VALUES FROM ('2024-01-01 00:00') TO ('2025-01-01 00:00');
-        CREATE TABLE printed (i interval, f float8, b bytea);";
+        CREATE TABLE printed (i interval, f float8, b bytea, at timestamptz, day date);
+        CREATE VIEW a_interval AS SELECT i FROM printed
+            WHERE coalesce(i, interval '1 day')::text <> '1 day';
+        CREATE VIEW a_float AS SELECT f FROM printed
+            WHERE coalesce(f, 1.0::float8 / 3)::text <> '0.3333333333333333';
+        CREATE VIEW a_bytea AS SELECT b FROM printed
+            WHERE coalesce(b, '\\x61'::bytea)::text <> '\\x61';
+        CREATE VIEW a_day AS SELECT at FROM printed
+            WHERE coalesce(at, '2024-01-01 00:00+00')::date <> '2024-01-01';
+        CREATE VIEW a_date AS SELECT day FROM printed
+            WHERE coalesce(day, '2024-02-20')::text <> '2024-02-20';
+        CREATE VIEW a_case AS
+            SELECT CASE WHEN interval '1 day'::text = '1 day' THEN 1 END AS x;
+        CREATE MATERIALIZED VIEW kept AS SELECT i FROM printed
+            WHERE coalesce(i, interval '1 day')::text <> '1 day';";
     // Rows, each stored where the server's constraints allow it, and queries.
     const ROWS: &[&str] = &[
         "INSERT INTO stored (at) VALUES ('2023-12-31 20:00+00')",
@@ -1491,42 +1505,59 @@ fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
         "SELECT CASE WHEN at >= '2024-01-01 00:00+00' THEN 1 END FROM parted_2024",
         "SELECT i FROM printed WHERE coalesce(i, interval '1 day')::text <> '1 day'",
         "SELECT f FROM printed WHERE coalesce(f, 1.0::float8 / 3)::text <> '0.3333333333333333'",
+        "SELECT i FROM a_interval",
+        "SELECT s.i FROM (SELECT * FROM a_interval) s JOIN printed p ON true",
+        "SELECT f FROM a_float",
+        "SELECT b FROM a_bytea",
+        "SELECT at FROM a_day",
+        "SELECT day FROM a_date",
+        "SELECT x FROM a_case",
+        "SELECT i FROM kept",
         r"SELECT b FROM printed WHERE coalesce(b, '\x61'::bytea)::text <> '\x61'",
     ];
-    let mut db = PgCatalog::new().unwrap();
-    // (The server here isn't the one of the others.)
-    db.skip_pg_sanity();
-    db.apply_sql(SCHEMA).unwrap();
-    let mut null_somewhere = vec![None; QUERIES.len()];
-    for server in SERVERS {
-        let mut client = connect();
-        client
-            .batch_execute(&format!(
-                "CREATE SCHEMA undeclared; SET search_path = undeclared; {server}; {SCHEMA}"
-            ))
-            .expect("the migrations");
-        for row in ROWS {
-            // (A CHECK of this server may refuse it.)
-            let _ = client.batch_execute(row);
-        }
-        for (query, null) in QUERIES.iter().zip(&mut null_somewhere) {
-            let messages = client.simple_query(query).expect(query);
-            if messages
-                .iter()
-                .any(|m| matches!(m, postgres::SimpleQueryMessage::Row(r) if r.get(0).is_none()))
-            {
-                *null = Some(server);
+    // What a migration sets is its own session's: who reads its views has the
+    // server's settings.
+    const OWN: &str =
+        "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET IntervalStyle = 'postgres';";
+    let mut null_somewhere = vec![false; QUERIES.len()];
+    for own in ["", OWN] {
+        let mut db = PgCatalog::new().unwrap();
+        // (The server here isn't the one of the others.)
+        db.skip_pg_sanity();
+        db.apply_sql(&format!("{own} {SCHEMA}")).unwrap();
+        for server in SERVERS {
+            let mut client = connect();
+            client
+                .batch_execute(&format!(
+                    "CREATE SCHEMA undeclared; SET search_path = undeclared;
+                     {server}; {own} {SCHEMA}; {server}"
+                ))
+                .expect("the migrations");
+            for row in ROWS {
+                // (A CHECK of this server may refuse it.)
+                let _ = client.batch_execute(row);
             }
+            client
+                .batch_execute("REFRESH MATERIALIZED VIEW kept")
+                .expect("refreshed");
+            for (query, null) in QUERIES.iter().zip(&mut null_somewhere) {
+                let messages = client.simple_query(query).expect(query);
+                if messages.iter().any(
+                    |m| matches!(m, postgres::SimpleQueryMessage::Row(r) if r.get(0).is_none()),
+                ) {
+                    *null = true;
+                    assert!(
+                        db.analyze(query).unwrap().columns[0].nullable,
+                        "{query}: NULL after {server}, the migrations after {own:?}"
+                    );
+                }
+            }
+            client
+                .batch_execute("DROP SCHEMA undeclared CASCADE")
+                .expect("dropped");
         }
-        client
-            .batch_execute("DROP SCHEMA undeclared CASCADE")
-            .expect("dropped");
     }
     for (query, null) in QUERIES.iter().zip(null_somewhere) {
-        let server = null.unwrap_or_else(|| panic!("{query}: NULL on no server"));
-        assert!(
-            db.analyze(query).unwrap().columns[0].nullable,
-            "{query}: NULL after {server}"
-        );
+        assert!(null, "{query}: NULL on no server");
     }
 }

@@ -235,7 +235,7 @@ pub(crate) fn executed_in(
         interp,
         constants,
         |cooker, node| Some(cooker.in_session(session.clone()).cook(node)),
-        Folder::executing(interp).in_session(session.clone()),
+        Folder::executing(interp).in_session(Session::executing(interp)),
     )
 }
 

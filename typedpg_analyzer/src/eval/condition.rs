@@ -41,7 +41,7 @@ impl Expression<'_> {
     }
 
     fn folder(&self) -> Folder<'_> {
-        Folder::executing(self.interp).in_session(Session::declared(self.interp))
+        Folder::executing(self.interp).in_session(Session::executing(self.interp))
     }
 }
 
@@ -113,7 +113,7 @@ pub(crate) fn truth(
     interp: &PgCatalog,
     constants: &Constants<'_>,
 ) -> Option<Option<bool>> {
-    let folder = Folder::executing(interp).in_session(Session::declared(interp));
+    let folder = Folder::executing(interp).in_session(Session::executing(interp));
     truth_by(folder, None, node, interp, constants)
 }
 
