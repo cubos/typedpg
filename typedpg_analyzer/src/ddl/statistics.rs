@@ -19,19 +19,16 @@ pub(crate) struct StatisticsObject {
     pub(crate) oid: crate::oid::PgGenericOid,
     /// The columns it reads (`stxkeys` and the expressions' columns).
     pub(crate) attnums: Vec<i16>,
-    /// `stxkeys`: its plain columns, in attnum order (for the catalog
-    /// oracle).
-    #[cfg(feature = "pg_sanity")]
+    /// `stxkeys`: its plain columns, in attnum order (read by the catalog
+    /// oracle and by `LIKE … INCLUDING STATISTICS`).
     pub(crate) keys: Vec<i16>,
     /// `stxkind`: the kinds it builds (`d`, `f`, `m`, `e`).
-    #[cfg(feature = "pg_sanity")]
     pub(crate) kinds: Vec<char>,
     /// How many expressions it has (`stxexprs`).
     #[cfg(feature = "pg_sanity")]
     pub(crate) exprs: usize,
     /// The expressions, as written (a virtual generated column's is its
     /// column reference).
-    #[cfg(feature = "pg_sanity")]
     pub(crate) expressions: Vec<super::tables::check_inherit::StoredExpr>,
 }
 
@@ -396,7 +393,6 @@ pub fn create_statistics(interp: &mut PgCatalog, stmt: &CreateStatsStmt) -> Resu
     );
     // CreateStatistics: the kinds named, or all of them for several
     // columns — and the expressions' statistics when there are some.
-    #[cfg(feature = "pg_sanity")]
     let (keys, kinds) = {
         let named: Vec<&str> = stmt
             .stat_types
@@ -424,13 +420,10 @@ pub fn create_statistics(interp: &mut PgCatalog, stmt: &CreateStatsStmt) -> Resu
         relid,
         oid,
         attnums,
-        #[cfg(feature = "pg_sanity")]
         keys,
-        #[cfg(feature = "pg_sanity")]
         kinds,
         #[cfg(feature = "pg_sanity")]
         exprs: exprs.len(),
-        #[cfg(feature = "pg_sanity")]
         expressions: exprs.clone(),
     });
     // recordDependencyOnSingleRelExpr: what the expressions refer to
@@ -457,6 +450,121 @@ pub fn create_statistics(interp: &mut PgCatalog, stmt: &CreateStatsStmt) -> Resu
         super::depend::NamedObject::Statistics { name, namespace },
         &outside,
     )
+}
+
+/// `LIKE source INCLUDING STATISTICS` (expandTableLikeClause →
+/// generateClonedExtStatsStmt): each statistics object of `source`, in OID
+/// order, is created again on `relid` by an unnamed `CREATE STATISTICS` —
+/// its plain columns by name (`stxkeys` order), then its expressions, with
+/// its kinds but the expressions' one — so it is named
+/// `<table>_<columns>_stat` (an expression's part is `expr`, a taken name
+/// gets a number) and depends on the copy's columns.
+pub(crate) fn clone_for_like(
+    interp: &mut PgCatalog,
+    source: PgClassOid,
+    relid: PgClassOid,
+) -> Result<(), DdlError> {
+    use typedpg_pg_query::NodeBox;
+    let Some(class) = interp.pg_class.get(&relid) else {
+        return Ok(());
+    };
+    let relname = class.relname.clone();
+    let relation = ast::Node::RangeVar(NodeBox::new(ast::RangeVar {
+        schemaname: interp
+            .namespace_name(class.relnamespace)
+            .unwrap_or_default()
+            .to_owned(),
+        relname: class.relname.clone(),
+        inh: true,
+        relpersistence: "p".into(),
+        location: -1,
+        ..Default::default()
+    }));
+    let mut objects: Vec<StatisticsObject> = interp
+        .statistics
+        .iter()
+        .filter(|s| s.relid == source)
+        .cloned()
+        .collect();
+    objects.sort_by_key(|s| s.oid);
+    let string = |s: &str| ast::Node::String(NodeBox::new(ast::String { sval: s.to_owned() }));
+    for object in objects {
+        let stat_types = object
+            .kinds
+            .iter()
+            .filter_map(|k| match k {
+                'd' => Some(string("ndistinct")),
+                'f' => Some(string("dependencies")),
+                'm' => Some(string("mcv")),
+                _ => None,
+            })
+            .map(Some)
+            .collect();
+        let mut exprs: Vec<Option<ast::Node>> = Vec::new();
+        for &attnum in &object.keys {
+            let Some(attr) = interp
+                .attributes_of(source)
+                .iter()
+                .find(|a| a.attnum == attnum)
+            else {
+                continue;
+            };
+            exprs.push(Some(ast::Node::StatsElem(NodeBox::new(ast::StatsElem {
+                name: attr.attname.clone(),
+                expr: None,
+            }))));
+        }
+        for expr in &object.expressions {
+            let super::tables::check_inherit::StoredExpr::Written(expr) = expr else {
+                continue;
+            };
+            exprs.push(Some(ast::Node::StatsElem(NodeBox::new(ast::StatsElem {
+                name: String::new(),
+                expr: over_copy(interp, source, &relname, (**expr).as_ref()),
+            }))));
+        }
+        create_statistics(
+            interp,
+            &CreateStatsStmt {
+                stat_types,
+                exprs,
+                relations: vec![Some(relation.clone())],
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// A statistics expression of `source` over the row of its LIKE copy,
+/// named `relname` (map_variable_attnos on PG's Vars): a column reference
+/// loses the source's qualifiers, and the source's whole row, `(t).a`, is
+/// the copy's.
+fn over_copy(
+    interp: &PgCatalog,
+    source: PgClassOid,
+    relname: &str,
+    expr: Option<&ast::Node>,
+) -> Option<ast::Node> {
+    let source_name = interp.pg_class.get(&source)?.relname.clone();
+    let mut tree = ast::ParseResult {
+        version: 0,
+        stmts: vec![ast::RawStmt {
+            stmt: super::stored_exprs::over_own_row(interp, source, expr),
+            stmt_location: 0,
+            stmt_len: 0,
+        }],
+    };
+    tree.for_each_node_mut(|n, _| {
+        if let typedpg_pg_query::NodeMut::ColumnRef(cr) = n
+            && let [Some(ast::Node::String(name))] = cr.fields.as_mut_slice()
+            && name.sval == source_name
+            && interp.attribute_by_name(source, &source_name).is_none()
+        {
+            name.sval = relname.to_owned();
+        }
+    });
+    tree.stmts.pop().and_then(|s| s.stmt)
 }
 
 /// The column a statistics element `(…)` is when its expression is a bare

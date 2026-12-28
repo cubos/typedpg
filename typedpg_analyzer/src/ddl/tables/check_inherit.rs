@@ -509,8 +509,15 @@ fn add_inherited_check(
             )));
         }
         check_merge_flags(&existing, flags, false, &relname)?;
+        let partition = is_partition(interp, relid);
         if let Some(row) = interp.pg_constraint.get_mut(&existing.oid) {
             row.coninhcount += 1;
+            // MergeWithExistingConstraint: a partition's constraint has a
+            // single parent and is never local.
+            if partition {
+                row.coninhcount = 1;
+                row.conislocal = false;
+            }
         }
         return Ok(());
     }
