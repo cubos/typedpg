@@ -2238,7 +2238,9 @@ pub(crate) fn default_fold_error(
         return None;
     };
     // (The default isn't in the statement's text: no location.)
-    if let Some(err) = crate::fold::error((**e).as_ref(), snapshot) {
+    if let Some(err) =
+        crate::lookup::catalog_first(|| crate::eval::constant((**e).as_ref(), snapshot)).error()
+    {
         return crate::expr::plan_time_error(None, err.raw(None).finalize_implicit());
     }
     crate::typmod::assignment_error(

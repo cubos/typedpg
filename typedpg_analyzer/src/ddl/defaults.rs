@@ -469,9 +469,11 @@ fn walk_sequence_functions(
                     walk_sequence_node(Some(cond), interp, false, out);
                 }
                 if let Some(test) = c.arg.as_ref() {
-                    match when.expr.as_ref().and_then(|v| {
-                        crate::expr::plan_fold::simple_case_equal(Some(test), Some(v))
-                    }) {
+                    match when
+                        .expr
+                        .as_ref()
+                        .and_then(|v| crate::eval::case_equal(Some(test), Some(v), interp))
+                    {
                         Some(true) => {
                             if let Some(result) = when.result.as_ref() {
                                 walk_sequence_node(Some(result), interp, false, out);

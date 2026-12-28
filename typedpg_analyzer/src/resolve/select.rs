@@ -3386,12 +3386,13 @@ pub(crate) fn analyze_limit_offset(
         })?;
         // The conversion to `bigint` is folded by the planner.
         if expr::plan_time_checks()
-            && let Some(e) = crate::fold::conversion_error(
+            && let Some(e) = crate::eval::conversion(
                 limit_node.as_ref(),
                 crate::pg_catalog::oid::INT8,
                 None,
                 ctx.snapshot,
             )
+            .error()
             && let Some(e) = expr::plan_time_error(
                 crate::error::node_location(limit_node.as_ref()),
                 e.at(limit_node.as_ref()),

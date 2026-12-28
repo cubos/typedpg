@@ -270,7 +270,9 @@ pub(in crate::resolve) fn sure_select_error(
         };
         let val = &rt.val;
         val.as_ref()?;
-        crate::fold::error_in(val.as_ref(), snapshot, &columns).map(|e| e.at(val.as_ref()))
+        crate::eval::constant_in(val.as_ref(), snapshot, &columns)
+            .error()
+            .map(|e| e.at(val.as_ref()))
     })
 }
 

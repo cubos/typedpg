@@ -8869,15 +8869,13 @@ mod tests {
             (id, range, check("id >= +1000 AND id < +2000"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000 + 0 AND id < 500 * 4"), thousands.to_owned(), false, false),
             (id, range, check("id >= 1000.0 + 0 AND id < 2000"), thousands.to_owned(), true, true),
-            // Arithmetic on numeric constants is not folded: PostgreSQL
-            // proves these, the rule reports (the safe direction).
             (
                 "id numeric NOT NULL",
                 range,
                 check("id >= +1000.0 AND id < 2000"),
                 thousands.to_owned(),
                 false,
-                true,
+                false,
             ),
             (
                 "id numeric NOT NULL",
@@ -8885,7 +8883,7 @@ mod tests {
                 check("id >= 999.5 + 0.5 AND id < 2000"),
                 thousands.to_owned(),
                 false,
-                true,
+                false,
             ),
             // F: more than 100 values, proven only by the same list.
             (id, "LIST (id)", in_list(&l101), values(&l101), false, false),

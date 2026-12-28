@@ -645,8 +645,9 @@ fn bound_value(
     // evaluate_expr runs the expression coerced to the key's type: what
     // fails there (`2147483647 + 1`, `1 / 0`) fails the statement.
     if *key_type != oid::UNKNOWN
-        && let Some(err) = crate::fold::error(v, interp)
-            .or_else(|| crate::fold::conversion_error(v, *key_type, key.typmod, interp))
+        && let Some(err) = crate::eval::constant(v, interp)
+            .error()
+            .or_else(|| crate::eval::conversion(v, *key_type, key.typmod, interp).error())
     {
         return Err(DdlError::Parse(
             err.raw(None).finalize_implicit().to_string(),
@@ -807,7 +808,7 @@ fn key_literal<'a>(interp: &PgCatalog, v: &'a ast::Node, key: PgTypeOid) -> Opti
 }
 
 /// An integer key's value: an untyped literal read by int2in / int4in /
-/// int8in, or the constant expression folded ([`crate::fold`]) — a
+/// int8in, or the constant expression folded ([`crate::eval`]) — a
 /// `numeric` one rounded, halves away from zero, as numeric_int4 does.
 /// The key type's range is checked by the caller.
 fn integer_value(interp: &PgCatalog, v: &ast::Node) -> Option<i128> {
@@ -816,10 +817,11 @@ fn integer_value(interp: &PgCatalog, v: &ast::Node) -> Option<i128> {
     {
         return crate::literal_input::parse_pg_integer(&s.sval);
     }
-    match crate::fold::fold(Some(v), interp)?.ok()? {
-        crate::fold::Value::Int(i, _) => Some(i),
-        crate::fold::Value::Numeric(raw) => round_numeric(&raw),
+    let (t, value) = crate::eval::constant(Some(v), interp).value()?;
+    if t == crate::pg_catalog::oid::NUMERIC {
+        return round_numeric(&value);
     }
+    crate::eval::integer(t, &value)
 }
 
 /// A date-type key's value (days, or microseconds — UTC for
@@ -835,6 +837,13 @@ fn date_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid, reading: Readin
     }
     let (from, value) = read::date_const(interp, v, reading)?;
     read::convert_date(from, kind, value, reading)
+}
+
+/// An integer or `numeric` expression's value ([`crate::eval`]).
+fn number(interp: &PgCatalog, v: &ast::Node) -> Option<String> {
+    let (t, value) = crate::eval::constant(Some(v), interp).value()?;
+    (t == crate::pg_catalog::oid::NUMERIC || crate::eval::integer(t, &value).is_some())
+        .then_some(value)
 }
 
 /// A `numeric` constant: a literal, a cast to `numeric` (under its type
@@ -858,7 +867,7 @@ fn numeric_const(interp: &PgCatalog, v: &ast::Node) -> Option<NumericKey> {
             let (_, typmod) = crate::nonnull::cast_target_typmod(tc, interp)?;
             numeric_typmod(interp, numeric_const(interp, tc.arg.as_ref()?)?, typmod)
         }
-        _ => NumericKey::of(&crate::fold::fold(Some(v), interp)?.ok()?),
+        _ => number(interp, v).and_then(|n| NumericKey::parse(&n)),
     }
 }
 
@@ -906,6 +915,14 @@ fn float_const(interp: &PgCatalog, v: &ast::Node, single: bool) -> Option<f64> {
             i as f64
         })
     };
+    let from_number = |v: &ast::Node| {
+        let (t, value) = crate::eval::constant(Some(v), interp).value()?;
+        match crate::eval::integer(t, &value) {
+            Some(i) => from_int(i),
+            None if t == oid::NUMERIC => from_text(&value),
+            None => None,
+        }
+    };
     match v {
         ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
             ast::AConstValue::String(s) => from_text(&s.sval),
@@ -920,18 +937,12 @@ fn float_const(interp: &PgCatalog, v: &ast::Node, single: bool) -> Option<f64> {
             let (target, _) = crate::nonnull::cast_target_typmod(tc, interp)?;
             if ![oid::FLOAT4, oid::FLOAT8].contains(&target) {
                 // An integer / numeric cast, folded.
-                return match crate::fold::fold(Some(v), interp)?.ok()? {
-                    crate::fold::Value::Int(i, _) => from_int(i),
-                    crate::fold::Value::Numeric(raw) => from_text(&raw),
-                };
+                return from_number(v);
             }
             let x = float_const(interp, tc.arg.as_ref()?, target == oid::FLOAT4)?;
             narrow(x)
         }
-        _ => match crate::fold::fold(Some(v), interp)?.ok()? {
-            crate::fold::Value::Int(i, _) => from_int(i),
-            crate::fold::Value::Numeric(raw) => from_text(&raw),
-        },
+        _ => from_number(v),
     }
 }
 

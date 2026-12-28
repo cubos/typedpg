@@ -3657,6 +3657,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Run `f`, an analysis of what the query's own already covers, recording
+/// none of those facts: what one is told of an expression (a group's, a
+/// row's) the other may not be.
+pub(crate) fn without_lint_facts<R>(f: impl FnOnce() -> R) -> R {
+    let before = LINT_FACTS.take();
+    let out = f();
+    LINT_FACTS.set(before);
+    out
+}
+
 /// Run `f`, collecting the column-binding and `CASE` condition facts it
 /// records.
 fn collecting_lint_facts<R>(f: impl FnOnce() -> R) -> (R, LintFacts) {

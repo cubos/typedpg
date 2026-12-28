@@ -227,7 +227,7 @@ fn update_varchar_too_long_rejected() {
         .unwrap();
     assert_analyze_err!(
         db.analyze("UPDATE t SET slug = 'toolong'"),
-        AnalyzeError::Invalid(_),
+        AnalyzeError::Evaluation { .. },
         "value too long for type character varying(3)",
     );
 }
@@ -245,12 +245,12 @@ fn char_length_ignores_excess_spaces() {
         .unwrap();
     assert_analyze_err!(
         db.analyze("UPDATE t SET slug = 'ab c'"),
-        AnalyzeError::Invalid(_),
+        AnalyzeError::Evaluation { .. },
         "value too long for type character varying(3)",
     );
     assert_analyze_err!(
         db.analyze("INSERT INTO t VALUES ('abc', 'xy z')"),
-        AnalyzeError::Invalid(_),
+        AnalyzeError::Evaluation { .. },
         "value too long for type character(2)",
     );
 }
@@ -271,7 +271,7 @@ fn literal_assignment_through_domain_and_bit_typmods_rejected() {
     .unwrap();
     assert_analyze_err!(
         db.analyze("INSERT INTO t (id, v) VALUES (1, 'abcd')"),
-        AnalyzeError::Invalid(_),
+        AnalyzeError::Evaluation { .. },
         "value too long for type character varying(3)",
     );
     assert_err_prefix!(

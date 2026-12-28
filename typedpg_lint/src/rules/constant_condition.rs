@@ -707,7 +707,7 @@ mod tests {
         for (sql, reported) in [
             (
                 "SELECT id FROM users WHERE ((100)::integer)::integer >= 2",
-                "((100)::integer)::integer >= 2",
+                "WHERE ((100)::integer)::integer >= 2",
             ),
             (
                 "SELECT id FROM users WHERE name = 'x' AND ((1)::integer)::integer > 2",

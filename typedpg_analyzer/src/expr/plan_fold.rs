@@ -82,22 +82,6 @@ pub(crate) enum Certain {
     Not,
 }
 
-/// `parse_bool_with_len`: the strings `boolin` accepts.
-fn parse_bool(s: &str) -> Option<bool> {
-    let s = s.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return None;
-    }
-    let prefix_of = |word: &str, min: usize| s.len() >= min && word.starts_with(s.as_str());
-    if prefix_of("true", 1) || prefix_of("yes", 1) || s == "1" || s == "on" {
-        Some(true)
-    } else if prefix_of("false", 1) || prefix_of("no", 1) || s == "0" || prefix_of("off", 2) {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 fn extract_names(nodes: &[Option<ast::Node>]) -> Vec<String> {
     nodes
         .iter()
@@ -263,8 +247,13 @@ pub(crate) fn joined_exists_sublink(
         || sel.limit_offset.is_some()
         // A positive or NULL (ALL) constant LIMIT is dropped.
         || (sel.limit_count.is_some()
-            && !matches!(sel.limit_count.as_ref(), Some(ast::Node::AConst(c)) if c.isnull)
-            && int_literal(sel.limit_count.as_ref()).is_none_or(|n| n <= 0))
+            && match crate::eval::conversion(sel.limit_count.as_ref(), crate::pg_catalog::oid::INT8, None, snapshot) {
+                crate::eval::Outcome::Null => false,
+                limit => limit
+                    .value()
+                    .and_then(|(t, n)| crate::eval::integer(t, &n))
+                    .is_none_or(|n| n <= 0),
+            })
         || !sel.locking_clause.is_empty()
     {
         return false;
@@ -578,17 +567,6 @@ pub(crate) fn is_where_clause(n: &ast::Node) -> bool {
     WHERE_ROOT.with(|w| w.get() == Some(NodeKey::of(n)))
 }
 
-/// The value of a whole-number literal.
-fn int_literal(n: Option<&ast::Node>) -> Option<i64> {
-    match n? {
-        ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
-            ast::AConstValue::Integer(i) => Some(i64::from(i.ival)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// What `n` folds to.
 pub(crate) fn fold(n: Option<&ast::Node>, snapshot: &PgCatalog) -> Folded {
     fold_node(n, snapshot)
@@ -761,7 +739,7 @@ fn fold_with(
             match c.val.as_ref() {
                 Some(ast::AConstValue::Boolean(b)) => Folded::Bool(b.boolval),
                 Some(ast::AConstValue::String(s)) => {
-                    parse_bool(&s.sval).map_or(Folded::Const, Folded::Bool)
+                    crate::eval::boolean(&s.sval).map_or(Folded::Const, Folded::Bool)
                 }
                 _ => Folded::Const,
             }
@@ -831,7 +809,16 @@ fn fold_with(
                 }
             }
         },
+        ast::Node::AExpr(_) if crate::eval::running() => Folded::Const,
         ast::Node::AExpr(e) => {
+            match crate::eval::operator(e, snapshot) {
+                crate::eval::Outcome::Value(crate::pg_catalog::oid::BOOL, v) => {
+                    return Folded::Bool(v == "t");
+                }
+                crate::eval::Outcome::Null => return Folded::Null,
+                _ => {}
+            }
+            let _parts = crate::eval::Parts::of(e);
             let mut operands: Vec<Option<&ast::Node>> = Vec::new();
             for side in [&e.lexpr, &e.rexpr].into_iter().flatten() {
                 match side {
@@ -864,23 +851,6 @@ fn fold_with(
             }
             if folded.contains(&Folded::Var) {
                 return Folded::Var;
-            }
-            if kind == ast::AExprKind::AexprOp
-                && let (l @ Some(_), r @ Some(_)) = (&e.lexpr, &e.rexpr)
-                && let (Some(l), Some(r)) = (int_literal(l.as_ref()), int_literal(r.as_ref()))
-            {
-                let v = match extract_names(&e.name).as_slice() {
-                    [o] if o == "=" => Some(l == r),
-                    [o] if o == "<>" || o == "!=" => Some(l != r),
-                    [o] if o == "<" => Some(l < r),
-                    [o] if o == ">" => Some(l > r),
-                    [o] if o == "<=" => Some(l <= r),
-                    [o] if o == ">=" => Some(l >= r),
-                    _ => None,
-                };
-                if let Some(v) = v {
-                    return Folded::Bool(v);
-                }
             }
             Folded::Const
         }
@@ -1380,9 +1350,9 @@ pub(crate) fn certainly(n: Option<&ast::Node>, snapshot: &PgCatalog) -> Certain 
             match c.val.as_ref() {
                 Some(ast::AConstValue::Boolean(b)) => Certain::Bool(b.boolval),
                 // An untyped literal: in a boolean context the parser has
-                // coerced it to boolean (`parse_bool`); otherwise it is a
+                // coerced it to boolean (boolin); otherwise it is a
                 // non-NULL constant.
-                Some(ast::AConstValue::String(s)) => match parse_bool(&s.sval) {
+                Some(ast::AConstValue::String(s)) => match crate::eval::boolean(&s.sval) {
                     Some(v) => Certain::Bool(v),
                     None => Certain::Value,
                 },
@@ -1730,52 +1700,6 @@ fn certain_boolean_test(t: &ast::BooleanTest, snapshot: &PgCatalog) -> Certain {
     }
 }
 
-/// The literal an expression is, for comparing a simple CASE's test with a
-/// WHEN: an integer or a (plain) string literal.
-enum Literal {
-    Int(i64),
-    Str(String),
-    Bool(bool),
-}
-
-fn certain_literal(n: Option<&ast::Node>) -> Option<Literal> {
-    match n? {
-        ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
-            ast::AConstValue::Integer(i) => Some(Literal::Int(i64::from(i.ival))),
-            ast::AConstValue::String(s) => Some(Literal::Str(s.sval.clone())),
-            ast::AConstValue::Boolean(b) => Some(Literal::Bool(b.boolval)),
-            _ => None,
-        },
-        ast::Node::TypeCast(tc) => {
-            // A boolean cast runs the input function at parse time: a plain
-            // string literal becomes the boolean it spells.
-            if cast_target_is_bool(tc) {
-                return match tc.arg.as_ref()? {
-                    ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
-                        ast::AConstValue::String(s) => parse_bool(&s.sval).map(Literal::Bool),
-                        ast::AConstValue::Boolean(b) => Some(Literal::Bool(b.boolval)),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-            }
-            // Only a cast that keeps the text of a plain string literal
-            // (`'x'::text`), never a typed conversion (`'1'::int`).
-            if !cast_target_is_text(tc) {
-                return None;
-            }
-            match tc.arg.as_ref()? {
-                ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
-                    ast::AConstValue::String(s) => Some(Literal::Str(s.sval.clone())),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Whether the cast's target is plain `boolean` (not a domain, no array).
 fn cast_target_is_bool(tc: &ast::TypeCast) -> bool {
     let Some(type_name) = tc.type_name.as_ref() else {
@@ -1786,16 +1710,6 @@ fn cast_target_is_bool(tc: &ast::TypeCast) -> bool {
     }
     let names = extract_names(&type_name.names);
     matches!(names.as_slice(), [n] | [_, n] if n == "bool" || n == "boolean")
-}
-
-fn cast_target_is_text(tc: &ast::TypeCast) -> bool {
-    let Some(names) = tc.type_name.as_ref().map(|t| extract_names(&t.names)) else {
-        return false;
-    };
-    matches!(
-        names.as_slice(),
-        [n] | [_, n] if n == "text" || n == "varchar"
-    )
 }
 
 fn certain_case(c: &ast::CaseExpr, snapshot: &PgCatalog) -> Certain {
@@ -1813,13 +1727,7 @@ fn certain_case(c: &ast::CaseExpr, snapshot: &PgCatalog) -> Certain {
                 Some(Certain::Value | Certain::UnknownValue) => return Certain::Not,
                 Some(Certain::Not) | None => return Certain::Not,
             },
-            Some(test) => match (
-                certain_literal(Some(test)),
-                certain_literal(w.expr.as_ref()),
-            ) {
-                (Some(a), Some(b)) => Some(equal_literals(&a, &b)),
-                _ => return Certain::Not,
-            },
+            Some(test) => crate::eval::case_equal(Some(test), w.expr.as_ref(), snapshot),
         };
         match cond {
             Some(true) => {
@@ -1838,39 +1746,19 @@ fn certain_case(c: &ast::CaseExpr, snapshot: &PgCatalog) -> Certain {
     }
 }
 
-/// Whether a simple CASE's test `test` certainly equals its WHEN value
-/// `when` (`CASE x WHEN v …`): `None` when either isn't a known literal.
-pub(crate) fn simple_case_equal(
-    test: Option<&ast::Node>,
-    when: Option<&ast::Node>,
-) -> Option<bool> {
-    match (certain_literal(test), certain_literal(when)) {
-        (Some(a), Some(b)) => Some(equal_literals(&a, &b)),
-        _ => None,
-    }
-}
-
-fn equal_literals(a: &Literal, b: &Literal) -> bool {
-    match (a, b) {
-        (Literal::Int(a), Literal::Int(b)) => a == b,
-        (Literal::Str(a), Literal::Str(b)) => a == b,
-        (Literal::Bool(a), Literal::Bool(b)) => a == b,
-        // `transformCaseExpr` builds `subject = when` and lets the operator
-        // resolution coerce: an unknown string literal takes the other side's
-        // type, so `CASE 1 WHEN '1'` compares integers. `int4in` accepts the
-        // digits `str::parse` does for the values that reach here (a literal
-        // it rejects fails the parse, before folding).
-        (Literal::Int(a), Literal::Str(b)) | (Literal::Str(b), Literal::Int(a)) => {
-            b.trim().parse::<i64>() == Ok(*a)
-        }
-        (Literal::Bool(a), Literal::Str(b)) | (Literal::Str(b), Literal::Bool(a)) => {
-            parse_bool(b) == Some(*a)
-        }
-        _ => false,
-    }
-}
-
 pub(crate) fn certain_a_expr(e: &ast::AExpr, snapshot: &PgCatalog) -> Certain {
+    if crate::eval::running() {
+        return Certain::Not;
+    }
+    match crate::eval::operator(e, snapshot) {
+        crate::eval::Outcome::Value(crate::pg_catalog::oid::BOOL, v) => {
+            return Certain::Bool(v == "t");
+        }
+        crate::eval::Outcome::Value(..) => return Certain::Value,
+        crate::eval::Outcome::Null => return Certain::Null,
+        crate::eval::Outcome::Error(_) | crate::eval::Outcome::Unknown => {}
+    }
+    let _parts = crate::eval::Parts::of(e);
     let kind = e.kind;
     let operands: Vec<Option<&ast::Node>> = [e.lexpr.as_ref(), e.rexpr.as_ref()]
         .into_iter()
@@ -1896,34 +1784,6 @@ pub(crate) fn certain_a_expr(e: &ast::AExpr, snapshot: &PgCatalog) -> Certain {
     }
     if folded.contains(&Certain::Not) || folded.contains(&Certain::Null) {
         return Certain::Not;
-    }
-    // A comparison of two constants the analyzer can compute.
-    if kind == ast::AExprKind::AexprOp
-        && let (Some(l), Some(r)) = (e.lexpr.as_ref(), e.rexpr.as_ref())
-    {
-        if let (Some(l), Some(r)) = (int_literal(Some(l)), int_literal(Some(r))) {
-            let v = match operator {
-                Some("=") => Some(l == r),
-                Some("<>" | "!=") => Some(l != r),
-                Some("<") => Some(l < r),
-                Some(">") => Some(l > r),
-                Some("<=") => Some(l <= r),
-                Some(">=") => Some(l >= r),
-                _ => None,
-            };
-            if let Some(v) = v {
-                return Certain::Bool(v);
-            }
-        }
-        if let (Some(a), Some(b)) = (certain_literal(Some(l)), certain_literal(Some(r))) {
-            match (operator, &a, &b) {
-                (Some("="), Literal::Str(a), Literal::Str(b)) => return Certain::Bool(a == b),
-                (Some("<>" | "!="), Literal::Str(a), Literal::Str(b)) => {
-                    return Certain::Bool(a != b);
-                }
-                _ => {}
-            }
-        }
     }
     // Any other operator over constants folds to a constant, if every
     // implementation is immutable; its value (and NULL-ness) is unknown.

@@ -172,6 +172,28 @@ built-in `pg_collation`s) otherwise. Parameter `DEFAULT` expressions are not
 transformed (the expression parser is not carried; the analyzer validates them
 itself), and nothing is executed.
 
+### The evaluator (`typedpg_analyzer/src/eval`)
+
+What a constant expression evaluates to has one answer in the analyzer:
+`eval`. It folds the transformed tree (`ddl/cooked.rs`) the way
+`eval_const_expressions` does and runs PostgreSQL's own C functions over the
+constants (`typedpg_pg_query::eval`, `csrc/pg/eval.c`), with values as text.
+Never compute one in Rust (an integer sum, a comparison of literals, a
+literal's value): ask it. What must hold:
+
+- **Not certain is `Unknown`**, which no caller turns into an error: a
+  function that isn't listed, a setting-dependent text, a collation other
+  than C, a clock, a function a migration changed, a budget exceeded. An
+  `Error` is one every execution raises, with PostgreSQL's SQLSTATE and
+  message; one a condition may skip isn't certain.
+- **Only listed functions run.** `src/eval/allowed.txt` is generated from the
+  seed and the imported sources: `cargo run -p typedpg_seed -- allowed` (no
+  Docker). To leave one out, add it to `EXCLUDED` in `typedpg_seed/src/lib.rs`
+  with the reason.
+- **A listed function is proven**: `tests/eval_oracle.rs` compares each with a
+  real PostgreSQL over edge and random values, and fails for one no case gets
+  a value from (`scripts/run-pg-sanity.sh eval_oracle`).
+
 ### Compile-time pipeline (`sql!` macro)
 
 1. Parse macro input: `sql!(executor, "SQL with $params", name = value)`

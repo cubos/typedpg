@@ -262,3 +262,10 @@ shim_eval_free(ShimEvalResult result)
 	free(result.text);
 	free(result.detail);
 }
+
+/* Whether `prosrc` names a function of fmgr_builtins. */
+bool
+shim_is_builtin(const char *prosrc)
+{
+	return OidIsValid(fmgr_internal_function(prosrc));
+}

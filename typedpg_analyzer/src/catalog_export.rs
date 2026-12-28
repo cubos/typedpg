@@ -333,7 +333,8 @@ fn export_procs(client: &mut postgres::Client, min: u32) -> Result<Vec<PgProc>, 
                 (SELECT coalesce(array_agg(t.typtype = 'p' AND t.typname LIKE 'any%' \
                                            ORDER BY u.ord), '{}') \
                    FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY u(o, ord) \
-                   JOIN pg_catalog.pg_type t ON t.oid = u.o) \
+                   JOIN pg_catalog.pg_type t ON t.oid = u.o), \
+                CASE WHEN p.prolang = 12 AND p.prokind <> 'a' THEN p.prosrc END \
          FROM pg_catalog.pg_proc p \
          WHERE p.oid >= $1 \
          ORDER BY p.oid",
@@ -407,6 +408,7 @@ fn export_procs(client: &mut postgres::Client, min: u32) -> Result<Vec<PgProc>, 
                 proargdefaulttypes,
                 prolang: PgLanguageOid::new(prolang).expect("prolang is non-zero"),
                 prosupport: PgProcOid::new(prosupport),
+                prosrc: r.get(17),
             }
         })
         .collect())

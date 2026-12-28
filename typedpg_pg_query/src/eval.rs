@@ -56,6 +56,7 @@ unsafe extern "C" {
         args: *const ShimEvalArg,
     ) -> ShimEvalResult;
     fn shim_eval_free(result: ShimEvalResult);
+    fn shim_is_builtin(prosrc: *const c_char) -> bool;
 }
 
 const CALL: c_int = 0;
@@ -81,6 +82,13 @@ pub fn input(ty: u32, typmod: Option<i32>, text: &str) -> Outcome {
 /// `value`, of type `ty`, as its output function writes it.
 pub fn output(ty: u32, value: &str) -> Outcome {
     run(OUTPUT, 0, ty, -1, &[(ty, Some(value))])
+}
+
+/// Whether `prosrc` names one of the release's built-in functions (what a
+/// `LANGUAGE internal` function may run), imported or not.
+pub fn is_builtin(prosrc: &str) -> bool {
+    // SAFETY: reads the static table of built-in functions.
+    CString::new(prosrc).is_ok_and(|p| unsafe { shim_is_builtin(p.as_ptr()) })
 }
 
 fn run(op: c_int, func: u32, ret: u32, typmod: i32, args: &[(u32, Option<&str>)]) -> Outcome {

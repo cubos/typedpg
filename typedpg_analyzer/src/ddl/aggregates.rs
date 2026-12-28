@@ -565,6 +565,7 @@ pub fn define_aggregate(interp: &mut PgCatalog, stmt: &DefineStmt) -> Result<(),
         proargdefaulttypes: Vec::new(),
         prolang: crate::pg_catalog::INTERNAL_LANGUAGE,
         prosupport,
+        prosrc: None,
     };
     let proc = super::functions::procedure_create(interp, proc, stmt.replace)?;
     // AggregateCreate's own replacement rules.

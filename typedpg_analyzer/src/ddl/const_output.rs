@@ -782,7 +782,7 @@ fn range_out(interp: &PgCatalog, typname: &str, v: &str, style: Style) -> Option
     // Each bound as an ordered value and its output.
     enum Val {
         Int(i128),
-        Num(crate::decimal::Decimal),
+        Num(String),
         Time(i128),
     }
     let settings = Settings::of(interp);
@@ -794,7 +794,7 @@ fn range_out(interp: &PgCatalog, typname: &str, v: &str, style: Style) -> Option
             }
             "numrange" => {
                 let out = numeric_out(b)?;
-                (Val::Num(crate::decimal::Decimal::parse(&out)?), out)
+                (Val::Num(out.clone()), out)
             }
             "daterange" => {
                 let d = dt::date_value(b, &settings)?;
@@ -862,7 +862,9 @@ fn range_out(interp: &PgCatalog, typname: &str, v: &str, style: Style) -> Option
     if let (Some((l, _)), Some((u, _))) = (&lower, &upper) {
         let order = match (l, u) {
             (Val::Int(a), Val::Int(b)) | (Val::Time(a), Val::Time(b)) => a.cmp(b),
-            (Val::Num(a), Val::Num(b)) => a.compare(*b)?,
+            (Val::Num(a), Val::Num(b)) => {
+                crate::eval::compare(crate::pg_catalog::oid::NUMERIC, a, b)?
+            }
             _ => return None,
         };
         match order {

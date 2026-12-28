@@ -777,7 +777,7 @@ fn long_list(
     {
         return None;
     }
-    let key_int = crate::fold::IntType::of(base);
+    let key_int = int_width(base);
     // The column takes part in an IN list's common type, not in an
     // array's.
     let mut widest = if array { None } else { key_int };
@@ -798,13 +798,13 @@ fn long_list(
         let val = check_value(interp, element, key)?;
         if key_int.is_some() {
             let written = match (cast, literal.val.as_ref()?) {
-                (Some(target), _) => Some(crate::fold::IntType::of(target)?),
+                (Some(target), _) => Some(int_width(target)?),
                 (None, ast::AConstValue::String(_)) => None,
-                (None, ast::AConstValue::Integer(_)) => Some(crate::fold::IntType::Int4),
+                (None, ast::AConstValue::Integer(_)) => int_width(oid::INT4),
                 (None, ast::AConstValue::Float(f)) => {
                     let v = crate::literal_input::parse_pg_integer(&f.fval)?;
                     i64::try_from(v).ok()?;
-                    Some(crate::fold::IntType::Int8)
+                    int_width(oid::INT8)
                 }
                 _ => return None,
             };
@@ -821,6 +821,16 @@ fn long_list(
         }
     }
     (widest == key_int).then(|| Expr::Saop(col.to_owned(), vals))
+}
+
+/// An integer type's width in bytes.
+fn int_width(t: crate::oid::PgTypeOid) -> Option<u8> {
+    match t {
+        oid::INT2 => Some(2),
+        oid::INT4 => Some(4),
+        oid::INT8 => Some(8),
+        _ => None,
+    }
 }
 
 /// The operator an `A_Expr` names, unqualified or in `pg_catalog` (where
@@ -1028,25 +1038,19 @@ fn bound_text(interp: &PgCatalog, node: Option<&ast::Node>, key: &PartKey) -> Op
 }
 
 /// An operator over constants (`+1000`, `1000 + 0`, `500 * 4`), as
-/// eval_const_expressions folds it before the proof (crate::fold): its
+/// eval_const_expressions folds it before the proof (crate::eval): its
 /// value under the rules [`check_value`] applies to a literal of its type.
 /// An integer compares with an integer key in one btree family, and is
 /// coerced to a `numeric` or `float8` key's type; a `numeric` compares
 /// with a `numeric` key only — against an integer key PostgreSQL casts the
 /// column instead.
 fn folded(interp: &PgCatalog, v: &ast::Node, base: crate::oid::PgTypeOid) -> Option<Val> {
-    let value = crate::fold::fold(Some(v), interp)?.ok()?;
-    let datum = match (value, base) {
-        (crate::fold::Value::Int(i, _), oid::INT2 | oid::INT4 | oid::INT8) => Datum::Int(i),
-        (crate::fold::Value::Int(i, _), oid::FLOAT8) => {
-            Datum::Float(super::float_key(i64::try_from(i).ok()? as f64))
-        }
-        (crate::fold::Value::Int(i, _), oid::NUMERIC) => {
-            Datum::Numeric(NumericKey::parse(&i.to_string())?)
-        }
-        (crate::fold::Value::Numeric(text), oid::NUMERIC) => {
-            Datum::Numeric(NumericKey::parse(&text)?)
-        }
+    let (t, value) = crate::eval::constant(Some(v), interp).value()?;
+    let datum = match (crate::eval::integer(t, &value), base) {
+        (Some(i), oid::INT2 | oid::INT4 | oid::INT8) => Datum::Int(i),
+        (Some(i), oid::FLOAT8) => Datum::Float(super::float_key(i64::try_from(i).ok()? as f64)),
+        (Some(_), oid::NUMERIC) => Datum::Numeric(NumericKey::parse(&value)?),
+        (None, oid::NUMERIC) if t == oid::NUMERIC => Datum::Numeric(NumericKey::parse(&value)?),
         _ => return None,
     };
     Some(Val {

@@ -757,6 +757,7 @@ pub fn create_function(interp: &mut PgCatalog, stmt: &CreateFunctionStmt) -> Res
     // OUT or VARIADIC, and proargnames when some parameter is named; the
     // analyzer keeps the three together whenever either applies.
     let keep_all = params.has_modes || params.names.iter().any(|n| !n.is_empty());
+    let prosrc = (language == "internal").then(|| internal_prosrc(attrs.as_clause, &name));
     let proc = PgProc {
         oid: PENDING_OID,
         proname: name,
@@ -787,6 +788,7 @@ pub fn create_function(interp: &mut PgCatalog, stmt: &CreateFunctionStmt) -> Res
         proargdefaulttypes: params.default_types.clone(),
         prolang,
         prosupport: attrs.support,
+        prosrc,
     };
     let proc = procedure_create(interp, proc, stmt.replace)?;
     record_routine_body(interp, stmt, &attrs, &proc, &language);
@@ -844,7 +846,7 @@ pub fn create_function(interp: &mut PgCatalog, stmt: &CreateFunctionStmt) -> Res
     // The language's validator, with the routine already in the catalog (a
     // recursive SQL function resolves).
     if language == "internal" {
-        fmgr_internal_validator(attrs.as_clause, &proc)?;
+        fmgr_internal_validator(&proc)?;
     }
     let settings = super::session::RoutineSettings::of(interp, &attrs.common.set_items);
     // An inline body was parsed (interpret_AS_clause) before the routine's
@@ -1056,15 +1058,10 @@ fn interpret_as_clause(
     Ok(())
 }
 
-/// The C function names of the built-in (`LANGUAGE internal`) functions,
-/// sorted (`SELECT DISTINCT prosrc FROM pg_proc WHERE prolang = 12` on
-/// PostgreSQL 19.0 — the entries of `fmgr_builtins`).
-const BUILTIN_PROSRC: &str = include_str!("builtin_prosrc.txt");
-
-/// `fmgr_internal_validator` (pg_proc.c): a `LANGUAGE internal` function's
-/// body names a built-in C function.
-fn fmgr_internal_validator(as_clause: Option<&DefElem>, proc: &PgProc) -> Result<(), DdlError> {
-    let prosrc = match as_clause.and_then(|de| de.arg.as_ref()) {
+/// The C function a `LANGUAGE internal` routine runs: its AS clause, or its
+/// own name without one (interpret_AS_clause).
+fn internal_prosrc(as_clause: Option<&DefElem>, proname: &str) -> String {
+    match as_clause.and_then(|de| de.arg.as_ref()) {
         Some(ast::Node::List(l)) => l
             .items
             .first()
@@ -1073,10 +1070,16 @@ fn fmgr_internal_validator(as_clause: Option<&DefElem>, proc: &PgProc) -> Result
         Some(ast::Node::String(s)) => Some(s.sval.clone()),
         _ => None,
     }
-    .unwrap_or_else(|| proc.proname.clone());
-    let prosrc = prosrc.trim();
-    let mut names = BUILTIN_PROSRC.lines();
-    if names.any(|n| n == prosrc) {
+    .unwrap_or_else(|| proname.to_owned())
+    .trim()
+    .to_owned()
+}
+
+/// `fmgr_internal_validator` (pg_proc.c): a `LANGUAGE internal` function's
+/// body names a built-in C function.
+fn fmgr_internal_validator(proc: &PgProc) -> Result<(), DdlError> {
+    let prosrc = proc.prosrc.as_deref().unwrap_or(&proc.proname);
+    if typedpg_pg_query::eval::is_builtin(prosrc) {
         return Ok(());
     }
     Err(DdlError::TypeNotFound(format!(

@@ -47,11 +47,12 @@ mod condition;
 mod corpus;
 mod datetime_input;
 mod ddl;
-mod decimal;
+
 mod diagnostic;
 mod error;
+mod eval;
 mod expr;
-mod fold;
+
 mod functions;
 mod grouping;
 mod having;
@@ -119,10 +120,10 @@ pub use oid::{
 #[cfg(any(test, feature = "internal"))]
 pub use pg_catalog::{
     AclCatalog, AggKind, ArgMode, AstBinding, AttGenerated, AttIdentity, CastContext, CastMethod,
-    ConType, DepType, EvEnabled, EvType, PgAggregate, PgAm, PgAmop, PgAttribute, PgCast,
-    PgCatalogSeed, PgClass, PgCollation, PgConstraint, PgConversion, PgDepend, PgEnum, PgExtension,
-    PgIndex, PgInherits, PgLanguage, PgNamespace, PgOpclass, PgOperator, PgOpfamily, PgProc,
-    PgRange, PgRewrite, PgSetting, PgTsConfigMap, PgTsObject, PgType, ProKind, ProVolatile,
+    ConType, DepType, EvEnabled, EvType, INTERNAL_LANGUAGE, PgAggregate, PgAm, PgAmop, PgAttribute,
+    PgCast, PgCatalogSeed, PgClass, PgCollation, PgConstraint, PgConversion, PgDepend, PgEnum,
+    PgExtension, PgIndex, PgInherits, PgLanguage, PgNamespace, PgOpclass, PgOperator, PgOpfamily,
+    PgProc, PgRange, PgRewrite, PgSetting, PgTsConfigMap, PgTsObject, PgType, ProKind, ProVolatile,
     RelKind, SeedAcl, SerializedAst, TypAlign, TypCategory, TypStorage, TypType,
 };
 
