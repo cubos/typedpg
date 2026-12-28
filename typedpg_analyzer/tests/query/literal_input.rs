@@ -970,6 +970,13 @@ fn datetime_multi_field_values_decoded() {
         db.analyze("SELECT '2023-02-29'::date"),
         "date/time field value out of range: \"2023-02-29\""
     );
+    // Under each DateStyle, though not with the same message.
+    for t in ["date", "timestamp", "timestamptz"] {
+        assert_first_line!(
+            db.analyze(&format!("SELECT now()::{t} = '42'")),
+            "date/time field value out of range: \"42\""
+        );
+    }
     assert_first_line!(
         db.analyze("SELECT '2024-01-15 12:00 +16'::timestamptz"),
         "time zone displacement out of range: \"2024-01-15 12:00 +16\""

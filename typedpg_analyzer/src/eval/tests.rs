@@ -443,6 +443,11 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
                 "'Feb 30 2024'::text::date::text",
                 "22008: date/time field value out of range: \"Feb 30 2024\"",
             ),
+            // An error under each of them, though not the same one.
+            (
+                "'42'::text::date::text",
+                "22008: date/time field value out of range: \"42\"",
+            ),
             ("interval '1 day ago'::text", "-1 days"),
             (NOON, "unknown"),
             (LOCAL, "unknown"),

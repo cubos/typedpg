@@ -71,7 +71,8 @@ impl Session {
         session
     }
 
-    /// What `f` gives under every value of the settings not known here.
+    /// What `f` gives under every value of the settings not known here:
+    /// nothing certain when they give different results, unless each is an error.
     fn under(
         &self,
         dates: &[(DateStyle, DateOrder)],
@@ -94,6 +95,9 @@ impl Session {
                 match &result {
                     None => result = Some(one),
                     Some(other) if *other == one => {}
+                    // It fails whichever they are: with the message of
+                    // PostgreSQL's defaults, the first ones.
+                    Some(pg::Outcome::Error(_)) if matches!(one, pg::Outcome::Error(_)) => {}
                     Some(_) => return pg::Outcome::Unknown,
                 }
             }
