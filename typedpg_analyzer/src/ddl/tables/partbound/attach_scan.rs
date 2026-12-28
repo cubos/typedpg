@@ -30,8 +30,13 @@
 //! an expression key, a key whose operator class or collation differs from
 //! the column's, a constant it can't order (strings under a collation that
 //! doesn't order by code point: the analyzer has no libc / ICU
-//! comparison), a hash bound, a default partition's negated constraint —
-//! is not proven, so the attach is taken to scan.
+//! comparison), a hash bound, a default partition next to a list of more
+//! than 100 values — is not proven, so the attach is taken to scan.
+//!
+//! A default partition's constraint is the negation of its siblings', with
+//! its `NOT` pushed down; adding a partition next to an existing default
+//! scans the default unless its constraints imply the negation of the new
+//! partition's constraint ([`default_partition_scans`]).
 
 use std::cmp::Ordering;
 
@@ -56,33 +61,8 @@ pub(crate) fn attach_scans(
     part: PgClassOid,
     spec: &PartitionBoundSpec,
 ) -> bool {
-    let Some(pspec) = interp.partition_specs.get(&parent) else {
+    let Some((pspec, bound, raws)) = new_bound(interp, parent, spec) else {
         return true;
-    };
-    let Ok(bound) = super::transform_bound(interp, pspec, spec) else {
-        return true;
-    };
-    // A list's duplicates are dropped from the bound: its texts only line
-    // up with the values without them.
-    let raws: Vec<Option<String>> = match (&bound, pspec.keys.first()) {
-        (Bound::List(values), Some(key)) if values.len() == spec.listdatums.len() => spec
-            .listdatums
-            .iter()
-            .map(|v| bound_text(interp, v.as_ref(), key))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let raw_range = |values: &[Option<ast::Node>]| -> Vec<Option<String>> {
-        values
-            .iter()
-            .zip(&pspec.keys)
-            .map(|(v, key)| bound_text(interp, v.as_ref(), key))
-            .collect()
-    };
-    let raws = Raws {
-        list: raws,
-        lower: raw_range(&spec.lowerdatums),
-        upper: raw_range(&spec.upperdatums),
     };
     let mut constraint = Vec::new();
     let Some(own) = bound_qual(interp, parent, Some(part), pspec, &bound, &raws) else {
@@ -146,6 +126,76 @@ pub(crate) fn attach_scans(
     }
     let predicate = Expr::And(constraint);
     !implied_for(interp, part, &predicate, &keys, 0)
+}
+
+/// Whether adding a partition of `parent` with the (non-default) bound
+/// `spec` — `CREATE TABLE … PARTITION OF` or `ATTACH PARTITION` — makes
+/// PostgreSQL scan its default partition `default` for rows the new
+/// partition would take (check_default_partition_contents,
+/// src/backend/partitioning/partbounds.c): the default's new constraint
+/// is the negation of the new partition's alone
+/// (get_proposed_default_constraint), and the scan is skipped when the
+/// default's validated constraints imply it — or, for a partitioned
+/// default, each partition's do. `true` whenever that can't be shown.
+pub(crate) fn default_partition_scans(
+    interp: &PgCatalog,
+    parent: PgClassOid,
+    default: PgClassOid,
+    spec: &PartitionBoundSpec,
+) -> bool {
+    if spec.is_default {
+        return true;
+    }
+    let Some((pspec, bound, raws)) = new_bound(interp, parent, spec) else {
+        return true;
+    };
+    let Some(own) = bound_qual(interp, parent, None, pspec, &bound, &raws) else {
+        return true;
+    };
+    if own.is_empty() {
+        return true;
+    }
+    let keys: Vec<(&str, &PartKey)> = pspec
+        .keys
+        .iter()
+        .filter_map(|key| Some((key.name.as_deref()?, key)))
+        .collect();
+    let predicate = negate(Expr::And(own));
+    !implied_for(interp, default, &predicate, &keys, 0)
+}
+
+/// The parent's partition spec, `spec` transformed into a bound, and the
+/// literal texts of its values.
+fn new_bound<'a>(
+    interp: &'a PgCatalog,
+    parent: PgClassOid,
+    spec: &PartitionBoundSpec,
+) -> Option<(&'a PartSpec, Bound, Raws)> {
+    let pspec = interp.partition_specs.get(&parent)?;
+    let bound = super::transform_bound(interp, pspec, spec).ok()?;
+    // A list's duplicates are dropped from the bound: its texts only line
+    // up with the values without them.
+    let raws: Vec<Option<String>> = match (&bound, pspec.keys.first()) {
+        (Bound::List(values), Some(key)) if values.len() == spec.listdatums.len() => spec
+            .listdatums
+            .iter()
+            .map(|v| bound_text(interp, v.as_ref(), key))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let raw_range = |values: &[Option<ast::Node>]| -> Vec<Option<String>> {
+        values
+            .iter()
+            .zip(&pspec.keys)
+            .map(|(v, key)| bound_text(interp, v.as_ref(), key))
+            .collect()
+    };
+    let raws = Raws {
+        list: raws,
+        lower: raw_range(&spec.lowerdatums),
+        upper: raw_range(&spec.upperdatums),
+    };
+    Some((pspec, bound, raws))
 }
 
 /// Whether `relid`'s constraints imply `predicate`, or — for a partitioned
@@ -330,19 +380,73 @@ fn bound_qual(
     match bound {
         Bound::Hash { .. } => None,
         Bound::Default => {
-            // The negation of every other partition's constraint: nothing
-            // to check while there is no other partition, and not modeled
-            // otherwise.
-            let others = super::inherit::children_of(interp, parent)
+            // The negation of every other partition's constraint
+            // (get_qual_for_list / get_qual_for_range for a default): nothing
+            // to check while there is no other partition. Its NOT is pushed
+            // down by eval_const_expressions before the proof.
+            let siblings: Vec<&Bound> = super::inherit::children_of(interp, parent)
                 .into_iter()
                 .filter(|&c| Some(c) != part)
-                .any(|c| {
-                    interp
-                        .partition_bounds
-                        .get(&c)
-                        .is_some_and(|b| !matches!(b, Bound::Default))
-                });
-            (!others).then(Vec::new)
+                .filter_map(|c| interp.partition_bounds.get(&c))
+                .filter(|b| !matches!(b, Bound::Default))
+                .collect();
+            if siblings.is_empty() {
+                return Some(Vec::new());
+            }
+            let others = match spec.strategy {
+                // The key equals one of the siblings' values (the NULL
+                // tested apart, when one of them takes it).
+                Strategy::List => {
+                    let mut values = Vec::new();
+                    for sibling in siblings {
+                        let Bound::List(own) = sibling else {
+                            return None;
+                        };
+                        values.extend(own.iter().cloned());
+                    }
+                    let has_null = values.iter().any(Option::is_none);
+                    values.retain(Option::is_some);
+                    if has_null {
+                        values.push(None);
+                    }
+                    let list = Bound::List(values);
+                    and_or_single(bound_qual(
+                        interp,
+                        parent,
+                        None,
+                        spec,
+                        &list,
+                        &Raws::default(),
+                    )?)
+                }
+                // Every key column IS NOT NULL, and the key within one of
+                // the siblings' ranges (each without its own NULL tests).
+                Strategy::Range => {
+                    let n = spec.keys.len();
+                    let mut arms = Vec::new();
+                    for sibling in siblings {
+                        if !matches!(sibling, Bound::Range { .. }) {
+                            return None;
+                        }
+                        let qual =
+                            bound_qual(interp, parent, None, spec, sibling, &Raws::default())?;
+                        let rest: Vec<Expr> = qual.into_iter().skip(n).collect();
+                        if rest.is_empty() {
+                            return None;
+                        }
+                        arms.push(and_or_single(rest));
+                    }
+                    let mut items: Vec<Expr> = spec
+                        .keys
+                        .iter()
+                        .map(|key| key.name.clone().map(Expr::NotNull))
+                        .collect::<Option<_>>()?;
+                    items.push(or_or_single(arms));
+                    Expr::And(items)
+                }
+                Strategy::Hash => return None,
+            };
+            Some(vec![negate(others)])
         }
         Bound::List(values) => {
             let key = spec.keys.first()?;
@@ -644,6 +748,11 @@ fn check_expr(rel: &Rel<'_>, node: Option<&ast::Node>) -> Expr {
 }
 
 fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
+    aexpr_named(rel, a, operator_name(&a.name)?)
+}
+
+/// [`aexpr`], its operator named `name`.
+fn aexpr_named(rel: &Rel<'_>, a: &ast::AExpr, name: &str) -> Option<Expr> {
     let interp = rel.interp;
     let keys = rel.keys;
     let compared = |column: Option<&ast::Node>, value: Option<&ast::Node>, op: Op| {
@@ -688,11 +797,15 @@ fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
         compared(a.lexpr.as_ref(), a.rexpr.as_ref(), op)
             .or_else(|| compared(a.rexpr.as_ref(), a.lexpr.as_ref(), op.commuted()))
     };
-    if a.kind == AExprKind::AexprOp && operator_name(&a.name) == Some("<>") {
+    if a.kind == AExprKind::AexprOp && name == "<>" {
         // The negator of the btree equality; a boolean key's is folded.
         return Some(negate(boolean(binary(Op::Eq)?)));
     }
-    let op = Op::from_name(operator_name(&a.name)?)?;
+    // `NOT IN (…)` is `<> ALL (…)`: the negation of the `IN`.
+    if a.kind == AExprKind::AexprIn && name == "<>" {
+        return aexpr_named(rel, a, "=").map(negate);
+    }
+    let op = Op::from_name(name)?;
     match a.kind {
         AExprKind::AexprOp => binary(op).map(boolean),
         AExprKind::AexprIn if op == Op::Eq => {
@@ -759,6 +872,13 @@ fn long_list(
     array: bool,
 ) -> Option<Expr> {
     let interp = rel.interp;
+    // A cast to a domain changes the IN list's common type: not followed.
+    if let Some(ast::Node::TypeCast(tc)) = column {
+        let target = crate::ddl::util::resolve_type_name(tc.type_name.as_ref()?, interp)?;
+        if interp.unwrap_domain(target) != target {
+            return None;
+        }
+    }
     let col = column_name(rel, column)?;
     let (_, key) = rel.keys.iter().find(|(name, _)| *name == col)?;
     // equal() holds only where both arrays come out of the same type,
@@ -841,9 +961,10 @@ fn operator_name(name: &[Option<ast::Node>]) -> Option<&str> {
 /// `schema.t.col`), under any casts to the column's own type and type
 /// modifier — coerce_type returns the column itself for its own type, and
 /// coerce_type_typmod skips a typmod it already has
-/// (src/backend/parser/parse_coerce.c). A cast to a domain over that type,
-/// or without the column's typmod, leaves a `CoerceToDomain` /
-/// `RelabelType` the proof doesn't see through.
+/// (src/backend/parser/parse_coerce.c). A cast to a domain over that type
+/// counts when the planner relabels it away ([`relabels_to`]); a cast to
+/// a domain with constraints, or without the column's typmod, leaves a
+/// `CoerceToDomain` / `RelabelType` the proof doesn't see through.
 fn column_name<'a>(rel: &Rel<'_>, node: Option<&'a ast::Node>) -> Option<&'a str> {
     let interp = rel.interp;
     match node? {
@@ -881,10 +1002,66 @@ fn column_name<'a>(rel: &Rel<'_>, node: Option<&'a ast::Node>) -> Option<&'a str
                 Some(crate::typmod::encode(interp, target, type_name).ok()??)
             };
             let attribute = interp.attribute_by_name(rel.relid, col)?;
-            (attribute.atttypid == target && attribute.atttypmod == typmod).then_some(col)
+            let own_type = attribute.atttypid == target && attribute.atttypmod == typmod;
+            let relabeled = typmod.is_none()
+                && attribute.atttypmod.is_none()
+                && relabels_to(interp, target, attribute.atttypid, attribute.attcollation);
+            (own_type || relabeled).then_some(col)
         }
         _ => None,
     }
+}
+
+/// Whether a cast to `domain` over a column of type `column` (and
+/// collation `collation`) is a mere relabel the planner takes away:
+/// `eval_const_expressions` turns a `CoerceToDomain` of a domain with no
+/// constraints into a `RelabelType`, and `applyRelabelType` drops it over
+/// the column when type, typmod and collation all come back to the
+/// column's. Every domain of the chain down to `column` must have no
+/// constraint (no `CHECK`, valid or not, and no `NOT NULL`) and no typmod;
+/// its collation must be the default or the column's (assign_collations
+/// lets the column's collation bubble up through a domain without a
+/// non-default one). The domains of `pg_catalog` and
+/// `information_schema` are left out: the seed keeps no rows of their
+/// constraints.
+fn relabels_to(
+    interp: &PgCatalog,
+    domain: crate::oid::PgTypeOid,
+    column: crate::oid::PgTypeOid,
+    collation: Option<crate::oid::PgCollationOid>,
+) -> bool {
+    let mut current = domain;
+    for _ in 0..32 {
+        if current == column {
+            return current != domain;
+        }
+        let Some(t) = interp.pg_type.get(&current) else {
+            return false;
+        };
+        let constrained = t.typnotnull
+            || interp
+                .domain_constraints
+                .get(&current)
+                .is_some_and(|c| !c.is_empty());
+        if t.typtype != crate::pg_catalog::TypType::Domain
+            || constrained
+            || t.typtypmod.is_some()
+            || t.typcollation.is_some_and(|c| {
+                c != crate::oid::PgCollationOid::from_raw(100) && Some(c) != collation
+            })
+            || matches!(
+                interp.namespace_name(t.typnamespace),
+                Some("pg_catalog" | "information_schema") | None
+            )
+        {
+            return false;
+        }
+        let Some(base) = t.typbasetype else {
+            return false;
+        };
+        current = base;
+    }
+    false
 }
 
 /// A constant a `CHECK` compares a key column with, as the key orders it —
@@ -1035,8 +1212,16 @@ fn bound_text(interp: &PgCatalog, node: Option<&ast::Node>, key: &PartKey) -> Op
 /// with a `numeric` key only — against an integer key PostgreSQL casts the
 /// column instead.
 fn folded(interp: &PgCatalog, v: &ast::Node, base: crate::oid::PgTypeOid) -> Option<Val> {
-    let value = crate::fold::fold(Some(v), interp)?.ok()?;
-    let datum = match (value, base) {
+    let Some(value) = crate::fold::fold(Some(v), interp) else {
+        // `numeric_add` & co. over constants, which the fold leaves.
+        let value = (base == oid::NUMERIC).then(|| numeric_arith(interp, v))??;
+        return Some(Val {
+            datum: Datum::Numeric(NumericKey::parse(&value.to_text())?),
+            raw: None,
+            days: false,
+        });
+    };
+    let datum = match (value.ok()?, base) {
         (crate::fold::Value::Int(i, _), oid::INT2 | oid::INT4 | oid::INT8) => Datum::Int(i),
         (crate::fold::Value::Int(i, _), oid::FLOAT8) => {
             Datum::Float(super::float_key(i64::try_from(i).ok()? as f64))
@@ -1054,6 +1239,55 @@ fn folded(interp: &PgCatalog, v: &ast::Node, base: crate::oid::PgTypeOid) -> Opt
         raw: None,
         days: false,
     })
+}
+
+/// A constant `+`, `-` or `*` (prefix `+` / `-` too) with a `numeric`
+/// side, as `numeric_add`, `numeric_sub`, `numeric_mul`, `numeric_uplus`
+/// and `numeric_uminus` compute it exactly — the planner evaluates them
+/// before predtest. An integer side is what the fold gives it (an integer
+/// overflow fails the statement: `None`). `None` for anything else, a
+/// `NaN` or an infinity, or an operator shadowed outside `pg_catalog`.
+fn numeric_arith(interp: &PgCatalog, node: &ast::Node) -> Option<crate::decimal::Decimal> {
+    use crate::decimal::Decimal;
+    match crate::fold::fold(Some(node), interp) {
+        Some(Ok(crate::fold::Value::Int(i, _))) => {
+            return Some(Decimal::int(i64::try_from(i).ok()?));
+        }
+        Some(Ok(crate::fold::Value::Numeric(raw))) => {
+            return Decimal::parse(raw.trim_matches(|c: char| c.is_ascii_whitespace()));
+        }
+        Some(Err(_)) => return None,
+        None => {}
+    }
+    let ast::Node::AExpr(e) = node else {
+        return None;
+    };
+    if e.kind != AExprKind::AexprOp {
+        return None;
+    }
+    let names = crate::expr::extract_string_fields(&e.name);
+    let op = match names.as_slice() {
+        [op] => op.as_str(),
+        [schema, op] if schema == "pg_catalog" => op.as_str(),
+        _ => return None,
+    };
+    if !matches!(op, "+" | "-" | "*") || crate::fold::shadowed(op, interp) {
+        return None;
+    }
+    let right = numeric_arith(interp, e.rexpr.as_ref()?)?;
+    let Some(left) = e.lexpr.as_ref() else {
+        return match op {
+            "+" => Some(right),
+            "-" => right.checked_neg(),
+            _ => None,
+        };
+    };
+    let left = numeric_arith(interp, left)?;
+    match op {
+        "+" => left.checked_add(right),
+        "-" => left.checked_sub(right),
+        _ => left.checked_mul(right),
+    }
 }
 
 /// A literal's text (`'2024-01-01'`, `1000`, `'x'::text`'s `x`), the cast

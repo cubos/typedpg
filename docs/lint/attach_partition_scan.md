@@ -56,7 +56,8 @@ usual way to add a partition, so the scan hits exactly the large tables.
 ## Reported when
 
 `CREATE TABLE … PARTITION OF` with a bound scans the default partition the
-same way, and is reported when the partitioned table has one.
+same way, and is reported when the partitioned table has one whose
+constraints don't exclude the new bound (below).
 
 The attached table was created by an earlier migration file, and its
 validated `CHECK` and `NOT NULL` constraints don't imply the partition
@@ -71,22 +72,26 @@ constraint:
 - Implied: `CHECK (id >= 1000 AND id < 2000)`, `CHECK (id BETWEEN 1000 AND
   1999)`, `CHECK (id IN (1000, 1001))`, a narrower range,
   `CHECK (NOT (id < 1000 OR id >= 2000))`, `CHECK (id::integer >= 1000 AND
-  id::integer < 2000)` on an `integer` column, `CHECK (t.id >= 1000 …)` on
-  table `t`, `CHECK (id >= +1000 AND id < 500 * 4)`. Not implied:
+  id::integer < 2000)` on an `integer` column, `CHECK (id::d_int >= 1000
+  …)` with `CREATE DOMAIN d_int AS integer` (no constraint),
+  `CHECK (t.id >= 1000 …)` on table `t`, `CHECK (id >= +1000 AND id < 500 *
+  4)`, `CHECK (n >= 999.5 + 0.5 …)` on a `numeric` column. Not implied:
   `CHECK (id > 0)`, a `NOT VALID` check, `CHECK (id::numeric >= 1000 …)` or
   `CHECK (id::bigint >= 1000 …)` on an `integer` column, a cast to a domain
-  (`id::d_int`, even where PostgreSQL proves it: a domain without
-  constraints), `CHECK (id >= 1000.0 + 0 …)` on an `integer` column.
+  with a `CHECK` or `NOT NULL`, `CHECK (id >= 1000.0 + 0 …)` on an
+  `integer` column.
 - Comparisons (`<`, `<=`, `=`, `<>`, `>=`, `>`), `IN`, `= ANY (ARRAY[…])`
   and `BETWEEN`, combined with `AND` / `OR` / `NOT`, count; anything else
   proves nothing. `NOT` is pushed down as PostgreSQL does (`NOT (id < 1000)`
   is `id >= 1000`, `NOT (a OR b)` is `NOT a AND NOT b`, `NOT (id IS NULL)` is
   `id IS NOT NULL`). The column may be cast to its own type (with its own
-  type modifier) and qualified with its table's name. Arithmetic on integer
-  constants (`+1000`, `1000 + 0`, `500 * 4`) counts as the value it
-  computes, under the same type rules as a literal; arithmetic on
-  `numeric` constants (`+1000.0`, `999.5 + 0.5`) is not folded and proves
-  nothing.
+  type modifier), or to a domain over it with no constraint or type
+  modifier and no collation other than the default or the column's
+  (PostgreSQL drops that cast), and qualified with
+  its table's name. Arithmetic on integer constants (`+1000`, `1000 + 0`,
+  `500 * 4`) counts as the value it computes, under the same type rules as
+  a literal; so does `+`, `-` or `*` on `numeric` constants (`+1000.0`,
+  `999.5 + 0.5`) compared with a `numeric` column.
 - A list of more than 100 values (`IN (…)` or `= ANY (ARRAY[…])`) is proven
   only by a `CHECK` with the identical list: the same values in the same
   order, of the key's type, without duplicates or `NULL` — and never for a
@@ -106,9 +111,16 @@ constraint:
   a `CHECK` with exactly the bound's constants is proven.
 - Boolean keys: `CHECK (b)` implies `IN (true)` and `CHECK (NOT b)` implies
   `IN (false)`, but `IN (true, false)` needs `CHECK (b IN (true, false))`.
-- Always reported: a hash bound (no `CHECK` can imply it), a `DEFAULT` bound
-  when the parent has other partitions, an expression key, and a key with a
-  non-default operator class or a collation other than the column's.
+- A `DEFAULT` bound, when the parent has other partitions, needs the key
+  outside every other partition's bound: next to `FROM (0) TO (10)`,
+  `CHECK (id < 0 OR id >= 10)` or `CHECK (id >= 100)`; next to
+  `IN (1, 2, 3)`, `CHECK (id NOT IN (1, 2, 3))` or `CHECK (id >= 100)`. When
+  the other partitions' lists hold more than 100 values together, no
+  `CHECK` is proven. A parent that is itself a default partition adds its
+  own (the grandparent's other partitions excluded).
+- Always reported: a hash bound (no `CHECK` can imply it), an expression
+  key, and a key with a non-default operator class or a collation other
+  than the column's.
 
 Each case has its own help line; for a hash bound:
 
@@ -118,18 +130,27 @@ Each case has its own help line; for a hash bound:
 
 When the parent has a default partition created by an earlier file,
 PostgreSQL also scans it for rows that belong to the new partition, and that
-is a second finding:
+is a second finding — unless the default's validated `CHECK` and `NOT NULL`
+constraints exclude the new bound (or, for a partitioned default, each of
+its partitions' do): next to `CREATE TABLE e1 PARTITION OF e FOR VALUES FROM
+(1000) TO (2000)`, `CHECK (id < 1000)` on the default skips the scan.
 
 ```
 warning[locking/attach_partition_scan]: ATTACH PARTITION scans every row of the default partition public.e_def under an ACCESS EXCLUSIVE lock, for rows that belong to public.e1
 ```
+
+Its help suggests that `CHECK` on the default (`NOT VALID`, then
+`VALIDATE CONSTRAINT` in an earlier migration).
 
 ## Not reported
 
 - A table created earlier in the same file.
 - A partitioned table with no partitions, or whose partitions' constraints
   each imply the bound.
-- A `DEFAULT` partition attached to a parent with no other partitions.
+- A `DEFAULT` partition attached to a parent with no other partitions, or
+  whose `CHECK` excludes every other partition's bound.
+- The default partition, when its `CHECK` excludes the new partition's
+  bound.
 
 ## Configuration
 
