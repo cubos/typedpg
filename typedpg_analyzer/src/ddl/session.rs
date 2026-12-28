@@ -1401,6 +1401,15 @@ impl<T: Clone + PartialEq> Guc<T> {
         self.roles.values().all(|v| v == value).then_some(value)
     }
 
+    /// The value an application's session starts with: the one declared,
+    /// else the default.
+    pub(crate) fn of_new_session(&self) -> Option<&T> {
+        self.declared().or_else(|| {
+            let none = self.database.is_none() && self.all_roles.is_none();
+            (none && self.roles.values().all(|v| *v == self.default)).then_some(&self.default)
+        })
+    }
+
     /// `SET [LOCAL]` (`value`), or `SET ... TO DEFAULT` / `RESET` (`None`).
     fn set(&mut self, value: Option<T>, is_local: bool) {
         if is_local {

@@ -7,9 +7,44 @@ use typedpg_pg_query::eval as pg;
 use typedpg_pg_query::eval::{DateOrder, DateStyle, IntervalStyle};
 
 use super::allowed;
-use crate::ddl::session::TimeZone;
+use crate::ddl::session::{Guc, TimeZone};
 use crate::oid::PgTypeOid;
 use crate::pg_catalog::{PgCatalog, oid};
+
+/// A setting of [`Session`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setting {
+    DateStyle,
+    IntervalStyle,
+    TimeZone,
+    ExtraFloatDigits,
+    ByteaOutput,
+}
+
+/// The settings that are unknown in an application's session when no migration
+/// declares them; any other has PostgreSQL's default. `initdb` writes
+/// `DateStyle` and `TimeZone` in the server's configuration after the machine's
+/// locale and zone; the default of the others is fixed, but a connection may
+/// `SET` them.
+///
+/// A connection's `SET` wins over what a migration declares too: there the
+/// declaration is trusted.
+const UNKNOWN_UNDECLARED: &[Setting] = &[
+    Setting::DateStyle,
+    Setting::IntervalStyle,
+    Setting::TimeZone,
+    Setting::ExtraFloatDigits,
+    Setting::ByteaOutput,
+];
+
+/// What the setting `guc` is in an application's session, if known.
+fn of_application<T: Clone + PartialEq>(setting: Setting, guc: &Guc<T>) -> Option<T> {
+    if UNKNOWN_UNDECLARED.contains(&setting) {
+        guc.declared().cloned()
+    } else {
+        guc.of_new_session().cloned()
+    }
+}
 
 /// A session's settings, as far as they are known: what one that isn't
 /// changes is unknown.
@@ -37,9 +72,7 @@ impl Session {
     /// are applied, else one the database starts (`ALTER DATABASE ... SET`).
     ///
     /// A setting nothing sets has PostgreSQL's default in the migrations'
-    /// session, and is unknown in an application's: `initdb` writes `DateStyle`
-    /// and `TimeZone` in the server's configuration after the machine's locale
-    /// and zone, and a client sets any of them without a migration telling.
+    /// session; in an application's, see [`UNKNOWN_UNDECLARED`].
     pub(crate) fn of(interp: &PgCatalog) -> Session {
         if interp.in_migration {
             return Session {
@@ -51,11 +84,13 @@ impl Session {
             };
         }
         Session {
-            date: interp.datestyle.declared().copied().flatten(),
-            interval: interp.intervalstyle.declared().copied().flatten(),
-            timezone: interp.timezone.declared().and_then(zone),
-            float_digits: interp.float_digits.declared().copied().flatten(),
-            bytea_escape: interp.bytea_escape.declared().copied().flatten(),
+            date: of_application(Setting::DateStyle, &interp.datestyle).flatten(),
+            interval: of_application(Setting::IntervalStyle, &interp.intervalstyle).flatten(),
+            timezone: of_application(Setting::TimeZone, &interp.timezone)
+                .as_ref()
+                .and_then(zone),
+            float_digits: of_application(Setting::ExtraFloatDigits, &interp.float_digits).flatten(),
+            bytea_escape: of_application(Setting::ByteaOutput, &interp.bytea_escape).flatten(),
         }
     }
 

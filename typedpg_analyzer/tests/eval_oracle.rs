@@ -1441,3 +1441,92 @@ fn eval_oracle_dates_and_times_are_read_and_printed_as_postgresql_does() {
         failures[..failures.len().min(40)].join("\n")
     );
 }
+
+/// Servers whose configuration, or whose clients, set what no migration
+/// declares: no column that is NULL on one of them is NOT NULL — not by a
+/// constant of the query, nor by one the migrations stored, read in the
+/// server's own settings.
+#[test]
+fn eval_oracle_no_column_is_not_null_by_an_undeclared_setting() {
+    const SERVERS: &[&str] = &[
+        "SET TimeZone = 'UTC'",
+        "SET TimeZone = 'America/Sao_Paulo'",
+        "SET TimeZone = 'Asia/Kolkata'",
+        "SET DateStyle = 'ISO, DMY'",
+        "SET IntervalStyle = 'iso_8601'",
+        "SET extra_float_digits = -3",
+        "SET bytea_output = 'escape'",
+    ];
+    const SCHEMA: &str = "
+        CREATE TABLE stored (
+            at timestamptz CHECK (at > '2024-01-01 00:00'),
+            ends timestamptz,
+            n int,
+            CHECK (ends > '2024-01-01 00:00' OR n IS NOT NULL)
+        );
+        CREATE TABLE days (day date CHECK (day > '2/3/2024'));
+        CREATE TABLE defaulted (id int, at timestamptz DEFAULT '2024-01-01 00:00');
+        CREATE TABLE parted (at timestamptz) PARTITION BY RANGE (at);
+        CREATE TABLE parted_2024 PARTITION OF parted
+            FOR VALUES FROM ('2024-01-01 00:00') TO ('2025-01-01 00:00');
+        CREATE TABLE printed (i interval, f float8, b bytea);";
+    // Rows, each stored where the server's constraints allow it, and queries.
+    const ROWS: &[&str] = &[
+        "INSERT INTO stored (at) VALUES ('2023-12-31 20:00+00')",
+        "INSERT INTO stored (ends) VALUES ('2023-12-31 20:00+00')",
+        "INSERT INTO days VALUES ('2024-02-20')",
+        "INSERT INTO defaulted (id) VALUES (1)",
+        "INSERT INTO parted VALUES ('2023-12-31 20:00+00')",
+        "INSERT INTO printed DEFAULT VALUES",
+    ];
+    const QUERIES: &[&str] = &[
+        "SELECT CASE WHEN '2024-01-01 00:00'::timestamptz = '2024-01-01 00:00+00' THEN 1 END",
+        "SELECT CASE WHEN '2/3/2024'::date = '2024-02-03' THEN 1 END",
+        "SELECT CASE WHEN at > '2024-01-01 00:00+00' THEN 1 END FROM stored WHERE at IS NOT NULL",
+        "SELECT n FROM stored WHERE ends < '2024-01-01 00:00+00'",
+        "SELECT CASE WHEN day > '2024-03-01' THEN 1 END FROM days WHERE day IS NOT NULL",
+        "SELECT CASE WHEN at = '2024-01-01 00:00+00' THEN 1 END FROM defaulted",
+        "INSERT INTO defaulted (id) VALUES (2) \
+         RETURNING CASE WHEN at = '2024-01-01 00:00+00' THEN 1 END",
+        "SELECT CASE WHEN at >= '2024-01-01 00:00+00' THEN 1 END FROM parted_2024",
+        "SELECT i FROM printed WHERE coalesce(i, interval '1 day')::text <> '1 day'",
+        "SELECT f FROM printed WHERE coalesce(f, 1.0::float8 / 3)::text <> '0.3333333333333333'",
+        r"SELECT b FROM printed WHERE coalesce(b, '\x61'::bytea)::text <> '\x61'",
+    ];
+    let mut db = PgCatalog::new().unwrap();
+    // (The server here isn't the one of the others.)
+    db.skip_pg_sanity();
+    db.apply_sql(SCHEMA).unwrap();
+    let mut null_somewhere = vec![None; QUERIES.len()];
+    for server in SERVERS {
+        let mut client = connect();
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA undeclared; SET search_path = undeclared; {server}; {SCHEMA}"
+            ))
+            .expect("the migrations");
+        for row in ROWS {
+            // (A CHECK of this server may refuse it.)
+            let _ = client.batch_execute(row);
+        }
+        for (query, null) in QUERIES.iter().zip(&mut null_somewhere) {
+            let messages = client.simple_query(query).expect(query);
+            if messages
+                .iter()
+                .any(|m| matches!(m, postgres::SimpleQueryMessage::Row(r) if r.get(0).is_none()))
+            {
+                *null = Some(server);
+            }
+        }
+        client
+            .batch_execute("DROP SCHEMA undeclared CASCADE")
+            .expect("dropped");
+    }
+    for (query, null) in QUERIES.iter().zip(null_somewhere) {
+        let server = null.unwrap_or_else(|| panic!("{query}: NULL on no server"));
+        assert!(
+            db.analyze(query).unwrap().columns[0].nullable,
+            "{query}: NULL after {server}"
+        );
+    }
+}
