@@ -712,7 +712,10 @@ mod tests {
         let mut db = PgCatalog::new().unwrap();
         db.apply_sql(
             "CREATE DOMAIN score AS int;
-             CREATE TABLE t (n int, m numeric, f float8, r float4, d date, s text, c score);",
+             CREATE TABLE t (n int, m numeric, f float8, r float4, d date, s text, c score);
+             CREATE FUNCTION vadd(int, int) RETURNS int LANGUAGE sql VOLATILE
+                 AS 'SELECT $1 + (random() * 20)::int';
+             CREATE OPERATOR <+> (LEFTARG = int, RIGHTARG = int, FUNCTION = vadd);",
         )
         .unwrap();
         for (sql, span, message) in [
@@ -761,6 +764,7 @@ mod tests {
             // A volatile value is computed for each bound: both may hold.
             "SELECT n FROM t WHERE random() * 20 BETWEEN 15 AND 5",
             "SELECT n FROM t WHERE (random() * 20)::int BETWEEN 15 AND 5",
+            "SELECT n FROM t WHERE n <+> 0 BETWEEN 15 AND 5",
             "SELECT n FROM t WHERE (SELECT max(n) + random() FROM t) BETWEEN 10 AND 1",
             "SELECT n FROM t WHERE n BETWEEN 1 AND 10",
             "SELECT n FROM t WHERE n BETWEEN 1 AND 1",

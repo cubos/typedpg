@@ -365,18 +365,32 @@ fn handle_between(
     }
     // PostgreSQL evaluates the value once per comparison (`a >= b AND a <= c`):
     // a volatile one may pass both with inverted bounds.
-    let evaluated_once = a.as_ref().is_none_or(|a| {
-        !a.nodes().any(|(n, _)| match n {
+    let evaluated_alike = || {
+        !a.iter().flat_map(|a| a.nodes()).any(|(n, _)| match n {
             typedpg_pg_query::NodeRef::FuncCall(f) => {
                 crate::ddl::volatile::may_be_volatile(f, ctx.snapshot)
             }
+            typedpg_pg_query::NodeRef::AExpr(e) => match e.name.last() {
+                Some(Some(ast::Node::String(name))) => {
+                    ctx.snapshot.pg_operator.values().any(|op| {
+                        op.oprname == name.sval
+                            && op
+                                .oprcode
+                                .and_then(|f| ctx.snapshot.pg_proc.get(&f))
+                                .is_some_and(|f| {
+                                    f.provolatile == crate::pg_catalog::ProVolatile::Volatile
+                                })
+                    })
+                }
+                _ => false,
+            },
             typedpg_pg_query::NodeRef::SubLink(_) => true,
             _ => false,
         })
-    });
+    };
     if kind == Kind::AexprBetween
-        && evaluated_once
         && crate::pg_catalog::collecting_column_ref_bindings()
+        && evaluated_alike()
     {
         let value = infer_expr(a.as_ref(), ctx, params, TypeGoal::NONE)?.type_oid;
         let operator = |op, bound: &Option<ast::Node>, params: &mut ParamCollector| {
