@@ -66,13 +66,18 @@ fn main() {
     // malloc() charged to the evaluation in progress (csrc/pg/eval.c),
     // localtime.c with its functions guarded against a time zone nothing is
     // known of, cash.c telling the amount it reads, geo_ops.c with a hypot()
-    // every libm agrees on, the range and row types with the splitting of a
+    // every libm agrees on, timestamp.c scaling an interval only where every
+    // server rounds the same, the range and row types with the splitting of a
     // literal (csrc/parts.h).
     for (imported, wrapper) in [
         ("src/backend/utils/mmgr/aset.c", "csrc/wrapped/aset.c"),
         ("src/timezone/localtime.c", "csrc/wrapped/localtime.c"),
         ("src/backend/utils/adt/cash.c", "csrc/wrapped/cash.c"),
         ("src/backend/utils/adt/geo_ops.c", "csrc/wrapped/geo_ops.c"),
+        (
+            "src/backend/utils/adt/timestamp.c",
+            "csrc/wrapped/timestamp.c",
+        ),
         (
             "src/backend/utils/adt/rangetypes.c",
             "csrc/wrapped/rangetypes.c",

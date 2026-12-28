@@ -212,7 +212,8 @@ GetCurrentTransactionStartTimestamp(void)
  * A currency symbol may be about anything, before or after the amount: only
  * where there is none, or no amount, does a literal read the same everywhere —
  * or where it holds what no locale's symbol, sign or separator is, and none
- * reads.
+ * reads.  (Without a digit the text is taken for a mistake: a symbol alone,
+ * which only its own locale reads, as zero, is an error.)
  */
 struct lconv *
 PGLC_localeconv(void)

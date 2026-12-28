@@ -145,6 +145,11 @@ fn constants_give_what_postgresql_gives() {
         ),
         ("interval '1 day ago' < interval '0'", "t"),
         ("- interval '1 day ago'", "P1D"),
+        ("interval '1 mon 2 days 03:00' * 2.0", "P2M4DT6H"),
+        ("interval '1 day' * 1.5", "P1DT12H"),
+        ("0.1 * interval '1 hour'", "PT6M"),
+        ("interval '1 mon' / 4", "P7DT12H"),
+        ("interval '3 days 01:00' / 3", "P1DT20M"),
         (
             "'2024-01-02 10:00+02'::timestamptz AT TIME ZONE 'UTC'",
             "2024-01-02 08:00:00",
@@ -249,6 +254,11 @@ fn what_is_not_certain_is_unknown() {
         // libm: glibc and musl differ in a distance's last bit.
         "point '(41.079217568784998,16.67275081737445)' <-> point '(0,0)'",
         "circle '<(0,0),1>' * point '(3,4)'",
+        // A server for arm64 fuses the sum of two rounded products.
+        "interval '2772 days' * 2.971613572",
+        "2.971613572 * interval '2772 days'",
+        "interval '1 day 1 hour' * 1.5",
+        "interval '1 day 1 hour' / 3",
         "ln(2.0)",
         "2.0 ^ 3.0",
         "exp(2.0::float8)",
