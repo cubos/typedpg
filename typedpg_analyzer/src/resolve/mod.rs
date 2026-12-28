@@ -1715,6 +1715,9 @@ enum Execution {
     Planned,
     /// It is parsed and analyzed but not run (see [`without_execution`]).
     NotRun,
+    /// An expression this session transforms and plans as it is stored,
+    /// without evaluating it (see [`planned_as_stored`]).
+    Folded,
 }
 
 thread_local! {
@@ -1748,6 +1751,21 @@ pub(crate) fn without_execution<R>(f: impl FnOnce() -> R) -> R {
     with_execution(Execution::NotRun, f)
 }
 
+/// Run `f` analyzing an expression PG transforms and plans in the session
+/// that stores it — an index's, a partition key's, a generated column's
+/// (`expression_planner` before the mutability check) — and doesn't
+/// evaluate: as [`without_execution`] for the errors only execution raises,
+/// but what the planner folds is folded under this session's settings.
+pub(crate) fn planned_as_stored<R>(f: impl FnOnce() -> R) -> R {
+    with_execution(Execution::Folded, f)
+}
+
+/// Whether what is being analyzed is only stored, for another session to
+/// plan and run (see [`without_execution`]).
+pub(crate) fn only_stored() -> bool {
+    EXECUTION.with(std::cell::Cell::get) == Execution::NotRun
+}
+
 /// Run `f` analyzing a materialized view's query that is run to fill it:
 /// RefreshMatViewByOid and ExecCreateTableAs restrict `search_path` to
 /// `pg_catalog, pg_temp` while it runs, so the names its execution errors
@@ -1766,7 +1784,7 @@ pub(crate) fn with_restricted_execution<R>(f: impl FnOnce() -> R) -> R {
 /// isn't followed) are not. Inside a statement that isn't run, nothing is.
 pub(crate) fn planned_only<R>(f: impl FnOnce() -> R) -> R {
     let mode = match EXECUTION.with(std::cell::Cell::get) {
-        Execution::NotRun => Execution::NotRun,
+        mode @ (Execution::NotRun | Execution::Folded) => mode,
         _ => Execution::Planned,
     };
     let _planned = (mode == Execution::Planned).then(crate::privileges::note_planned_statement);
@@ -1785,7 +1803,10 @@ pub(crate) fn executes() -> bool {
 /// Whether the executor is started for the statement being analyzed, even
 /// if no row is evaluated (see [`planned_only`]).
 pub(crate) fn executor_starts() -> bool {
-    EXECUTION.with(std::cell::Cell::get) != Execution::NotRun
+    !matches!(
+        EXECUTION.with(std::cell::Cell::get),
+        Execution::NotRun | Execution::Folded
+    )
 }
 
 /// Whether the statement being analyzed runs under the restricted

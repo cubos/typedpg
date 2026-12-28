@@ -132,9 +132,10 @@ impl Session {
 
     /// The session that plans an expression: the migrations' own for what a
     /// migration runs — an INSERT, the query filling a table, a partition's
-    /// bound — and its reader's for a query a migration only stores.
+    /// bound, an index's or a generated column's expression, which it plans
+    /// without running — and its reader's for a query a migration only stores.
     pub(crate) fn planning(interp: &PgCatalog) -> Session {
-        if interp.in_migration && !crate::resolve::executor_starts() {
+        if interp.in_migration && crate::resolve::only_stored() {
             Session::UNKNOWN
         } else {
             Session::of(interp)

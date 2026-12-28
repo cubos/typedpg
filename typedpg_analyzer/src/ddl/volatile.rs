@@ -161,7 +161,7 @@ pub(crate) fn infer_unexecuted(
     expr: Option<&ast::Node>,
     used: Option<&std::cell::RefCell<Vec<crate::oid::PgProcOid>>>,
 ) -> Option<Result<crate::expr::ExprType, crate::error::AnalyzeError>> {
-    crate::resolve::without_execution(|| infer_over_relation(interp, relid, expr, used))
+    crate::resolve::planned_as_stored(|| infer_over_relation(interp, relid, expr, used))
 }
 
 /// The columns of `relid` an expression over its row is strict in: when

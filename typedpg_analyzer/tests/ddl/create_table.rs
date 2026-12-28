@@ -3437,6 +3437,38 @@ fn what_a_migration_runs_knows_its_own_settings() {
             format!("CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({THIRD}::int)"),
             not_an_integer,
         ),
+        // What it stores but plans here, without evaluating it.
+        (
+            format!("CREATE INDEX ON t ((v + {THIRD}::int))"),
+            not_an_integer,
+        ),
+        (
+            format!(
+                "CREATE UNIQUE INDEX ON t ((v / (1 / (CASE WHEN {THIRD} IN ('0.3333333333333333', \
+                 '0.333333333333333') THEN 0 ELSE 1 END))))"
+            ),
+            "division by zero",
+        ),
+        (
+            format!("CREATE INDEX ON t (v) WHERE v > {THIRD}::int"),
+            not_an_integer,
+        ),
+        (
+            format!("ALTER TABLE t ADD COLUMN w int GENERATED ALWAYS AS (v + {THIRD}::int) STORED"),
+            not_an_integer,
+        ),
+        (
+            format!("CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a + {THIRD}::int) VIRTUAL)"),
+            not_an_integer,
+        ),
+        (
+            format!("CREATE TABLE k (a int) PARTITION BY RANGE ((a + {THIRD}::int))"),
+            not_an_integer,
+        ),
+        (
+            format!("ALTER TABLE t ADD EXCLUDE USING btree ((v + {THIRD}::int) WITH =)"),
+            not_an_integer,
+        ),
         (
             format!("INSERT INTO short VALUES ({THIRD})"),
             "value too long for type character varying(3)",

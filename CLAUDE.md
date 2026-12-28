@@ -199,8 +199,9 @@ literal's value): ask it. What must hold:
   they are unknown in an application's session (`initdb` sets DateStyle and
   TimeZone after the machine's locale and zone, a client sets any of them), and
   PostgreSQL's defaults in the migrations' own, where literals are read.
-  What a migration runs is planned under them too (`Session::planning`); what
-  it only stores knows none: a view's columns are proven as it is created, but
+  What a migration runs, or plans as it stores it (an index's expression), is
+  planned under them too (`Session::planning`); what another session plans
+  knows none: a view's columns are proven as it is created, but
   its reader runs it. A routine's body knows none of
   them (its `SET` clause, its caller's). A zone whose offset changed over time,
   or a role's own different setting, is unknown. A stable function runs only
