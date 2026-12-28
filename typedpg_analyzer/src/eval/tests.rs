@@ -431,8 +431,8 @@ fn columns_parameters_and_variables_take_what_is_known_of_them() {
     }
 }
 
-/// What an execution gives depends on the session's settings: the ones the
-/// migrations declare, else PostgreSQL's defaults.
+/// What an execution gives depends on the session's settings, known when the
+/// migrations declare them.
 #[test]
 fn dates_and_times_follow_the_settings_the_migrations_declare() {
     let run = |db: &PgCatalog, sql: &str| {
@@ -459,7 +459,8 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
     const TRUNCATED: &str = "date_trunc('day', '2024-02-03 23:30+00'::timestamptz, '-03') \
                              = '2024-02-03 21:00+00'";
     // `initdb` writes DateStyle and TimeZone after the machine's locale and
-    // zone: only what is the same under all of them is certain.
+    // zone, and a client sets any: only what is the same under all of them is
+    // certain.
     check(
         "",
         &[
@@ -475,7 +476,8 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
                 "'42'::text::date::text",
                 "22008: date/time field value out of range: \"42\"",
             ),
-            ("interval '1 day ago'::text", "-1 days"),
+            ("interval '1 day ago'::text", "unknown"),
+            ("interval '1 day ago' = '-1 day'", "true"),
             (NOON, "unknown"),
             (LOCAL, "unknown"),
             (LOCAL_TIME, "unknown"),
@@ -559,9 +561,10 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
     check(
         "SET extra_float_digits = 0;",
         &[
-            (SUM, "0.30000000000000004"),
-            (POINT, "(0.1,0.30000000000000004)"),
-            (BYTES, r"\x61ff"),
+            (SUM, "unknown"),
+            (POINT, "unknown"),
+            (BYTES, "unknown"),
+            ("0.5::float8::text", "0.5"),
         ],
     );
     check(
@@ -575,7 +578,7 @@ fn dates_and_times_follow_the_settings_the_migrations_declare() {
         &[
             (SUM, "unknown"),
             ("0.5::float8::text", "0.5"),
-            (BYTES, r"\x61ff"),
+            (BYTES, "unknown"),
         ],
     );
     // The application may connect as this role.

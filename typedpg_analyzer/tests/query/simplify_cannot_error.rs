@@ -263,7 +263,7 @@ fn clock_shifted_by_a_constant() {
         &[
             "created_at > now() - interval '1 day'",
             "created_at > current_timestamp - interval '30 days'",
-            "created_at > now() + '-2 hours 30 minutes'::interval",
+            "created_at > now() + '-2 hours -30 minutes'::interval",
             "created_at > transaction_timestamp() - interval '1 year 2 mons'",
             "at_local < localtimestamp + interval '1 hour'",
             "placed_on >= current_date - 7",
@@ -292,6 +292,8 @@ fn unbounded_date_arithmetic_is_refused() {
             "at_local > at_local + interval '1 day'",
             "created_at > clock_timestamp() - interval '1 day'",
             "created_at > now() - interval 'infinity'",
+            // IntervalStyle says what the sign is of.
+            "created_at > now() + '-2 hours 30 minutes'::interval",
             // Plain arithmetic overflows.
             "n + 1 > 2",
             "total * 2 > 2",

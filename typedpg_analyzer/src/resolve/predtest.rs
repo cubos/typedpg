@@ -290,13 +290,7 @@ fn operand_type(x: &ast::Node, types: &Types) -> Option<PgTypeOid> {
         // `make_const`: an integer literal is an int4, one too wide an
         // int8, a decimal a numeric.
         ast::Node::AConst(c) if !c.isnull => Some(match c.val.as_ref()? {
-            AConstValue::Integer(_) => oid::INT4,
-            AConstValue::Float(f)
-                if !f.fval.contains(['.', 'e', 'E']) && f.fval.parse::<i64>().is_ok() =>
-            {
-                oid::INT8
-            }
-            AConstValue::Float(_) => oid::NUMERIC,
+            AConstValue::Integer(_) | AConstValue::Float(_) => crate::eval::number(c)?.0,
             AConstValue::String(_) => oid::UNKNOWN,
             AConstValue::Boolean(_) => oid::BOOL,
             AConstValue::BitString(_) => return None,

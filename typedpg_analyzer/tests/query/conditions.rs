@@ -132,3 +132,93 @@ fn a_condition_is_the_same_wherever_it_is_evaluated() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A routine's body runs under its caller's settings, its own `SET` clause and
+/// what it sets itself: a condition they change isn't decided.
+#[test]
+fn a_condition_in_a_routine_knows_no_setting() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE TABLE when_true (v int);
+         CREATE TABLE otherwise (v int);
+         CREATE ROLE routine_true;
+         CREATE ROLE routine_both;
+         GRANT INSERT ON when_true TO routine_true, routine_both;
+         GRANT INSERT ON otherwise TO routine_both;
+         CREATE FUNCTION its_clause() RETURNS void LANGUAGE plpgsql
+             SET intervalstyle = 'iso_8601' AS $$
+         BEGIN
+             IF interval '1 day'::text = '1 day' THEN INSERT INTO when_true VALUES (1);
+             ELSE INSERT INTO otherwise VALUES (1);
+             END IF;
+         END $$;
+         CREATE FUNCTION its_body() RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+             SET LOCAL intervalstyle = 'iso_8601';
+             IF interval '1 day'::text = '1 day' THEN INSERT INTO when_true VALUES (1);
+             ELSE INSERT INTO otherwise VALUES (1);
+             END IF;
+         END $$;
+         CREATE FUNCTION no_setting() RETURNS void LANGUAGE plpgsql
+             SET intervalstyle = 'iso_8601' AS $$
+         BEGIN
+             IF interval '1 day' = '24 hours' THEN INSERT INTO when_true VALUES (1);
+             ELSE INSERT INTO otherwise VALUES (1);
+             END IF;
+         END $$;",
+    )
+    .unwrap();
+    for routine in ["its_clause", "its_body"] {
+        let sql = format!("SELECT {routine}()");
+        let error = db.analyze_as(&sql, "routine_true").unwrap_err().to_string();
+        assert!(
+            error.contains("permission denied for table otherwise"),
+            "{sql}: {error}"
+        );
+        db.analyze_as(&sql, "routine_both").unwrap();
+    }
+    db.analyze_as("SELECT no_setting()", "routine_true")
+        .unwrap();
+}
+
+/// A client sets how intervals, floats and bytes are printed without a
+/// migration telling: no column is NOT NULL because of the default.
+#[test]
+fn a_filter_on_what_a_setting_prints_proves_nothing_undeclared() {
+    let schema = "CREATE TABLE printed (i interval, f float8, b bytea);";
+    let filters = [
+        ("i", "coalesce(i, interval '1 day')::text <> '1 day'"),
+        (
+            "f",
+            "coalesce(f, 1.0::float8 / 3)::text <> '0.3333333333333333'",
+        ),
+        ("b", r"coalesce(b, '\x61'::bytea)::text <> '\x61'"),
+    ];
+    let nullable = |db: &PgCatalog, column: &str, filter: &str| {
+        let sql = format!("SELECT {column} FROM printed WHERE {filter}");
+        db.analyze(&sql).unwrap().columns[0].nullable
+    };
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(schema).unwrap();
+    for (column, filter) in filters {
+        assert!(nullable(&db, column, filter), "{filter}");
+    }
+    // What no setting changes is known.
+    assert!(!nullable(
+        &db,
+        "i",
+        "coalesce(i, interval '1 day') <> '1 day'"
+    ));
+
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(&format!(
+        "{schema}
+         ALTER DATABASE postgres SET intervalstyle = 'postgres';
+         ALTER DATABASE postgres SET extra_float_digits = 1;
+         ALTER DATABASE postgres SET bytea_output = 'hex';"
+    ))
+    .unwrap();
+    for (column, filter) in filters {
+        assert!(!nullable(&db, column, filter), "{filter}");
+    }
+}

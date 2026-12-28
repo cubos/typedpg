@@ -8103,7 +8103,9 @@ fn condition_value(
     catalog: &PgCatalog,
 ) -> Option<bool> {
     let expression = parse_condition(&condition?.query)?;
-    let truth = suspended(|| crate::eval::truth(Some(&expression), catalog, &|n| tg?.constant(n)))?;
+    let truth = suspended(|| {
+        crate::eval::truth_in_routine(Some(&expression), catalog, &|n| tg?.constant(n))
+    })?;
     Some(truth == Some(true))
 }
 

@@ -7,7 +7,7 @@ use typedpg_pg_query::eval as pg;
 use typedpg_pg_query::eval::{DateOrder, DateStyle, IntervalStyle};
 
 use super::allowed;
-use crate::ddl::session::{Guc, TimeZone};
+use crate::ddl::session::TimeZone;
 use crate::oid::PgTypeOid;
 use crate::pg_catalog::{PgCatalog, oid};
 
@@ -37,9 +37,9 @@ impl Session {
     /// are applied, else one the database starts (`ALTER DATABASE ... SET`).
     ///
     /// A setting nothing sets has PostgreSQL's default in the migrations'
-    /// session. In an application's, `DateStyle` and `TimeZone` are unknown
-    /// then: `initdb` writes them in the server's configuration after the
-    /// machine's locale and zone, and a client may have its own.
+    /// session, and is unknown in an application's: `initdb` writes `DateStyle`
+    /// and `TimeZone` in the server's configuration after the machine's locale
+    /// and zone, and a client sets any of them without a migration telling.
     pub(crate) fn of(interp: &PgCatalog) -> Session {
         if interp.in_migration {
             return Session {
@@ -50,15 +50,12 @@ impl Session {
                 bytea_escape: interp.bytea_escape.certain().copied().flatten(),
             };
         }
-        fn get<T: Clone + PartialEq>(guc: &Guc<Option<T>>) -> Option<T> {
-            guc.of_new_session().cloned().flatten()
-        }
         Session {
             date: interp.datestyle.declared().copied().flatten(),
-            interval: get(&interp.intervalstyle),
+            interval: interp.intervalstyle.declared().copied().flatten(),
             timezone: interp.timezone.declared().and_then(zone),
-            float_digits: get(&interp.float_digits),
-            bytea_escape: get(&interp.bytea_escape),
+            float_digits: interp.float_digits.declared().copied().flatten(),
+            bytea_escape: interp.bytea_escape.declared().copied().flatten(),
         }
     }
 

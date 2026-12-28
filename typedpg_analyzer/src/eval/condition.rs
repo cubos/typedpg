@@ -114,7 +114,19 @@ pub(crate) fn truth(
     constants: &Constants<'_>,
 ) -> Option<Option<bool>> {
     let folder = Folder::executing(interp).in_session(Session::declared(interp));
-    truth_by(folder, node, interp, constants)
+    truth_by(folder, None, node, interp, constants)
+}
+
+/// [`truth`] of a condition a routine's body evaluates: the body runs under
+/// the settings of whoever calls it, its own `SET` clause and what it sets
+/// itself, so none is known.
+pub(crate) fn truth_in_routine(
+    node: Option<&ast::Node>,
+    interp: &PgCatalog,
+    constants: &Constants<'_>,
+) -> Option<Option<bool>> {
+    let folder = Folder::executing(interp).in_session(Session::UNKNOWN);
+    truth_by(folder, Some(Session::UNKNOWN), node, interp, constants)
 }
 
 /// What the planner folds the condition `node` to (see [`truth`]).
@@ -123,11 +135,12 @@ pub(crate) fn folded_truth(
     interp: &PgCatalog,
     constants: &Constants<'_>,
 ) -> Option<Option<bool>> {
-    truth_by(Folder::planning(interp), node, interp, constants)
+    truth_by(Folder::planning(interp), None, node, interp, constants)
 }
 
 fn truth_by(
     folder: Folder<'_>,
+    session: Option<Session>,
     node: Option<&ast::Node>,
     interp: &PgCatalog,
     constants: &Constants<'_>,
@@ -136,7 +149,7 @@ fn truth_by(
         return None;
     }
     let mut left = NODE_LIMIT.get();
-    let cooked = operand(node?, interp, constants, &mut left)?;
+    let cooked = operand(node?, interp, constants, session.as_ref(), &mut left)?;
     match folder.outcome(&cooked) {
         Outcome::Value(_, v) => Some(Some(v == "t")),
         Outcome::Null => Some(None),
@@ -150,6 +163,7 @@ fn operand(
     node: &ast::Node,
     interp: &PgCatalog,
     constants: &Constants<'_>,
+    session: Option<&Session>,
     left: &mut usize,
 ) -> Option<Cooked> {
     let kind = match node {
@@ -157,7 +171,9 @@ fn operand(
             let args: Option<Vec<Cooked>> = b
                 .args
                 .iter()
-                .map(|a| crate::stack::step(|| operand(a.as_ref()?, interp, constants, left)))
+                .map(|a| {
+                    crate::stack::step(|| operand(a.as_ref()?, interp, constants, session, left))
+                })
                 .collect();
             Kind::Bool(b.boolop as u8, args?)
         }
@@ -168,8 +184,9 @@ fn operand(
             let cooked = super::replaced(node, constants).and_then(|node| {
                 let _running = Running::enter()?;
                 let scope = Scope::default();
-                Cooker::over_scope(interp, &scope, &node, &|_| None, |cooker| {
-                    cooker.condition(&node)
+                Cooker::over_scope(interp, &scope, &node, &|_| None, |cooker| match session {
+                    Some(session) => cooker.in_session(session.clone()).condition(&node),
+                    None => cooker.condition(&node),
                 })
             });
             return Some(cooked.unwrap_or(Cooked {

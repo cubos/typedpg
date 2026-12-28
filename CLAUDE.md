@@ -196,9 +196,10 @@ literal's value): ask it. What must hold:
 - **What depends on the session names it.** `eval::Session` holds DateStyle,
   IntervalStyle, TimeZone, `extra_float_digits` and `bytea_output` as the
   migrations declare them (`SET`, `ALTER DATABASE | ROLE … SET`). Undeclared,
-  an application's DateStyle and TimeZone are unknown (`initdb` sets them after
-  the machine's locale and zone); the migrations' own session, and the other
-  settings, have PostgreSQL's defaults. A zone whose offset changed over time,
+  they are unknown in an application's session (`initdb` sets DateStyle and
+  TimeZone after the machine's locale and zone, a client sets any of them), and
+  PostgreSQL's defaults in the migrations' own; a routine's body knows none of
+  them (its `SET` clause, its caller's). A zone whose offset changed over time,
   or a role's own different setting, is unknown. A stable function runs only
   where the expression executes, never at plan time.
 - **A condition goes through `eval::truth`** (what an execution finds: a

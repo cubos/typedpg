@@ -406,19 +406,10 @@ impl PgCatalog {
         }
         let base = self.unwrap_domain(oid);
         if [oid::INT2, oid::INT4, oid::INT8].contains(&base) {
-            let i = match v.kind {
-                LitKind::Integer => v.text.parse::<i128>().ok()?,
-                LitKind::String => crate::eval::read_integer(&v.text)?,
-                _ => return None,
-            };
-            let fits = match base {
-                oid::INT2 => i16::try_from(i).is_ok(),
-                oid::INT4 => i32::try_from(i).is_ok(),
-                _ => i64::try_from(i).is_ok(),
-            };
-            if !fits {
+            if !matches!(v.kind, LitKind::Integer | LitKind::String) {
                 return None;
             }
+            crate::eval::input(&crate::eval::Session::UNKNOWN, base, None, &v.text).value()?;
         }
         for d in chain.iter().rev() {
             let t = self.pg_type.get(d)?;

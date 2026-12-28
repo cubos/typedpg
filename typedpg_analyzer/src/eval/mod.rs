@@ -21,7 +21,9 @@ use typedpg_pg_query::ast;
 use typedpg_pg_query::eval as pg;
 
 pub(crate) use collation::Collation;
-pub(crate) use condition::{Constants, Expression, folded_truth, over_row, over_scope, truth};
+pub(crate) use condition::{
+    Constants, Expression, folded_truth, over_row, over_scope, truth, truth_in_routine,
+};
 pub(crate) use fold::Folder;
 pub(crate) use session::{Session, depends_on_settings};
 

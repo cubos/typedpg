@@ -3079,9 +3079,11 @@ pub(crate) fn null_count_bounds<'e>(
     let (l, r) = (e.lexpr.as_ref()?, e.rexpr.as_ref()?);
     // `f(args) op n` or `n op f(args)` (flipped).
     let (call, n, op) = match (l, literal(e.rexpr.as_ref())) {
-        (ast::Node::FuncCall(fc), Some(v)) if v.is_integer() => {
-            (fc, v.text.parse::<i64>().ok()?, op)
-        }
+        (ast::Node::FuncCall(fc), Some(v)) if v.is_integer() => (
+            fc,
+            i64::try_from(crate::eval::read_integer(&v.text)?).ok()?,
+            op,
+        ),
         _ => match (r, literal(e.lexpr.as_ref())) {
             (ast::Node::FuncCall(fc), Some(v)) if v.is_integer() => {
                 let flipped = match op.as_str() {
@@ -3091,7 +3093,11 @@ pub(crate) fn null_count_bounds<'e>(
                     ">=" => "<=",
                     other => other,
                 };
-                (fc, v.text.parse::<i64>().ok()?, flipped.to_owned())
+                (
+                    fc,
+                    i64::try_from(crate::eval::read_integer(&v.text)?).ok()?,
+                    flipped.to_owned(),
+                )
             }
             _ => return None,
         },
