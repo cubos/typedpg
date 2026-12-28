@@ -561,14 +561,7 @@ pub(super) fn condition_span(
     let start = expression_start(ctx, node)?;
     let or = matches!(node, N::BoolExpr(b) if b.boolop == BoolExprType::OrExpr);
     let mut between = false;
-    // `IS [NOT] DISTINCT FROM`: its `FROM` starts no clause.
-    let mut distinct = false;
-    let (end, _) = scan_until(ctx, start, |text| {
-        let after_distinct =
-            std::mem::replace(&mut distinct, text.eq_ignore_ascii_case("DISTINCT"));
-        if after_distinct && text.eq_ignore_ascii_case("FROM") {
-            return false;
-        }
+    let stop = |text: &str| {
         if text.eq_ignore_ascii_case("BETWEEN") {
             between = true;
             return false;
@@ -580,7 +573,8 @@ pub(super) fn condition_span(
         ends_condition(text)
             || (!whole
                 && (text.eq_ignore_ascii_case("AND") || (!or && text.eq_ignore_ascii_case("OR"))))
-    });
+    };
+    let (end, _) = scan_until(ctx, start, but_distinct_from(stop));
     Some(start..end.max(start + 1))
 }
 
@@ -703,6 +697,17 @@ pub(super) fn starts_clause(text: &str) -> bool {
     .iter()
     .any(|keyword| text.eq_ignore_ascii_case(keyword))
         || text == ";"
+}
+
+/// `stop`, not asked of the `FROM` of an `IS [NOT] DISTINCT FROM`, which
+/// starts no clause.
+pub(super) fn but_distinct_from(mut stop: impl FnMut(&str) -> bool) -> impl FnMut(&str) -> bool {
+    let mut distinct = false;
+    move |text| {
+        let after_distinct =
+            std::mem::replace(&mut distinct, text.eq_ignore_ascii_case("DISTINCT"));
+        !(after_distinct && text.eq_ignore_ascii_case("FROM")) && stop(text)
+    }
 }
 
 /// Whether a token at a condition's own depth ends it: a clause keyword,

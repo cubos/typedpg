@@ -1762,6 +1762,7 @@ mod tests {
             scanned: scanned.iter().copied().collect(),
             before: snapshot.clone(),
             after: snapshot.clone(),
+            detached_empty: false,
         };
         let message = "ADD PRIMARY KEY sets NOT NULL on the tables inheriting from public.p, \
                        which scans every row of public.c, public.g under a lock";

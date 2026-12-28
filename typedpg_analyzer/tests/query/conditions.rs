@@ -249,3 +249,20 @@ fn a_views_literal_is_read_in_the_servers_zone() {
         assert_eq!(query.columns[0].nullable, nullable, "{set}");
     }
 }
+
+/// A cast to the domain a column already is does nothing to it.
+#[test]
+fn a_cast_to_the_columns_own_domain_keeps_what_a_filter_proves() {
+    let mut db = PgCatalog::new().unwrap();
+    db.apply_sql(
+        "CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+         CREATE TABLE t (p pos);",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT p FROM t WHERE nullif(p, 3) = 5",
+        "SELECT p FROM t WHERE nullif(p::pos, 3) = 5",
+    ] {
+        assert!(!db.analyze(sql).unwrap().columns[0].nullable, "{sql}");
+    }
+}

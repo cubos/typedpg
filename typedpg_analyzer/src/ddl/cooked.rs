@@ -1091,6 +1091,14 @@ impl Cooker<'_> {
             }
             _ => self.cook(arg),
         };
+        // A column of the domain itself, known by its value: a constant of the
+        // base type, which the cast leaves alone.
+        if matches!(c.kind, Kind::Const(..))
+            && matches!(arg, ast::Node::ColumnRef(_))
+            && self.ty(arg).is_some_and(|t| t.oid == target)
+        {
+            return Some(c);
+        }
         let t = c.ty?;
         if t.oid == oid::UNKNOWN {
             return None;

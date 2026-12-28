@@ -53,7 +53,10 @@ use typedpg_pg_query::ast::{
     SelectStmt, SetOperation, SubLinkType,
 };
 
-use super::{condition_span, ends_condition, leftmost_start, node_span, operator_name, scan_until};
+use super::{
+    but_distinct_from, condition_span, ends_condition, leftmost_start, node_span, operator_name,
+    scan_until,
+};
 use crate::{Ctx, RawFinding, SqlEdit};
 
 /// The clause a condition is in.
@@ -192,7 +195,7 @@ fn condition(ctx: &Ctx<'_>, qual: Option<&Node>, clause: Clause, out: &mut Vec<R
     {
         for arg in and.args.iter().flatten() {
             if let Some(value) = constant(arg)
-                && let Some(span) = conjunct_span(ctx, arg)
+                && let Some(span) = condition_span(ctx, arg, false)
             {
                 reported.insert(arg);
                 out.push(finding(span, value, clause, Vec::new()));
@@ -258,7 +261,7 @@ pub(super) fn clause_span(
     // part of it.
     let (from, scanned) =
         index.map_or((start, start), |i| (ctx.tokens[i].start, ctx.tokens[i].end));
-    let (end, _) = scan_until(ctx, scanned, ends_condition);
+    let (end, _) = scan_until(ctx, scanned, but_distinct_from(ends_condition));
     Some((index, from..end.max(start + 1)))
 }
 
@@ -586,26 +589,6 @@ fn compares_with_null(ctx: &Ctx<'_>, node: &Node) -> bool {
     }
 }
 
-/// The span of an `AND` argument: from its first token to the `AND` / `OR`
-/// (outside a `BETWEEN … AND`), clause keyword or closing parenthesis that
-/// ends it.
-fn conjunct_span(ctx: &Ctx<'_>, arg: &Node) -> Option<std::ops::Range<usize>> {
-    let start = super::expression_start(ctx, arg)?;
-    let mut between = false;
-    let (end, _) = scan_until(ctx, start, |text| {
-        if text.eq_ignore_ascii_case("BETWEEN") {
-            between = true;
-            return false;
-        }
-        if text.eq_ignore_ascii_case("AND") && between {
-            between = false;
-            return false;
-        }
-        text.eq_ignore_ascii_case("AND") || text.eq_ignore_ascii_case("OR") || ends_condition(text)
-    });
-    Some(start..end.max(start + 1))
-}
-
 fn finding(
     span: std::ops::Range<usize>,
     value: bool,
@@ -663,6 +646,10 @@ mod tests {
             (
                 "SELECT id FROM users WHERE 'a' <> 'b' GROUP BY id",
                 "SELECT id FROM users GROUP BY id",
+            ),
+            (
+                "SELECT id FROM users WHERE 1 IS DISTINCT FROM 2 ORDER BY id",
+                "SELECT id FROM users ORDER BY id",
             ),
             (
                 "SELECT id FROM (SELECT id FROM users WHERE true) s",
