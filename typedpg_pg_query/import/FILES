@@ -52,6 +52,7 @@ src/backend/utils/adt/int8.c
 src/backend/utils/adt/json.c
 src/backend/utils/adt/jsonb.c
 src/backend/utils/adt/jsonb_util.c
+src/backend/utils/adt/jsonb_op.c
 src/backend/utils/adt/jsonfuncs.c
 src/backend/utils/adt/jsonpath.c
 src/backend/utils/adt/jsonpath_gram.c

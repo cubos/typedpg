@@ -230,7 +230,21 @@ fn a_for_loop_whose_step_or_bounds_fail_fails_the_do_block() {
         ("1..3 BY NULL", "BY value of FOR loop cannot be null"),
         ("NULL..3", "lower bound of FOR loop cannot be null"),
         ("1..NULL", "upper bound of FOR loop cannot be null"),
-        // A literal fails once the values before it are known.
+        // A variable or an expression fails as a literal does.
+        (
+            "1..3 BY s",
+            "BY value of FOR loop must be greater than zero",
+        ),
+        ("1..n", "upper bound of FOR loop cannot be null"),
+        (
+            "1..3 BY 1 - 1",
+            "BY value of FOR loop must be greater than zero",
+        ),
+        (
+            "1..3 BY NULL::int + 1",
+            "BY value of FOR loop cannot be null",
+        ),
+        ("1..1 / s", "division by zero"),
         (
             "s..3 BY 0",
             "BY value of FOR loop must be greater than zero",
@@ -264,17 +278,9 @@ fn a_for_loop_the_analyzer_cant_decide_or_a_handler_catches_is_accepted() {
     ] {
         accepted(sql);
     }
-    // A step or a bound a variable or an expression gives — even one
-    // PostgreSQL certainly fails on — is not refused: only a literal is.
-    for sql in [
-        "DO $$ DECLARE s int := 0; BEGIN FOR i IN 1..3 BY s LOOP NULL; END LOOP; END $$",
-        "DO $$ DECLARE n int; BEGIN FOR i IN 1..n LOOP NULL; END LOOP; END $$",
-        "DO $$ BEGIN FOR i IN 1..3 BY 1 - 1 LOOP NULL; END LOOP; END $$",
-        "DO $$ BEGIN FOR i IN 1..3 BY NULL::int + 1 LOOP NULL; END LOOP; END $$",
-        // A lower bound it doesn't know comes first: whether it is NULL
-        // decides the error.
+    // A lower bound it doesn't know comes first: whether it is NULL decides
+    // the error.
+    accepted_uncertain(
         "DO $$ BEGIN FOR i IN (SELECT max(a) FROM t)..3 BY 0 LOOP NULL; END LOOP; END $$",
-    ] {
-        accepted_uncertain(sql);
-    }
+    );
 }

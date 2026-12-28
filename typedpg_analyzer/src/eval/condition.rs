@@ -36,6 +36,11 @@ impl Expression<'_> {
         self.folder().rejects(&self.cooked(facts))
     }
 
+    /// What the planner folds it to, knowing nothing of what it reads.
+    pub(super) fn planned(&self) -> Outcome {
+        Folder::planning(self.interp).outcome(&self.cooked(&|_| None))
+    }
+
     fn cooked(&self, facts: &Facts<'_>) -> Cooked {
         self.cooker.knowing(facts).cook(self.node)
     }

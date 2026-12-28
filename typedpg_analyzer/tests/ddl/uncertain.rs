@@ -2120,34 +2120,66 @@ fn a_quoted_value_inside_a_literal_the_code_writes_fails_the_migration() {
 
 // ─── Decided only when PG would decide the same ───────────────────────────
 //
-// The analyzer coerces no value to a type and case-folds only ASCII: a
-// condition, a value or a catalog read that would depend on either is
-// unknown, and the block is uncertain.
+// What depends on the database's collation, or doesn't run, is unknown, and
+// the block is uncertain.
 
 #[test]
-fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
-    // PG coerces '01' to int and 1.5 to numeric: both conditions hold and
-    // drop the table. The analyzer doesn't coerce: it can't tell.
-    for (p, decl, cond) in [
-        ("unc05_eq_int", "i int := 1", "i = '01'"),
-        ("unc05_ne_int", "i int := 1", "i <> '01'"),
-        ("unc05_eq_num", "n numeric := 1.50", "n = 1.5"),
-        ("unc05_eq_bool", "b bool := true", "b = 'yes'"),
-        ("unc05_distinct", "i int := 1", "i IS DISTINCT FROM '01'"),
-        ("unc05_eq_sign", "i int := 1", "i = '+1'"),
-        ("unc05_eq_space", "i int := 1", "i = ' 1'"),
-        ("unc05_lt_space", "i int := 1", "i < ' 2'"),
-        // A literal takes the other side's type, and "char" or name
-        // convert it with loss: '13'::"char" is '1', name truncates at
-        // 63 bytes.
-        ("unc05_char_eq", "x int", "'12'::\"char\" = '13'"),
-        ("unc05_char_ne", "x int", "'12'::\"char\" <> '13'"),
+fn a_comparison_converts_its_operands_as_postgresql_does() {
+    let decided = [
+        ("i int := 1", "i = '01'", true),
+        ("i int := 1", "i <> '01'", false),
+        ("n numeric := 1.50", "n = 1.5", true),
+        ("b bool := true", "b = 'yes'", true),
+        ("i int := 1", "i IS DISTINCT FROM '01'", false),
+        ("i int := 1", "i = '+1'", true),
+        ("i int := 1", "i = ' 1'", true),
+        ("i int := 1", "i < ' 2'", true),
+        ("i int := 1", "i < '02'", true),
+        // `"char"` keeps the first byte, `name` the first 63.
+        ("x int", "'12'::\"char\" = '13'", true),
+        ("x int", "'12'::\"char\" <> '13'", false),
         (
-            "unc05_name_long",
             "x int",
-            // 70 digits, differing after the 63rd byte.
-            "'1111111111111111111111111111111111111111111111111111111111111111111111'::name = '1111111111111111111111111111111111111111111111111111111111111111111112'",
+            "'1111111111111111111111111111111111111111111111111111111111111111111111'::name = \
+             '1111111111111111111111111111111111111111111111111111111111111111111112'",
+            true,
         ),
+        // Ordered as `name`, not as integers.
+        ("n name := '9'", "n < '10'", false),
+        ("x int", "'9'::name < '10'", false),
+        // Arithmetic, over what other variables gave.
+        (
+            "i int := 7; j int := i * 6 / 4",
+            "j = 10 AND j % 3 = 1",
+            true,
+        ),
+        (
+            "t text := repeat('ab', 2) || 1",
+            "length(t) = 5 AND t = 'abab1'",
+            true,
+        ),
+        ("x int", "x > 0", false),
+        ("a int[] := '{3,4}'", "a[2] = 4 AND a[3] IS NULL", true),
+    ];
+    let mut sql = String::new();
+    for (i, (decl, cond, _)) in decided.iter().enumerate() {
+        sql.push_str(&format!(
+            "CREATE TABLE conv_{i} (a int);
+             DO $$ DECLARE {decl}; BEGIN
+               IF {cond} THEN EXECUTE 'DROP TABLE conv_{i}'; END IF;
+             END $$;"
+        ));
+    }
+    let db = build_db(&[("0001.sql", &sql)]);
+    for (i, (decl, cond, holds)) in decided.iter().enumerate() {
+        let kept = db.analyze(&format!("SELECT a FROM conv_{i}")).is_ok();
+        assert_eq!(kept, !holds, "{decl}: {cond}");
+    }
+}
+
+#[test]
+fn a_comparison_the_analyzer_cant_make_leaves_the_block_uncertain() {
+    for (p, decl, cond) in [
         // Typed values of different types: PG has no `int = text`.
         ("unc05_int_text", "i int := 1; t text := '1'", "i = t"),
         ("unc05_int_text_ne", "i int := 1; t text := '2'", "i <> t"),
@@ -2156,12 +2188,8 @@ fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
             "i int := 1; t text",
             "i IS DISTINCT FROM t",
         ),
-        ("unc05_lt_zero", "i int := 1", "i < '02'"),
-        // Ordered as text (or `name`), not as integers: '9' < '10' is
-        // false, and PG keeps the table.
+        // Text is ordered by the database's collation.
         ("unc05_lt_varchar", "v varchar(5) := '9'", "v < '10'"),
-        ("unc05_lt_name", "n name := '9'", "n < '10'"),
-        ("unc05_lt_cast", "x int", "'9'::name < '10'"),
         ("unc05_lt_concat", "x int", "('' || '9') < '10'"),
     ] {
         fails_structurally(
@@ -2181,7 +2209,7 @@ fn a_comparison_that_would_coerce_a_type_leaves_the_block_uncertain() {
 }
 
 #[test]
-fn comparisons_without_coercion_stay_decided() {
+fn comparisons_without_coercion_are_decided() {
     let db = build_db(&[(
         "0001.sql",
         "CREATE TABLE unc05_same (a int);
@@ -2218,60 +2246,48 @@ fn comparisons_without_coercion_stay_decided() {
 }
 
 #[test]
-fn a_variable_whose_value_would_need_a_coercion_is_unknown() {
-    // PG stores '01' in an int as 1 and creates lz_1: the analyzer can't
-    // tell which table the block creates.
-    fails_structurally(
-        &[(
-            "0001.sql",
-            "DO $$ DECLARE i int := '01'; BEGIN
-               EXECUTE format('CREATE TABLE unc05_lz_%s (a int)', i);
-             END $$;",
-        )],
-        "this DO block",
-        ANY_STRUCTURE,
-    );
-    fails_structurally(
-        &[(
-            "0001.sql",
-            "DO $$ DECLARE i int; BEGIN
-               i := '02';
-               EXECUTE format('CREATE TABLE unc05_lz_%s (a int)', i);
-             END $$;",
-        )],
-        "this DO block",
-        ANY_STRUCTURE,
-    );
-    // Text too long for a varchar(n): PG fails (22001), not followed.
-    fails_structurally(
-        &[(
-            "0001.sql",
-            "DO $$ DECLARE t varchar(2) := 'unc05_long'; BEGIN
-               EXECUTE 'CREATE TABLE ' || t || ' (a int)';
-             END $$;",
-        )],
-        "this DO block",
-        ANY_STRUCTURE,
-    );
-    // A value already in the type's form is held as it is.
+fn a_variable_holds_its_value_converted_to_its_type() {
     let db = build_db(&[(
         "0001.sql",
-        "DO $$ DECLARE i int := 1; BEGIN
-           EXECUTE format('CREATE TABLE unc05_lz_%s (a int)', i);
+        "DO $$ DECLARE i int := '01'; BEGIN
+           EXECUTE format('CREATE TABLE conv_lz_%s (a int)', i);
+           i := '02';
+           EXECUTE format('CREATE TABLE conv_lz_%s (a int)', i);
+           i := 2.6;
+           EXECUTE format('CREATE TABLE conv_lz_%s (a int)', i);
          END $$;
-         DO $$ DECLARE t varchar(63) := 'unc05_vc'; BEGIN
+         DO $$ DECLARE t varchar(7) := 'conv_vc   '; BEGIN
            EXECUTE 'CREATE TABLE ' || t || ' (a int)';
          END $$;
-         DO $$ DECLARE t name := 'unc05_nm'; BEGIN
-           EXECUTE 'CREATE TABLE ' || t || ' (a int)';
+         DO $$ DECLARE t name := 'conv_nm'; n numeric(3, 1) := 1.25; BEGIN
+           EXECUTE 'CREATE TABLE ' || t || ' (\"' || n || '\" int)';
          END $$;",
     )]);
     for sql in [
-        "SELECT a FROM unc05_lz_1",
-        "SELECT a FROM unc05_vc",
-        "SELECT a FROM unc05_nm",
+        "SELECT a FROM conv_lz_1",
+        "SELECT a FROM conv_lz_2",
+        "SELECT a FROM conv_lz_3",
+        "SELECT a FROM conv_vc",
+        "SELECT \"1.3\" FROM conv_nm",
     ] {
         db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, message) in [
+        (
+            "DO $$ DECLARE t varchar(2) := 'long'; BEGIN NULL; END $$;",
+            "value too long for type character varying(2)",
+        ),
+        (
+            "DO $$ DECLARE d date; BEGIN d := 'x' || 1; END $$;",
+            "invalid input syntax for type date: \"x1\"",
+        ),
+        (
+            "DO $$ DECLARE i int := 0; BEGIN i := 1 / i; END $$;",
+            "division by zero",
+        ),
+    ] {
+        let err = try_apply(&[("0001.sql", sql)]).unwrap_err().to_string();
+        assert!(err.starts_with(message), "{sql}\n  got: {err}");
     }
 }
 
@@ -2524,4 +2540,131 @@ fn role_creation_idioms_stay_decided_exactly() {
     // The handler ran only once the role existed.
     assert!(db.resolve_table(None, "unc05_dup_first").is_none());
     db.analyze("SELECT a FROM unc05_dup_second").unwrap();
+}
+
+// ─── Blocks followed to their end ─────────────────────────────────────────
+
+#[test]
+fn a_do_block_over_known_values_is_followed_to_its_end() {
+    let db = build_db(&[(
+        "0001.sql",
+        "DO $$
+         DECLARE
+           i int := 1;
+           total int := 0;
+           prefix text := upper('W') || 'k_';
+           names text[] := string_to_array('a,b,c', ',');
+           name text;
+           row record;
+         BEGIN
+           -- Arithmetic, and a loop on what it gives.
+           WHILE i <= 10 LOOP
+             total := total + i * i;
+             i := i + 3;
+             CONTINUE WHEN i % 2 = 0;
+             EXECUTE format('CREATE TABLE %I (a int)', lower(prefix) || lpad(i::text, 3, '0'));
+           END LOOP;
+           EXECUTE 'CREATE TABLE sum_' || total || ' (a int)';
+           LOOP
+             i := i - 5;
+             EXIT WHEN i < 0;
+             EXECUTE format('CREATE TABLE down_%s (a int)', i);
+           END LOOP;
+           -- Text and arrays.
+           FOR n IN 1 .. array_length(ARRAY[1, 2, 3], 1) - 3 LOOP
+             EXECUTE 'CREATE TABLE never (a int)';
+           END LOOP;
+           FOREACH name IN ARRAY names || ARRAY[replace('x-y', '-', '_')] LOOP
+             EXECUTE format('CREATE TABLE %-5s (%I int)', name, substr(name || 'col', 1, 4));
+           END LOOP;
+           FOR row IN SELECT * FROM (VALUES (1, 'one'), (2, 'two')) v (n, word) LOOP
+             CASE row.n * 10
+               WHEN 10, 11 THEN EXECUTE 'CREATE TABLE ten_' || row.word || ' (a int)';
+               ELSE EXECUTE 'CREATE TABLE other_' || row.word || ' (a int)';
+             END CASE;
+           END LOOP;
+           IF prefix LIKE 'W%' AND length(names[2]) = 1 THEN
+             EXECUTE concat_ws(' ', 'CREATE TABLE', 'done', '(a int)');
+           END IF;
+         END $$;",
+    )]);
+    for sql in [
+        "SELECT a FROM wk_007",
+        "SELECT a FROM wk_013",
+        "SELECT a FROM sum_166",
+        "SELECT a FROM down_8",
+        "SELECT a FROM down_3",
+        "SELECT acol FROM a",
+        "SELECT ccol FROM c",
+        "SELECT x_yc FROM x_y",
+        "SELECT a FROM ten_one",
+        "SELECT a FROM other_two",
+        "SELECT a FROM done",
+    ] {
+        db.analyze(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in ["SELECT a FROM never", "SELECT a FROM wk_004"] {
+        assert!(db.analyze(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn a_constant_part_of_an_expression_fails_whatever_the_variables_are() {
+    // exec_eval_simple_expr plans it for any value of its variables: the
+    // division by zero is folded, and fails, even behind a FALSE.
+    for body in [
+        "IF v > 0 AND 1 / 0 = 1 THEN NULL; END IF;",
+        "v := CASE WHEN v = 0 THEN 5 ELSE 1 / 0 END;",
+        "v := coalesce(v, 1 / 0);",
+    ] {
+        let sql = format!("DO $$ DECLARE v int := 0; BEGIN {body} END $$;");
+        let err = try_apply(&[("0001.sql", &sql)])
+            .expect_err(&sql)
+            .to_string();
+        assert!(err.starts_with("division by zero"), "{sql}\n  got: {err}");
+    }
+    // One of the variable's own is evaluated only where it runs.
+    let db = build_db(&[(
+        "0001.sql",
+        "DO $$ DECLARE v int := 0; BEGIN
+           IF v > 0 AND 1 / v = 1 THEN NULL; ELSE CREATE TABLE lazy (a int); END IF;
+           v := CASE WHEN v = 0 THEN 5 ELSE 1 / v END;
+           EXECUTE 'CREATE TABLE lazy_' || v || ' (a int)';
+         END $$;",
+    )]);
+    db.analyze("SELECT a FROM lazy").unwrap();
+    db.analyze("SELECT a FROM lazy_5").unwrap();
+    // A handler catches the others.
+    let db = build_db(&[(
+        "0001.sql",
+        "DO $$ DECLARE v int := 0; BEGIN
+           v := 1 / v;
+         EXCEPTION WHEN OTHERS THEN CREATE TABLE caught (a int);
+         END $$;",
+    )]);
+    db.analyze("SELECT a FROM caught").unwrap();
+}
+
+#[test]
+fn a_do_block_reading_data_stays_uncertain() {
+    for body in [
+        "SELECT count(*) INTO n FROM t; EXECUTE 'CREATE TABLE t_' || n || ' (a int)';",
+        "n := (SELECT max(a) FROM t) + 1; EXECUTE 'CREATE TABLE t_' || n || ' (a int)';",
+        // More iterations than the analyzer runs.
+        "n := 0; FOR i IN 1..900 LOOP FOR j IN 1..900 LOOP n := n + j; END LOOP; END LOOP;
+         EXECUTE 'CREATE TABLE t_' || n || ' (a int)';",
+        "n := random() * 10; WHILE n > 0 LOOP n := n - 1; EXECUTE 'DROP TABLE t'; END LOOP;",
+    ] {
+        fails_structurally(
+            &[(
+                "0001.sql",
+                &format!(
+                    "CREATE TABLE t (a int); INSERT INTO t VALUES (1);
+                     DO $$ DECLARE n int; BEGIN {body} END $$;"
+                ),
+            )],
+            "this DO block",
+            ANY_STRUCTURE,
+        );
+    }
 }

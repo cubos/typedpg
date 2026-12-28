@@ -229,7 +229,7 @@ pub fn create_index(db: &mut PgCatalog, stmt: &IndexStmt) -> Result<(), DdlError
     let indpred = stmt
         .where_clause
         .as_ref()
-        .filter(|w| !is_true_constant(w))
+        .filter(|w| !is_true_constant(w, db))
         .map(|w| serialize_node(Some(w)));
     let usage = if stmt.primary {
         IndexUse::Primary
@@ -985,36 +985,13 @@ pub(crate) fn expression_column(
 
 /// A boolean constant true as transformExpr leaves it: `true`, or a typed
 /// literal of boolean (`'t'::boolean`, `boolean 'yes'`).
-fn is_true_constant(node: &ast::Node) -> bool {
-    match node {
-        ast::Node::AConst(c) => matches!(&c.val, Some(ast::AConstValue::Boolean(b)) if b.boolval),
-        ast::Node::TypeCast(tc) => {
-            let is_bool = tc.type_name.as_ref().is_some_and(|tn| {
-                tn.typmods.is_empty()
-                    && tn.array_bounds.is_empty()
-                    && matches!(
-                        tn.names
-                            .iter()
-                            .filter_map(|n| super::util::node_string(n.as_ref()))
-                            .collect::<Vec<_>>()
-                            .as_slice(),
-                        ["bool"] | ["pg_catalog", "bool"] | ["boolean"]
-                    )
-            });
-            is_bool
-                && match tc.arg.as_ref() {
-                    Some(ast::Node::AConst(c)) => match &c.val {
-                        Some(ast::AConstValue::Boolean(b)) => b.boolval,
-                        Some(ast::AConstValue::String(s)) => {
-                            super::reloptions::parse_bool(&s.sval) == Some(true)
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                }
-        }
-        _ => false,
-    }
+fn is_true_constant(node: &ast::Node, db: &PgCatalog) -> bool {
+    let literal = match node {
+        ast::Node::TypeCast(tc) => tc.arg.as_ref(),
+        node => Some(node),
+    };
+    matches!(literal, Some(ast::Node::AConst(_)))
+        && crate::eval::truth(Some(node), db, &|_| None) == Some(Some(true))
 }
 
 pub(crate) fn define_constraint_index(
@@ -1141,7 +1118,7 @@ pub(crate) fn define_constraint_index(
     let indpred = c
         .where_clause
         .as_ref()
-        .filter(|w| !is_true_constant(w))
+        .filter(|w| !is_true_constant(w, db))
         .map(|w| serialize_node(Some(w)));
     Ok(ConstraintIndex {
         am,

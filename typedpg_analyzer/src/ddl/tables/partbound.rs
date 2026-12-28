@@ -5,21 +5,21 @@
 //! moduli dividing each other).
 //!
 //! A bound is a constant expression, evaluated (transformPartitionBoundValue
-//! → evaluate_expr) and compared with the key's btree comparison. The
-//! analyzer compares the values it can compute and order exactly as that
-//! comparison does (see [`normalize`]); any other value is [`Datum::Opaque`]
-//! and never overlaps, nor bounds an empty range, as far as it can tell.
+//! → evaluate_expr) and compared with the key's btree comparison: both by
+//! [`crate::eval`]. A value it doesn't know, or can't compare, is
+//! [`Datum::Opaque`] and never overlaps, nor bounds an empty range, as far as
+//! the analyzer can tell.
 
 use super::*;
+use crate::pg_catalog::oid;
 use typedpg_pg_query::ast::{self, PartitionBoundSpec};
 
-use crate::eval::Session;
+use crate::eval::{Outcome, Session};
+use crate::oid::PgProcOid;
+use std::cmp::Ordering;
 
 mod attach_scan;
-mod float;
-mod numeric;
 pub(crate) use attach_scan::attach_scans;
-pub(crate) use numeric::NumericKey;
 
 /// A partitioned table's strategy and key (`pg_partitioned_table`).
 #[derive(Clone, Debug)]
@@ -205,42 +205,166 @@ enum Strategy {
     Hash,
 }
 
-/// A bound value, as far as the analyzer can order it. The values of one
-/// key are all of one kind.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// A bound value, as far as the analyzer knows it.
+#[derive(Clone, Debug)]
 pub(crate) enum Datum {
-    /// A value whose order is that of an integer: an integer, a boolean,
-    /// a date (days), a timestamp (microseconds), an interval
-    /// (interval_cmp_value), an enum label (its sort order), a uuid.
-    Int(i128),
-    /// A `numeric` value.
-    Numeric(NumericKey),
-    /// A `float4` / `float8` value, as an unsigned key in float8_cmp's
-    /// order: -0 is 0, NaN is above everything and equal to itself.
-    Float(u64),
-    /// A string key value under a collation that orders by code point.
-    CodePoints(String),
-    /// A string key value, compared by equality only (its order depends
-    /// on the collation).
-    Text(String),
-    /// Anything else: equal to nothing, ordered against nothing.
+    Value(Value),
+    /// One the analyzer didn't compute, or can't compare: equal to nothing,
+    /// ordered against nothing.
     Opaque,
 }
 
-/// `x` as an unsigned key in float8_cmp's order (see [`Datum::Float`]).
-fn float_key(x: f64) -> u64 {
-    if x.is_nan() {
-        return u64::MAX;
+/// A value as [`crate::eval`] gives it, and how it compares.
+#[derive(Clone, Debug)]
+pub(crate) struct Value {
+    type_oid: PgTypeOid,
+    text: String,
+    /// See [`crate::eval::rank`].
+    rank: Option<(PgTypeOid, i128)>,
+    order: Order,
+}
+
+/// How the values of a partition key compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    /// By this btree comparison function.
+    By(PgProcOid),
+    /// Strings under a collation the analyzer doesn't have: equal when their
+    /// bytes are, in an order it can't tell.
+    Bytes,
+    /// Strings under a nondeterministic one, where different bytes may be
+    /// equal too.
+    Unsure,
+}
+
+impl Value {
+    /// The value `text` of type `t`, compared as `key`'s values are.
+    /// `None` when the analyzer can't.
+    fn of(interp: &PgCatalog, key: &PartKey, t: PgTypeOid, text: String) -> Option<Value> {
+        let ty = interp.get_type(t)?;
+        if ty.typtype == crate::pg_catalog::TypType::Enum {
+            // enum_cmp.
+            let place = crate::eval::enum_place(interp, t, &text)?.to_string();
+            return Value::ordered(oid::FLOAT4, oid::FLOAT4, place);
+        }
+        if t == oid::FLOAT4 {
+            // (In the order of both.)
+            let value = crate::eval::literal(t, Some(&text));
+            let wide = crate::eval::conversion(Some(&value), oid::FLOAT8, None, interp);
+            return Value::ordered(oid::FLOAT8, oid::FLOAT8, wide.value()?.1);
+        }
+        if ty.typcollation.is_none() || key.code_point_order {
+            let class = key
+                .opclass
+                .and_then(|oid| crate::ddl::opclass::opclass_by_oid(interp, oid))?;
+            return Value::ordered(t, class.opcintype, text);
+        }
+        let deterministic = key.collation.is_none_or(|c| {
+            interp
+                .pg_collation
+                .get(&c)
+                .is_some_and(|c| c.collisdeterministic)
+        });
+        Some(Value {
+            type_oid: t,
+            // bpchareq doesn't see trailing blanks.
+            text: match t {
+                oid::BPCHAR => text.trim_end_matches(' ').to_owned(),
+                _ => text,
+            },
+            rank: None,
+            order: if deterministic {
+                Order::Bytes
+            } else {
+                Order::Unsure
+            },
+        })
     }
-    let bits = if x == 0.0 { 0 } else { x.to_bits() };
-    if bits >> 63 == 1 {
-        !bits
-    } else {
-        bits | 1 << 63
+
+    /// The value `text` of type `t`, compared by the operator class of type
+    /// `t` or `class`.
+    fn ordered(t: PgTypeOid, class: PgTypeOid, text: String) -> Option<Value> {
+        let value = Value {
+            type_oid: t,
+            rank: crate::eval::rank(t, &text),
+            order: Order::By(
+                crate::eval::comparison(t).or_else(|| crate::eval::comparison(class))?,
+            ),
+            text,
+        };
+        // (Every value of a type compares, or none does.)
+        (value.cmp(&value) == Some(Ordering::Equal)).then_some(value)
+    }
+
+    /// Their order, where the analyzer knows it.
+    fn cmp(&self, other: &Value) -> Option<Ordering> {
+        let Order::By(proc) = self.order else {
+            return (self.equal(other)?).then_some(Ordering::Equal);
+        };
+        match (self.rank, other.rank) {
+            (Some((a, x)), Some((b, y))) if a == b => Some(x.cmp(&y)),
+            _ if self.type_oid != other.type_oid => None,
+            _ => crate::eval::compare_by(proc, self.type_oid, &self.text, &other.text),
+        }
+    }
+
+    /// Whether they are equal, where the analyzer knows it.
+    fn equal(&self, other: &Value) -> Option<bool> {
+        match self.order {
+            Order::By(proc) => match self.cmp(other) {
+                Some(order) => Some(order.is_eq()),
+                None if self.type_oid != other.type_oid => None,
+                None => crate::eval::equal_by(proc, self.type_oid, &self.text, &other.text),
+            },
+            Order::Bytes => Some(self.text == other.text),
+            Order::Unsure => (self.text == other.text).then_some(true),
+        }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Datum {
+    fn value(&self) -> Option<&Value> {
+        match self {
+            Datum::Value(v) => Some(v),
+            Datum::Opaque => None,
+        }
+    }
+
+    fn cmp(&self, other: &Datum) -> Option<Ordering> {
+        self.value()?.cmp(other.value()?)
+    }
+
+    fn equal(&self, other: &Datum) -> Option<bool> {
+        self.value()?.equal(other.value()?)
+    }
+
+    /// The boolean it is.
+    fn as_bool(&self) -> Option<bool> {
+        let value = self.value()?;
+        (value.type_oid == oid::BOOL).then(|| value.text == "t")
+    }
+}
+
+/// Whether `list` holds `value` (`None`: NULL), where the analyzer knows it.
+fn holds(list: &[Option<Datum>], value: Option<&Datum>) -> Option<bool> {
+    let mut known = true;
+    for item in list {
+        let equal = match (item, value) {
+            (Some(a), Some(b)) => a.equal(b),
+            // (What an unknown value is may be NULL.)
+            (Some(Datum::Opaque), None) | (None, Some(Datum::Opaque)) => None,
+            (a, b) => Some(a.is_none() && b.is_none()),
+        };
+        match equal {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => known = false,
+        }
+    }
+    known.then_some(false)
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum RangeDatum {
     MinValue,
     Value(Datum),
@@ -385,13 +509,13 @@ pub(crate) fn bound_of(
 #[cfg(feature = "pg_sanity")]
 pub(crate) fn same_bound(a: &Bound, b: &Bound) -> bool {
     fn datum(a: &Datum, b: &Datum) -> bool {
-        matches!(a, Datum::Opaque) || matches!(b, Datum::Opaque) || a == b
+        a.equal(b) != Some(false)
     }
     fn range(a: &[RangeDatum], b: &[RangeDatum]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|(x, y)| match (x, y) {
                 (RangeDatum::Value(x), RangeDatum::Value(y)) => datum(x, y),
-                _ => x == y,
+                _ => std::mem::discriminant(x) == std::mem::discriminant(y),
             })
     }
     match (a, b) {
@@ -498,7 +622,7 @@ fn transform_bound(
             for v in &spec.listdatums {
                 let d = bound_value(interp, v.as_ref(), &key)?;
                 // Duplicates within one list are dropped.
-                if d.as_ref().is_some_and(|d| *d == Datum::Opaque) || !values.contains(&d) {
+                if holds(&values, d.as_ref()) != Some(true) {
                     values.push(d);
                 }
             }
@@ -642,433 +766,39 @@ fn bound_value(
         infer_expr(v, ctx(), &mut params, TypeGoal::assignment(*key_type))
             .map_err(|e| DdlError::Parse(e.to_string()))?;
     }
+    let Some(v) = v else {
+        return Ok(Some(Datum::Opaque));
+    };
     // evaluate_expr runs the expression coerced to the key's type: what
     // fails there (`2147483647 + 1`, `1 / 0`) fails the statement.
-    if *key_type != oid::UNKNOWN
-        && let Some(err) = crate::eval::constant(v, interp)
-            .error()
-            .or_else(|| crate::eval::conversion(v, *key_type, key.typmod, interp).error())
-    {
-        return Err(DdlError::Parse(
-            err.raw(None).finalize_implicit().to_string(),
-        ));
-    }
-    // evaluate_expr folds a cast of NULL (`NULL::int`) to a NULL constant:
-    // the bound is NULL, as a bare `NULL` is.
-    if v.is_some_and(is_null_cast) {
-        return Ok(None);
-    }
-    let datum = v.as_ref().map_or(Datum::Opaque, |v| {
-        normalize(interp, v, key, Session::of(interp))
-    });
-    // The value coerced to a `varchar(n)` / `char(n)` key: too long is an
-    // error unless the excess is blanks, which go.
-    if let Datum::Text(t) | Datum::CodePoints(t) = &datum
-        && let Some(msg) = crate::typmod::char_length_violation(
-            interp,
-            interp.unwrap_domain(*key_type),
-            key.typmod,
-            t,
-        )
-    {
-        return Err(DdlError::Parse(msg));
-    }
-    // evaluate_expr: the value coerced to an integer key must fit it (the
-    // cast's "smallint out of range").
-    let base = interp.unwrap_domain(*key_type);
-    let range = match base {
-        oid::INT2 => Some((i128::from(i16::MIN), i128::from(i16::MAX))),
-        oid::INT4 => Some((i128::from(i32::MIN), i128::from(i32::MAX))),
-        oid::INT8 => Some((i128::from(i64::MIN), i128::from(i64::MAX))),
-        _ => None,
-    };
-    if let (Some((lo, hi)), Datum::Int(value)) = (range, &datum)
-        && !(lo..=hi).contains(value)
-    {
-        return Err(DdlError::Parse(format!(
-            "{} out of range",
-            format_type_for_message(interp, base)
-        )));
-    }
-    Ok(Some(datum))
-}
-
-/// A `NULL` constant under one or more casts (`NULL::int`,
-/// `CAST(NULL AS text)::varchar`): every cast of NULL is NULL.
-fn is_null_cast(v: &ast::Node) -> bool {
-    match v {
-        ast::Node::TypeCast(tc) => match tc.arg.as_ref() {
-            Some(ast::Node::AConst(c)) => c.isnull,
-            Some(inner) => is_null_cast(inner),
-            None => false,
-        },
-        _ => false,
+    match evaluated(interp, v, key, Session::of(interp)) {
+        Outcome::Null => Ok(None),
+        Outcome::Value(t, value) => Ok(Some(datum(interp, key, t, value))),
+        Outcome::Unknown => Ok(Some(Datum::Opaque)),
+        Outcome::Error(e) => Err(DdlError::Parse(e.raw(None).finalize_implicit().to_string())),
     }
 }
 
-// Built-in type OIDs beyond `pg_catalog::oid` (fixed by PG's `pg_type.dat`).
-const UUID: PgTypeOid = PgTypeOid::from_raw(2950);
-
-/// The comparable form of a bound constant (or of a row's value, read as
-/// the key's type): the value evaluate_expr gives the expression coerced
-/// to the key's type, where the analyzer computes it exactly.
-/// `session`: the one evaluating it — the migration's, creating a bound; an
-/// application's, whose settings the analyzer can't know, writing a row
-/// ([`Session::UNKNOWN`]).
-fn normalize(
-    interp: &PgCatalog,
-    v: &typedpg_pg_query::ast::Node,
-    part_key: &PartKey,
-    session: Session,
-) -> Datum {
-    use crate::pg_catalog::oid;
-    if !part_key.builtin_order {
-        return Datum::Opaque;
-    }
-    let key = interp.unwrap_domain(part_key.type_oid);
-    let value = match key {
-        oid::INT2 | oid::INT4 | oid::INT8 => integer_value(interp, v).map(Datum::Int),
-        oid::NUMERIC => numeric_value(interp, v, part_key).map(Datum::Numeric),
-        oid::FLOAT4 | oid::FLOAT8 => float_value(interp, v, key).map(Datum::Float),
-        oid::BOOL => bool_value(interp, v, key).map(|b| Datum::Int(i128::from(b))),
-        // Dates and times convert into each other, through the session's
-        // TimeZone to or from a timestamptz, and DateStyle orders a
-        // literal's numeric fields. What `now` / `today` read depends on
-        // when it runs: never known.
-        oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ => {
-            crate::eval::executed(v, key, part_key.typmod, interp, session)
-                .value()
-                .and_then(|(t, value)| crate::eval::point(t, &value))
-                .map(Datum::Int)
-        }
-        // interval_cmp_value: a month is 30 days, a day 24 hours — ±infinity
-        // being the extreme fields, it orders past every finite value.
-        oid::INTERVAL => crate::eval::executed(v, key, part_key.typmod, interp, session)
-            .value()
-            .and_then(|(_, value)| crate::eval::interval(&value))
-            .map(|(months, days, time)| {
-                let days = i128::from(months) * 30 + i128::from(days);
-                Datum::Int(i128::from(time) + days * 86_400_000_000)
-            }),
-        UUID => key_literal(interp, v, key)
-            .and_then(uuid_value)
-            .map(Datum::Int),
-        _ if interp
-            .get_type(key)
-            .is_some_and(|t| t.typtype == crate::pg_catalog::TypType::Enum) =>
-        {
-            key_literal(interp, v, key)
-                .and_then(|label| enum_value(interp, key, label))
-                .map(Datum::Int)
-        }
-        _ if matches!(
-            interp.pg_type.get(&key).map(|t| t.typcategory),
-            Some(crate::pg_catalog::TypCategory::String)
-        ) =>
-        {
-            string_value(interp, v, part_key, key)
-        }
-        _ => None,
-    };
-    value.unwrap_or(Datum::Opaque)
+/// What the bound expression `v` (or a row's value) gives, coerced to the
+/// key's type. `session`: the one evaluating it — the migration's, creating a
+/// bound; an application's, whose settings the analyzer can't know, writing a
+/// row ([`Session::UNKNOWN`]).
+fn evaluated(interp: &PgCatalog, v: &ast::Node, key: &PartKey, session: Session) -> Outcome {
+    let base = interp.unwrap_domain(key.type_oid);
+    crate::eval::executed(v, base, key.typmod, interp, session)
 }
 
-/// The text of an untyped string literal, or of one cast to the key's
-/// own type (`'…'::date` for a date key) without a type modifier: what
-/// the key type's input function reads.
-fn key_literal<'a>(interp: &PgCatalog, v: &'a ast::Node, key: PgTypeOid) -> Option<&'a str> {
-    let literal = |n: &'a ast::Node| match n {
-        ast::Node::AConst(c) if !c.isnull => match &c.val {
-            Some(ast::AConstValue::String(s)) => Some(s.sval.as_str()),
-            _ => None,
-        },
-        _ => None,
-    };
-    match v {
-        ast::Node::TypeCast(tc)
-            if crate::nonnull::cast_target(tc, interp).map(|t| interp.unwrap_domain(t))
-                == Some(key) =>
-        {
-            literal(tc.arg.as_ref()?)
-        }
-        _ => literal(v),
-    }
-}
-
-/// An integer key's value: an untyped literal read by int2in / int4in /
-/// int8in, or the constant expression folded ([`crate::eval`]) — a
-/// `numeric` one rounded, halves away from zero, as numeric_int4 does.
-/// The key type's range is checked by the caller.
-fn integer_value(interp: &PgCatalog, v: &ast::Node) -> Option<i128> {
-    if let ast::Node::AConst(c) = v
-        && let Some(ast::AConstValue::String(s)) = &c.val
-    {
-        return crate::eval::read_integer(&s.sval);
-    }
-    let (t, value) = crate::eval::constant(Some(v), interp).value()?;
-    if t == crate::pg_catalog::oid::NUMERIC {
-        return round_numeric(&value);
-    }
-    crate::eval::integer(t, &value)
-}
-
-/// An integer or `numeric` expression's value ([`crate::eval`]).
-fn number(interp: &PgCatalog, v: &ast::Node) -> Option<String> {
-    let (t, value) = crate::eval::constant(Some(v), interp).value()?;
-    (t == crate::pg_catalog::oid::NUMERIC || crate::eval::integer(t, &value).is_some())
-        .then_some(value)
-}
-
-/// A `numeric` constant: a literal, a cast to `numeric` (under its type
-/// modifier), or an integer / `numeric` expression folded.
-fn numeric_const(interp: &PgCatalog, v: &ast::Node) -> Option<NumericKey> {
-    use crate::pg_catalog::oid;
-    match v {
-        ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
-            ast::AConstValue::String(s) => {
-                let session = crate::eval::Session::UNKNOWN;
-                let (_, value) =
-                    crate::eval::input(&session, oid::NUMERIC, None, &s.sval).value()?;
-                NumericKey::parse(&value)
-            }
-            ast::AConstValue::Integer(i) => Some(NumericKey::int(i.ival.into())),
-            ast::AConstValue::Float(f) => NumericKey::parse(&f.fval),
-            _ => None,
-        },
-        ast::Node::TypeCast(tc)
-            if crate::nonnull::cast_target_typmod(tc, interp)
-                .is_some_and(|(t, _)| t == oid::NUMERIC) =>
-        {
-            let (_, typmod) = crate::nonnull::cast_target_typmod(tc, interp)?;
-            numeric_typmod(interp, numeric_const(interp, tc.arg.as_ref()?)?, typmod)
-        }
-        _ => number(interp, v).and_then(|n| NumericKey::parse(&n)),
-    }
-}
-
-/// `value` under a `numeric` type modifier (`apply_typmod`): `None` when it
-/// doesn't fit.
-fn numeric_typmod(
-    interp: &PgCatalog,
-    value: NumericKey,
-    typmod: Option<i32>,
-) -> Option<NumericKey> {
-    match crate::typmod::decode(interp, crate::pg_catalog::oid::NUMERIC, typmod) {
-        crate::typmod::DecodedTypmod::Numeric { precision, scale } => {
-            value.with_typmod(precision, scale)
-        }
-        _ => Some(value),
-    }
-}
-
-/// A `numeric` key's value, under the key's type modifier.
-fn numeric_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<NumericKey> {
-    numeric_typmod(interp, numeric_const(interp, v)?, key.typmod)
-}
-
-/// A float constant, as `float8` or `float4` (`single`) — an untyped literal
-/// read as `untyped`'s type (float8in / float4in, hexadecimal included),
-/// a cast to `float4` / `float8` (float84 rounds to single precision; an
-/// overflow is an error), or an integer or `numeric` converted
-/// (int4_float8, numeric_float8 — which reads the numeric's text).
-fn float_const(interp: &PgCatalog, v: &ast::Node, single: bool) -> Option<f64> {
-    use crate::pg_catalog::oid;
-    let narrow = |x: f64| -> Option<f64> {
-        if !single {
-            return Some(x);
-        }
-        let y = x as f32;
-        (y.is_finite() || !x.is_finite()).then_some(f64::from(y))
-    };
-    let from_text = |t: &str| float::float_in(t, single);
-    // int4_float8 / int8_float8 / int4_float4 / …: one rounding.
-    let from_int = |i: i128| -> Option<f64> {
-        let i = i64::try_from(i).ok()?;
-        Some(if single {
-            f64::from(i as f32)
-        } else {
-            i as f64
-        })
-    };
-    let from_number = |v: &ast::Node| {
-        let (t, value) = crate::eval::constant(Some(v), interp).value()?;
-        match crate::eval::integer(t, &value) {
-            Some(i) => from_int(i),
-            None if t == oid::NUMERIC => from_text(&value),
-            None => None,
-        }
-    };
-    match v {
-        ast::Node::AConst(c) if !c.isnull => match c.val.as_ref()? {
-            ast::AConstValue::String(s) => from_text(&s.sval),
-            ast::AConstValue::Integer(i) => from_int(i.ival.into()),
-            ast::AConstValue::Float(f) => match crate::eval::read_integer(&f.fval) {
-                Some(i) => from_int(i),
-                None => from_text(&f.fval),
-            },
-            _ => None,
-        },
-        ast::Node::TypeCast(tc) => {
-            let (target, _) = crate::nonnull::cast_target_typmod(tc, interp)?;
-            if ![oid::FLOAT4, oid::FLOAT8].contains(&target) {
-                // An integer / numeric cast, folded.
-                return from_number(v);
-            }
-            let x = float_const(interp, tc.arg.as_ref()?, target == oid::FLOAT4)?;
-            narrow(x)
-        }
-        _ => from_number(v),
-    }
-}
-
-/// A `float4` / `float8` key's value ([`float_const`] as the key's type).
-fn float_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<u64> {
-    float_const(interp, v, key == crate::pg_catalog::oid::FLOAT4).map(float_key)
-}
-
-/// A boolean key's value: TRUE / FALSE, or a string boolin reads.
-fn bool_value(interp: &PgCatalog, v: &ast::Node, key: PgTypeOid) -> Option<bool> {
-    if let ast::Node::AConst(c) = v
-        && let Some(ast::AConstValue::Boolean(b)) = &c.val
-    {
-        return Some(b.boolval);
-    }
-    crate::ddl::reloptions::parse_bool(key_literal(interp, v, key)?)
-}
-
-/// uuid_in: 32 hex digits, a hyphen allowed after each group of four,
-/// optionally in braces — as an integer in uuid_cmp's (byte) order.
-fn uuid_value(s: &str) -> Option<i128> {
-    let b = s.as_bytes();
-    let (mut i, braces) = if b.first() == Some(&b'{') {
-        (1, true)
-    } else {
-        (0, false)
-    };
-    let mut value: u128 = 0;
-    for byte in 0..16 {
-        let hi = char::from(*b.get(i)?).to_digit(16)?;
-        let lo = char::from(*b.get(i + 1)?).to_digit(16)?;
-        value = value << 8 | u128::from(hi << 4 | lo);
-        i += 2;
-        if b.get(i) == Some(&b'-') && byte % 2 == 1 && byte < 15 {
-            i += 1;
-        }
-    }
-    if braces {
-        (b.get(i) == Some(&b'}')).then_some(())?;
-        i += 1;
-    }
-    (i == b.len()).then_some((value ^ 1 << 127) as i128)
-}
-
-/// An enum key's value: its label's sort order (enum_cmp). AddEnumLabel
-/// renumbers rather than tie two labels, but a tie is still treated as
-/// opaque, as a guard.
-fn enum_value(interp: &PgCatalog, key: PgTypeOid, label: &str) -> Option<i128> {
-    let labels = interp.pg_enum.get(&key)?;
-    let order = labels.iter().find(|e| e.enumlabel == label)?.enumsortorder;
-    (labels.iter().filter(|e| e.enumsortorder == order).count() == 1)
-        .then(|| i128::from(float_key(f64::from(order))))
-}
-
-/// A string key's value: a string constant of the
-/// key's type or one that converts to it as it is (text / varchar for a
-/// text or varchar key, a `char(n)` value losing its trailing blanks on
-/// the way) — fitted to the key's typmod.
-fn string_value(
-    interp: &PgCatalog,
-    v: &ast::Node,
-    part_key: &PartKey,
-    key: PgTypeOid,
-) -> Option<Datum> {
-    use crate::pg_catalog::oid;
-    let texts = [oid::TEXT, oid::VARCHAR];
-    let s = match key_literal(interp, v, key) {
-        Some(s) => s.to_owned(),
-        None => match crate::eval::constant(Some(v), interp).value()? {
-            (t, s) if t == key => s,
-            (oid::BPCHAR, s) if texts.contains(&key) => s.trim_end_matches(' ').to_owned(),
-            (t, s) if texts.contains(&t) && (texts.contains(&key) || key == oid::BPCHAR) => s,
-            _ => return None,
-        },
-    };
-    // The key's typmod: a `varchar(n)` / `char(n)` value loses the blanks
-    // past its `n`th character (more is an error, see `bound_value`); a
-    // `char(n)` value compares without its trailing blanks.
-    let n = match crate::typmod::decode(interp, key, part_key.typmod) {
-        crate::typmod::DecodedTypmod::Length(n) => usize::try_from(n).ok(),
-        _ => None,
-    };
-    let fit: String = match n {
-        Some(n)
-            if crate::typmod::char_length_violation(interp, key, part_key.typmod, &s).is_none() =>
-        {
-            s.chars().take(n).collect()
-        }
-        _ => s,
-    };
-    let fit = if key == oid::BPCHAR {
-        fit.trim_end_matches(' ').to_owned()
-    } else {
-        fit
-    };
-    Some(if part_key.code_point_order {
-        Datum::CodePoints(fit)
-    } else {
-        Datum::Text(fit)
-    })
-}
-
-/// A numeric constant (`1.5`, `-2.49`, `12e3`) rounded to an integer, half
-/// away from zero, as numeric_int4 does.
-fn round_numeric(text: &str) -> Option<i128> {
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().ok()?),
-        None => (text, 0),
-    };
-    let negative = mantissa.starts_with('-');
-    let mantissa = mantissa.trim_start_matches(['-', '+']);
-    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits: String = format!("{int_part}{frac_part}");
-    // The position of the decimal point within `digits`.
-    let point = i64::try_from(int_part.len()).ok()? + i64::from(exponent);
-    if point > 38 {
-        return None;
-    }
-    if point < 0 {
-        return Some(0);
-    }
-    let point = usize::try_from(point).ok()?;
-    while digits.len() < point {
-        digits.push('0');
-    }
-    let (whole, rest) = digits.split_at(point);
-    let mut value: i128 = if whole.is_empty() {
-        0
-    } else {
-        whole.parse().ok()?
-    };
-    if rest.as_bytes().first().is_some_and(|d| *d >= b'5') {
-        value += 1;
-    }
-    Some(if negative { -value } else { value })
-}
-
-/// Whether two values of one key are ordered by the analyzer (a string
-/// under a collation not ordering by code point is compared for equality
-/// only).
-fn orderable(d: &Datum) -> bool {
-    matches!(
-        d,
-        Datum::Int(_) | Datum::Numeric(_) | Datum::Float(_) | Datum::CodePoints(_)
-    )
+/// The value `value` of type `t`, as `key` compares it.
+fn datum(interp: &PgCatalog, key: &PartKey, t: PgTypeOid, value: String) -> Datum {
+    key.builtin_order
+        .then(|| Value::of(interp, key, t, value))
+        .flatten()
+        .map_or(Datum::Opaque, Datum::Value)
 }
 
 /// Compare two range bound tuples: `None` when some value can't be
 /// ordered.
-fn cmp_range(a: &[RangeDatum], b: &[RangeDatum]) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
+fn cmp_range(a: &[RangeDatum], b: &[RangeDatum]) -> Option<Ordering> {
     for (x, y) in a.iter().zip(b) {
         let rank = |d: &RangeDatum| match d {
             RangeDatum::MinValue => 0,
@@ -1079,15 +809,10 @@ fn cmp_range(a: &[RangeDatum], b: &[RangeDatum]) -> Option<std::cmp::Ordering> {
             (RangeDatum::Value(Datum::Opaque), _) | (_, RangeDatum::Value(Datum::Opaque)) => {
                 return None;
             }
-            (RangeDatum::Value(p), RangeDatum::Value(q)) => {
-                if !orderable(p) || std::mem::discriminant(p) != std::mem::discriminant(q) {
-                    return None;
-                }
-                match p.cmp(q) {
-                    Ordering::Equal => continue,
-                    o => return Some(o),
-                }
-            }
+            (RangeDatum::Value(p), RangeDatum::Value(q)) => match p.cmp(q)? {
+                Ordering::Equal => continue,
+                o => return Some(o),
+            },
             _ => match rank(x).cmp(&rank(y)) {
                 // Two equal infinities end the comparison.
                 Ordering::Equal => return Some(Ordering::Equal),
@@ -1127,12 +852,9 @@ fn check_new_bound(
         }
         Bound::List(values) => {
             for value in values {
-                if value.as_ref().is_some_and(|d| *d == Datum::Opaque) {
-                    continue;
-                }
                 for (other, b) in &siblings {
                     if let Bound::List(theirs) = b
-                        && theirs.contains(value)
+                        && holds(theirs, value.as_ref()) == Some(true)
                     {
                         return Err(overlap(*other));
                     }
@@ -1140,7 +862,7 @@ fn check_new_bound(
             }
         }
         Bound::Range { lower, upper } => {
-            if cmp_range(lower, upper).is_some_and(|o| o != std::cmp::Ordering::Less) {
+            if cmp_range(lower, upper).is_some_and(|o| o != Ordering::Less) {
                 return Err(DdlError::Parse(format!(
                     "empty range bound specified for partition \"{part_name}\""
                 )));
@@ -1152,15 +874,15 @@ fn check_new_bound(
                 Bound::Range {
                     lower: their_lower,
                     upper: their_upper,
-                } if cmp_range(lower, their_upper) == Some(std::cmp::Ordering::Less)
-                    && cmp_range(their_lower, upper) == Some(std::cmp::Ordering::Less) =>
+                } if cmp_range(lower, their_upper) == Some(Ordering::Less)
+                    && cmp_range(their_lower, upper) == Some(Ordering::Less) =>
                 {
                     Some((*other, their_lower))
                 }
                 _ => None,
             });
-            if let Some((other, _)) = overlapping
-                .min_by(|(_, a), (_, b)| cmp_range(a, b).unwrap_or(std::cmp::Ordering::Equal))
+            if let Some((other, _)) =
+                overlapping.min_by(|(_, a), (_, b)| cmp_range(a, b).unwrap_or(Ordering::Equal))
             {
                 return Err(overlap(other));
             }
@@ -1282,16 +1004,14 @@ pub(crate) fn bound_facts(
                 let lits: Option<Vec<Literal>> = values
                     .iter()
                     .flatten()
-                    .map(|d| match d {
-                        Datum::Int(i) if integer => Some(Literal {
-                            text: i.to_string(),
-                            kind: LitKind::Integer,
-                        }),
-                        Datum::Text(s) | Datum::CodePoints(s) if text => Some(Literal {
-                            text: s.clone(),
-                            kind: LitKind::String,
-                        }),
-                        _ => None,
+                    .map(|d| {
+                        let kind = match () {
+                            _ if integer => LitKind::Integer,
+                            _ if text => LitKind::String,
+                            _ => return None,
+                        };
+                        let text = d.value()?.text.clone();
+                        Some(Literal { text, kind })
                     })
                     .collect();
                 lits.map(|l| (a.attnum, l))
@@ -1362,25 +1082,11 @@ fn route_row_opt<'a>(
             Some(_) if interp.domain_has_checks(key.type_oid) => return None,
             // A row's value is read under the application session's
             // DateStyle and TimeZone.
-            Some(v) => match normalize(interp, v, key, Session::UNKNOWN) {
-                Datum::Opaque => return None,
-                // Out of the key type's range: PG fails on that first
-                // (`integer out of range`).
-                Datum::Int(i) if !int_fits(interp.unwrap_domain(key.type_oid), i) => {
-                    return None;
-                }
-                // Equality of strings is byte equality under a deterministic
-                // collation — every built-in one; a user's may not be.
-                Datum::Text(_)
-                    if key.collation.is_some_and(|c| {
-                        interp.pg_collation.get(&c).is_none_or(|c| {
-                            interp.namespace_name(c.collnamespace) != Some("pg_catalog")
-                        })
-                    }) =>
-                {
-                    return None;
-                }
-                d => Some(d),
+            Some(v) => match evaluated(interp, v, key, Session::UNKNOWN) {
+                Outcome::Null => None,
+                Outcome::Value(t, value) => Some(datum(interp, key, t, value)),
+                // (PG fails on an error first.)
+                Outcome::Unknown | Outcome::Error(_) => return None,
             },
         };
         row.push(value);
@@ -1405,11 +1111,14 @@ fn route_row_opt<'a>(
             let value = row.first()?;
             for (child, bound) in &bounds {
                 let Bound::List(values) = bound else { continue };
-                if values.contains(value) {
-                    found = Some(*child);
-                    break;
+                match holds(values, value.as_ref()) {
+                    Some(true) => {
+                        found = Some(*child);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => decided = false,
                 }
-                decided &= !values.contains(&Some(Datum::Opaque));
             }
         }
         // A NULL in a range key goes to the default partition.
@@ -1422,7 +1131,7 @@ fn route_row_opt<'a>(
                 };
                 match (cmp_range(lower, &row), cmp_range(&row, upper)) {
                     (Some(lo), Some(hi)) => {
-                        if lo != std::cmp::Ordering::Greater && hi == std::cmp::Ordering::Less {
+                        if lo != Ordering::Greater && hi == Ordering::Less {
                             found = Some(*child);
                             break;
                         }
@@ -1445,18 +1154,6 @@ fn route_row_opt<'a>(
     route_row_opt(interp, target, value_of)
 }
 
-/// Whether integer `i` is a value of integer type `ty` (any other type:
-/// true — its values are not integers).
-fn int_fits(ty: PgTypeOid, i: i128) -> bool {
-    use crate::pg_catalog::oid;
-    match ty {
-        t if t == oid::INT2 => i16::try_from(i).is_ok(),
-        t if t == oid::INT4 => i32::try_from(i).is_ok(),
-        t if t == oid::INT8 => i64::try_from(i).is_ok(),
-        _ => true,
-    }
-}
-
 /// The partitions of `parent` in PartitionDesc order (partition_bounds_create):
 /// range partitions by lower bound, list partitions by their smallest
 /// non-NULL value (a NULL-only one after those), hash partitions by
@@ -1464,43 +1161,59 @@ fn int_fits(ty: PgTypeOid, i: i128) -> bool {
 /// can't order (text values under a collation other than code point
 /// order) come after the ordered ones, in creation order.
 pub(crate) fn partition_desc_order(interp: &PgCatalog, parent: PgClassOid) -> Vec<PgClassOid> {
-    // A total order: (group, orderable key, creation order).
-    let key = |p: &PgClassOid| -> (u8, Option<Vec<(u8, Datum)>>, PgClassOid) {
-        match interp.partition_bounds.get(p) {
-            Some(Bound::Default) => (3, None, *p),
-            Some(Bound::List(values)) if values.iter().all(Option::is_none) => (2, None, *p),
-            Some(Bound::List(values)) => {
-                let min = values.iter().flatten().filter(|d| orderable(d)).min();
-                let all = values.iter().flatten().all(orderable);
-                (0, min.filter(|_| all).map(|d| vec![(1, d.clone())]), *p)
-            }
-            Some(Bound::Range { lower, .. }) => {
-                let parts: Option<Vec<(u8, Datum)>> = lower
-                    .iter()
-                    .map(|d| match d {
-                        RangeDatum::MinValue => Some((0, Datum::Opaque)),
-                        RangeDatum::Value(v) if orderable(v) => Some((1, v.clone())),
-                        RangeDatum::Value(_) => None,
-                        RangeDatum::MaxValue => Some((2, Datum::Opaque)),
-                    })
-                    .collect();
-                (0, parts, *p)
-            }
-            Some(Bound::Hash { modulus, remainder }) => (
-                0,
-                Some(vec![
-                    (1, Datum::Int(i128::from(*modulus))),
-                    (1, Datum::Int(i128::from(*remainder))),
-                ]),
-                *p,
-            ),
-            None => (1, None, *p),
+    let orderable = |d: &Datum| d.value().is_some_and(|v| matches!(v.order, Order::By(_)));
+    let group = |b: Option<&Bound>| match b {
+        Some(Bound::Default) => 4,
+        None => 3,
+        Some(Bound::List(values)) if values.iter().all(Option::is_none) => 2,
+        Some(Bound::List(values)) if !values.iter().flatten().all(orderable) => 1,
+        Some(Bound::Range { lower, .. })
+            if lower
+                .iter()
+                .any(|d| matches!(d, RangeDatum::Value(v) if !orderable(v))) =>
+        {
+            1
         }
+        Some(_) => 0,
+    };
+    let smallest = |values: &[Option<Datum>]| {
+        values
+            .iter()
+            .flatten()
+            .min_by(|a, b| a.cmp(b).unwrap_or(Ordering::Equal))
+            .cloned()
     };
     let mut parts = inherit::children_of(interp, parent);
-    parts.sort_by_key(|p| {
-        let (group, k, oid) = key(p);
-        (group, k.is_none(), k, oid)
+    parts.sort_by(|x, y| {
+        let (a, b) = (
+            interp.partition_bounds.get(x),
+            interp.partition_bounds.get(y),
+        );
+        let first = group(a);
+        let order = match (a, b) {
+            _ if first != 0 || group(b) != 0 => None,
+            (Some(Bound::List(a)), Some(Bound::List(b))) => {
+                smallest(a).zip(smallest(b)).and_then(|(a, b)| a.cmp(&b))
+            }
+            (Some(Bound::Range { lower: a, .. }), Some(Bound::Range { lower: b, .. })) => {
+                cmp_range(a, b)
+            }
+            (
+                Some(Bound::Hash {
+                    modulus: m1,
+                    remainder: r1,
+                }),
+                Some(Bound::Hash {
+                    modulus: m2,
+                    remainder: r2,
+                }),
+            ) => Some((m1, r1).cmp(&(m2, r2))),
+            _ => None,
+        };
+        first
+            .cmp(&group(b))
+            .then(order.unwrap_or(Ordering::Equal))
+            .then_with(|| x.cmp(y))
     });
     parts
 }

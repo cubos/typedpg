@@ -2026,96 +2026,28 @@ fn is_zero_constant(n: Option<&ast::Node>) -> bool {
 }
 
 /// A frame offset that is the constant zero: `0`, `0.0`, or a literal
-/// such as `'0'` / `'0 day'` cast to the offset type.
+/// such as `'0'` / `'0 day'` cast to the offset type — a string is zero for
+/// every type that reads it.
 fn is_zero_offset(n: Option<&ast::Node>) -> bool {
+    use crate::eval::{self, Outcome, Session};
+    use crate::pg_catalog::oid;
     use typedpg_pg_query::ast::{self, AConstValue};
+    let zero = |t, value: &str| eval::compare(t, value, "0") == Some(std::cmp::Ordering::Equal);
     match n {
         Some(ast::Node::AConst(c)) if !c.isnull => match &c.val {
-            Some(AConstValue::Integer(i)) => i.ival == 0,
-            Some(AConstValue::Float(f)) => is_zero_decimal(&f.fval),
-            Some(AConstValue::String(s)) => is_zero_string(&s.sval),
-            _ => false,
+            Some(AConstValue::String(s)) => {
+                match eval::input(&Session::UNKNOWN, oid::NUMERIC, None, &s.sval) {
+                    Outcome::Value(t, value) => zero(t, &value),
+                    _ => eval::input(&Session::UNKNOWN, oid::INTERVAL, None, &s.sval)
+                        .value()
+                        .is_some_and(|(_, value)| eval::interval(&value) == Some((0, 0, 0))),
+                }
+            }
+            _ => eval::number(c).is_some_and(|(t, value)| zero(t, &value)),
         },
         Some(ast::Node::TypeCast(c)) => is_zero_offset(c.arg.as_ref()),
         _ => false,
     }
-}
-
-/// Plain decimal digits with at most one point, all zeros (`0`, `00`,
-/// `0.`, `.0`).
-fn is_zero_decimal(s: &str) -> bool {
-    s.chars().any(|c| c.is_ascii_digit())
-        && s.chars().all(|c| c == '0' || c == '.')
-        && s.matches('.').count() <= 1
-}
-
-/// A string literal every offset type reads as zero: a zero quantity
-/// (`'0'`, `' 0.0 '`), or for an interval one followed, after a space, by
-/// a unit (`'0 day'`, `'0 hours'`). A unit glued to the number is refused:
-/// `int8` reads `'0xa'` as 10, `'0o7'` as 7 and `'0b1'` as 1.
-fn is_zero_string(s: &str) -> bool {
-    /// `datetime.c`'s `deltatktbl` units (any of them over zero is zero).
-    const UNITS: &[&str] = &[
-        "c",
-        "cent",
-        "centuries",
-        "century",
-        "d",
-        "day",
-        "days",
-        "dec",
-        "decade",
-        "decades",
-        "decs",
-        "h",
-        "hour",
-        "hours",
-        "hr",
-        "hrs",
-        "m",
-        "microsecon",
-        "microsecond",
-        "microseconds",
-        "mil",
-        "millennia",
-        "millennium",
-        "millisecon",
-        "millisecond",
-        "milliseconds",
-        "mils",
-        "min",
-        "mins",
-        "minute",
-        "minutes",
-        "mon",
-        "mons",
-        "month",
-        "months",
-        "ms",
-        "msec",
-        "msecs",
-        "s",
-        "sec",
-        "second",
-        "seconds",
-        "secs",
-        "us",
-        "usec",
-        "usecs",
-        "w",
-        "week",
-        "weeks",
-        "y",
-        "year",
-        "years",
-        "yr",
-        "yrs",
-    ];
-    let mut words = s.split_ascii_whitespace();
-    let (Some(num), unit, None) = (words.next(), words.next(), words.next()) else {
-        return false;
-    };
-    is_zero_decimal(num) && unit.is_none_or(|u| UNITS.contains(&u.to_ascii_lowercase().as_str()))
 }
 
 /// Built-ins whose only NULL results (beyond NULL arguments) depend on

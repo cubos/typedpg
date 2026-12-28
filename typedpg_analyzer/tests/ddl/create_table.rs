@@ -3129,6 +3129,155 @@ fn partition_bound_overlaps_are_found_for_every_key_type() {
 }
 
 #[test]
+fn partition_bounds_written_as_expressions_are_compared_by_value() {
+    // (key type, a partition's bound, an overlapping one, one apart)
+    for (key, bound, same, other) in [
+        ("int", "5", "abs(-5)", "abs(-5) + 1"),
+        ("bigint", "10", "length('abcde') * 2", "1 << 4"),
+        ("numeric", "1.50", "round(1.5, 3)", "sqrt(4::numeric)"),
+        ("numeric(4,1)", "1.24", "1.2", "1.25"),
+        ("float8", "0.5", "1 / 2.0", "'-0'"),
+        ("float4", "0.1", "'0.1'::float4", "'0.2'"),
+        ("text", "'ab'", "'a' || 'b'", "upper('ab')"),
+        ("varchar(3)", "'ab'", "substr('cab', 2)", "'abc'"),
+        ("char(4)", "'ab'", "'ab  '", "'abc'"),
+        ("\"char\"", "'abc'", "'axx'", "'b'"),
+        ("name", "'t'", "lower('T')", "'u'"),
+        ("bool", "true", "1 = 1", "NOT true"),
+        ("bytea", "'\\x6162'", "'ab'", "sha256('ab')"),
+        (
+            "uuid",
+            "'00000000-0000-0000-0000-00000000000a'",
+            "'{0000000000000000000000000000000A}'",
+            "uuid(repeat('0', 32))",
+        ),
+        ("inet", "'10.0.0.1'", "'10.0.0.0'::inet + 1", "'10.0.0.1/8'"),
+        (
+            "macaddr",
+            "'08:00:2b:01:02:03'",
+            "'08002b-010203'",
+            "'08:00:2b:01:02:04'",
+        ),
+        ("bit(3)", "'101'", "B'100' | B'001'", "~ B'101'"),
+        ("int[]", "'{1,2}'", "ARRAY[1] || 2", "'{{1,2}}'"),
+        ("int4range", "'[1,3)'", "'(0,2]'", "int4range(1, 4)"),
+        (
+            "jsonb",
+            "'{\"a\":1,\"b\":2}'",
+            "'{\"b\":2, \"a\":1.0}'",
+            "'{\"a\":1}'",
+        ),
+        (
+            "date",
+            "'2024-03-01'",
+            "date '2024-02-29' + 1",
+            "make_date(2024, 2, 29)",
+        ),
+        (
+            "timestamp",
+            "'2024-03-01'",
+            "date '2024-02-29' + interval '24 hours'",
+            "'2024-03-01 1:00'",
+        ),
+        (
+            "time",
+            "'13:00'",
+            "time '12:00' + interval '1 hour'",
+            "'1:00'",
+        ),
+        (
+            "interval",
+            "'1 day'",
+            "interval '12 hours' * 2",
+            "'1 month'",
+        ),
+        ("mood", "'ok'", "'ok'::mood", "'sad'"),
+    ] {
+        let setup = format!(
+            "CREATE TYPE mood AS ENUM ('sad', 'ok');
+             CREATE TABLE p (k {key}) PARTITION BY LIST (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({bound});"
+        );
+        let apart = format!("CREATE TABLE p2 PARTITION OF p FOR VALUES IN ({other});");
+        if let Err(e) = try_apply(&[("0001.sql", &setup), ("0002.sql", &apart)]) {
+            panic!("{key}: {bound}, {other}\n  got: {e}");
+        }
+        let overlapping = format!("CREATE TABLE p2 PARTITION OF p FOR VALUES IN ({same});");
+        let err = try_apply(&[("0001.sql", &setup), ("0002.sql", &overlapping)])
+            .expect_err(&format!("{key}: {bound}, {same}"))
+            .to_string();
+        assert!(
+            err.starts_with("partition \"p2\" would overlap partition \"p1\""),
+            "{key}: {bound}, {same}\n  got: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_partition_bound_that_fails_is_refused_with_its_error() {
+    for (key, bound, message) in [
+        ("int", "1 / 0", "division by zero"),
+        (
+            "numeric",
+            "sqrt(-1::numeric)",
+            "cannot take square root of a negative number",
+        ),
+        ("numeric(3,1)", "99.9 + 0.1", "numeric field overflow"),
+        ("int2", "40000", "smallint out of range"),
+        (
+            "date",
+            "make_date(2024, 2, 30)",
+            "date field value out of range: 2024-02-30",
+        ),
+        (
+            "varchar(2)",
+            "'ab' || 'c'",
+            "value too long for type character varying(2)",
+        ),
+        (
+            "text",
+            "repeat('a', 3)::int::text",
+            "invalid input syntax for type integer: \"aaa\"",
+        ),
+        ("jsonb", "'{'", "invalid input syntax for type json"),
+    ] {
+        let sql = format!(
+            "CREATE TABLE p (k {key}) PARTITION BY LIST (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({bound});"
+        );
+        let err = try_apply(&[("0001.sql", &sql)])
+            .expect_err(&sql)
+            .to_string();
+        assert!(err.starts_with(message), "{key}: {bound}\n  got: {err}");
+    }
+}
+
+#[test]
+fn a_partition_bound_not_known_refuses_nothing() {
+    // Each differs from the other on a server: in what the analyzer can't
+    // tell, no overlap is one.
+    for (key, one, other) in [
+        // libm's last bits.
+        ("float8", "sin(1)", "cos(1)"),
+        // A function of the migrations'.
+        ("int", "f(1)", "f(2)"),
+        // The locale's.
+        ("text", "upper('i')", "upper('é')"),
+        ("text", "current_schema()", "'x'"),
+    ] {
+        let sql = format!(
+            "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE RETURN $1 + 1;
+             CREATE TABLE p (k {key}) PARTITION BY LIST (k);
+             CREATE TABLE p1 PARTITION OF p FOR VALUES IN ({one});
+             CREATE TABLE p2 PARTITION OF p FOR VALUES IN ({other});"
+        );
+        if let Err(e) = try_apply(&[("0001.sql", &sql)]) {
+            panic!("{key}: {one}, {other}\n  got: {e}");
+        }
+    }
+}
+
+#[test]
 fn partition_bounds_compare_as_the_key_type_does() {
     // Each bound is read by the key type's input function, under its
     // typmod, and compared with its btree comparison: PG 19.0 rejects each

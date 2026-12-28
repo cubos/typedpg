@@ -847,7 +847,7 @@ fn check_relation_columns(
     columns: &[ResolvedColumn],
     system: bool,
 ) -> Result<(), DdlError> {
-    const ANYARRAY: PgTypeOid = PgTypeOid::from_raw(2277);
+    use crate::polymorphic::ANYARRAY;
     if relkind != RelKind::View {
         for col in columns {
             super::tables::check_system_column_name(&col.name)?;

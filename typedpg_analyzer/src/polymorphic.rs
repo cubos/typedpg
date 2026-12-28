@@ -15,7 +15,7 @@ use crate::pg_catalog::{PgCatalog, TypCategory, TypType, oid};
 
 // Polymorphic pseudo-type OIDs (stable across PG versions).
 const ANYELEMENT: PgTypeOid = PgTypeOid::from_raw(2283);
-const ANYARRAY: PgTypeOid = PgTypeOid::from_raw(2277);
+pub(crate) const ANYARRAY: PgTypeOid = PgTypeOid::from_raw(2277);
 const ANYNONARRAY: PgTypeOid = PgTypeOid::from_raw(2776);
 const ANYENUM: PgTypeOid = PgTypeOid::from_raw(3500);
 const ANYRANGE: PgTypeOid = PgTypeOid::from_raw(3831);

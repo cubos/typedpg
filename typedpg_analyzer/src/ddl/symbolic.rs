@@ -2,43 +2,38 @@
 //! know them without running the block, and what a statement it can't run
 //! may change (see [`super::do_block`] and [`super::uncertain`]).
 //!
-//! A value is a set of possible constants — one when it is known — or a
-//! string with unknown parts ([`Val`]): the literal pieces of a `format()`
-//! or a concatenation around the parts the analyzer doesn't know. That is
+//! An expression is evaluated by [`crate::eval`], over the values its
+//! variables have and what it asks of the catalog
+//! ([`Reads`]: `current_schema()`, a role's `EXISTS`). A value is a set of
+//! possible constants — one when it is known — or, where that doesn't tell, a
+//! string with unknown parts ([`Val`]): the literal pieces of a `format()` or
+//! a concatenation around the parts the analyzer doesn't know. That is
 //! enough to tell what an `EXECUTE format('GRANT %s ON %s TO %I', ...)`
 //! can do — grant to the role the last argument names — without knowing
-//! the privilege or the object. A known array constant (an `ARRAY[...]`
-//! of known values, in a variable, concatenated with `||`, subscripted
-//! or sliced) is kept element by element, so a loop over it is followed
-//! iteration by iteration. No value is coerced to a type: a variable holds
-//! a value only in its declared type's own form, and a comparison is
-//! decided only when it doesn't depend on a coercion — anything else is
-//! unknown, and the code around it uncertain. Nothing here evaluates a
-//! query: a condition reading the catalog is decided only for the few
-//! catalog views whose rows the analyzer's catalog holds directly (roles,
-//! publications), when the name it reads is the view's.
+//! the privilege or the object. Nothing here evaluates a query: a condition
+//! reading the catalog is decided only for the few catalog views whose rows
+//! the analyzer's catalog holds directly (roles, publications), when the name
+//! it reads is the view's.
 
 use typedpg_pg_query::ast::{self, Node};
 
 use super::uncertain::Uncertain;
-use crate::pg_catalog::PgCatalog;
+use crate::eval::{self, Array, Fact, Failure, Outcome};
+use crate::oid::PgTypeOid;
+use crate::pg_catalog::{PgCatalog, oid};
 
 /// How many alternatives a value or an `EXECUTE`d string is followed with
 /// before the analyzer treats it as unknown.
 const MAX_ALTERNATIVES: usize = 64;
 
-/// A value: one of a few constants (`None` is NULL), as their type's
-/// output text — a single one when it is known — or a string with unknown
+/// A value: one of a few constants (`None` is NULL), as [`Outcome::Value`]
+/// has them — a single one when it is known — or a string with unknown
 /// parts.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Val {
     OneOf(Vec<Option<String>>),
     Text(Vec<Piece>),
-    /// A known array constant, nested as PG nests it (`ARRAY[[...], [...]]`
-    /// is an `Array` of `Array`s), lower bounds 1: what a loop over it
-    /// (`FOREACH ... IN ARRAY v`), a subscript (`v[i]`, `v[l:u]`) or a
-    /// concatenation (`v || ARRAY[...]`) is followed with. Its text form
-    /// is not kept: an array used as a string is unknown here.
+    /// An array of strings some of which have unknown parts.
     Array(Vec<Val>),
 }
 
@@ -88,66 +83,42 @@ impl Val {
             return self.clone();
         }
         match (self, other) {
-            (Val::OneOf(a), Val::OneOf(b)) => {
-                let mut all = a.clone();
-                for v in b {
-                    if !all.contains(v) {
-                        all.push(v.clone());
-                    }
-                }
-                if all.len() > MAX_ALTERNATIVES {
-                    Val::any()
-                } else {
-                    Val::OneOf(all)
-                }
-            }
+            (Val::OneOf(a), Val::OneOf(b)) => Val::one_of(a.iter().chain(b).cloned()),
             _ => Val::any(),
         }
     }
 
-    /// The value as string pieces, NULL as the empty string (`format`'s
-    /// `%s`, `concat`).
+    /// One of `values`.
+    fn one_of(values: impl Iterator<Item = Option<String>>) -> Val {
+        let mut all: Vec<Option<String>> = Vec::new();
+        for v in values {
+            if !all.contains(&v) {
+                all.push(v);
+            }
+        }
+        if all.len() > MAX_ALTERNATIVES {
+            Val::any()
+        } else {
+            Val::OneOf(all)
+        }
+    }
+
+    /// The string as pieces, NULL as the empty string (`format`'s `%s`).
     fn pieces(&self) -> Vec<Piece> {
         match self {
             Val::OneOf(values) => {
-                let texts: Vec<String> = values
+                let mut texts: Vec<String> = values
                     .iter()
                     .map(|v| v.clone().unwrap_or_default())
                     .collect();
-                one_of_piece(texts)
+                texts.dedup();
+                match texts.len() {
+                    1 => vec![Piece::Lit(texts.remove(0))],
+                    _ => vec![Piece::Hole(Hole::OneOf(texts))],
+                }
             }
             Val::Text(pieces) => pieces.clone(),
             Val::Array(_) => vec![Piece::Hole(Hole::Any)],
-        }
-    }
-
-    /// The value quoted by `quote`, a quoting function (`quote_ident`,
-    /// `quote_literal`, `quote_nullable`, `format`'s `%I` and `%L`): its
-    /// quoted texts when they are known, else one quoted unknown part —
-    /// whatever it holds, quoting makes it one name or one value.
-    fn quoted(&self, quote: impl Fn(Option<&str>) -> Option<String>) -> Val {
-        match self.map_text(quote) {
-            Val::Text(pieces) if pieces == [Piece::Hole(Hole::Any)] => {
-                Val::Text(vec![Piece::Hole(Hole::Quoted)])
-            }
-            known => known,
-        }
-    }
-
-    /// The value with `f` applied to each possible text (an unknown part
-    /// stays unknown): `lower`, and the quoting functions (see
-    /// [`Val::quoted`]).
-    fn map_text(&self, f: impl Fn(Option<&str>) -> Option<String>) -> Val {
-        match self {
-            Val::OneOf(values) => Val::OneOf(values.iter().map(|v| f(v.as_deref())).collect()),
-            Val::Text(pieces) => match pieces.as_slice() {
-                [Piece::Lit(text)] => Val::known(f(Some(text))),
-                [Piece::Hole(Hole::OneOf(texts))] => {
-                    Val::OneOf(texts.iter().map(|t| f(Some(t))).collect())
-                }
-                _ => Val::any(),
-            },
-            Val::Array(_) => Val::any(),
         }
     }
 
@@ -163,149 +134,119 @@ impl Val {
         match out.as_slice() {
             [] => Val::known(Some(String::new())),
             [Piece::Lit(text)] => Val::known(Some(text.clone())),
+            [Piece::Hole(Hole::OneOf(texts))] => Val::one_of(texts.iter().cloned().map(Some)),
             _ => Val::Text(out),
         }
     }
 }
 
-fn one_of_piece(mut texts: Vec<String>) -> Vec<Piece> {
-    texts.dedup();
-    match texts.len() {
-        1 => vec![Piece::Lit(texts.remove(0))],
-        n if n > MAX_ALTERNATIVES => vec![Piece::Hole(Hole::Any)],
-        _ => vec![Piece::Hole(Hole::OneOf(texts))],
+/// A type and its modifier.
+pub(crate) type Type = (PgTypeOid, Option<i32>);
+
+/// A value and its type, where known: a string's, whatever its type, when
+/// only that is.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Typed {
+    pub(crate) val: Val,
+    pub(crate) ty: Option<PgTypeOid>,
+}
+
+/// The types whose values are strings.
+fn is_string(t: PgTypeOid) -> bool {
+    [oid::TEXT, oid::VARCHAR, oid::NAME, oid::BPCHAR].contains(&t)
+}
+
+impl Typed {
+    /// Of type `ty`.
+    pub(crate) fn of(ty: PgTypeOid, val: Val) -> Typed {
+        Typed { val, ty: Some(ty) }
     }
-}
 
-/// A declared type, as far as the values it holds go: the few built-in
-/// types whose values are kept and compared without coercion (see
-/// [`VarType::hold`], [`truth`]); anything else is `Other`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Scalar {
-    Int2,
-    Int4,
-    Int8,
-    /// `text`, or an unconstrained `varchar`: a value is its own text.
-    Text,
-    /// `varchar(n)`: a text of at most `n` characters is held unchanged.
-    Varchar(i32),
-    /// `name`: a text shorter than `NAMEDATALEN` bytes is held unchanged.
-    Name,
-    Bool,
-    Other,
-}
+    pub(crate) fn text(val: Val) -> Typed {
+        Typed::of(oid::TEXT, val)
+    }
 
-/// A variable's declared type: a [`Scalar`] or an array of one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VarType {
-    pub(crate) scalar: Scalar,
-    pub(crate) array: bool,
-}
+    pub(crate) fn null() -> Typed {
+        Typed {
+            val: Val::known(None),
+            ty: None,
+        }
+    }
 
-impl VarType {
-    /// The type of OID `oid` (`pg_type.dat`), with modifier `typmod`.
-    pub(crate) fn of(oid: u32, typmod: i32) -> VarType {
-        let (scalar, array) = match oid {
-            21 => (Scalar::Int2, false),
-            23 => (Scalar::Int4, false),
-            20 => (Scalar::Int8, false),
-            25 => (Scalar::Text, false),
-            1043 if typmod < 0 => (Scalar::Text, false),
-            // VARHDRSZ.
-            1043 => (Scalar::Varchar(typmod - 4), false),
-            19 => (Scalar::Name, false),
-            16 => (Scalar::Bool, false),
-            1005 => (Scalar::Int2, true),
-            1007 => (Scalar::Int4, true),
-            1016 => (Scalar::Int8, true),
-            1009 => (Scalar::Text, true),
-            1015 if typmod < 0 => (Scalar::Text, true),
-            1000 => (Scalar::Bool, true),
-            _ => (Scalar::Other, false),
+    pub(crate) fn any() -> Typed {
+        Typed {
+            val: Val::any(),
+            ty: None,
+        }
+    }
+
+    pub(crate) fn join(&self, other: &Typed) -> Typed {
+        let null = |t: &Typed| t.ty.is_none() && t.val == Val::known(None);
+        let ty = match (self.ty, other.ty) {
+            (a, b) if a == b => a,
+            (_, b) if null(self) => b,
+            (a, _) if null(other) => a,
+            _ => return Typed::any(),
         };
-        VarType { scalar, array }
+        Typed {
+            val: self.val.join(&other.val),
+            ty,
+        }
     }
 
-    /// `value` as a variable of this type holds it: unchanged when it is
-    /// already in the type's own form (any text in a text variable, a
-    /// canonical integer in range in an integer one, `t` / `f` in a
-    /// boolean one, NULL in any), unknown when it would need a coercion —
-    /// which the analyzer doesn't implement (`'01'` into an `int` is `1`).
-    pub(crate) fn hold(self, value: Val) -> Val {
-        fn scalar_ok(scalar: Scalar, text: &str) -> bool {
-            let canonical = |min: i64, max: i64| {
-                text.parse::<i64>()
-                    .is_ok_and(|n| n.to_string() == text && (min..=max).contains(&n))
-            };
-            match scalar {
-                Scalar::Text => true,
-                Scalar::Int2 => canonical(i16::MIN.into(), i16::MAX.into()),
-                Scalar::Int4 => canonical(i32::MIN.into(), i32::MAX.into()),
-                Scalar::Int8 => canonical(i64::MIN, i64::MAX),
-                Scalar::Varchar(n) => usize::try_from(n).is_ok_and(|n| text.chars().count() <= n),
-                Scalar::Name => text.len() < 64,
-                Scalar::Bool => matches!(text, "t" | "f"),
-                Scalar::Other => false,
-            }
+    /// What `RAISE` shows of it (`None`: NULL), when it is known.
+    pub(crate) fn printed(&self, interp: &PgCatalog) -> Option<Option<String>> {
+        match self.val.as_known()? {
+            None => Some(None),
+            Some(v) => Some(Some(eval::printed(interp, self.ty?, v)?)),
         }
-        fn ok(scalar: Scalar, array: bool, value: &Val) -> bool {
-            match value {
-                Val::OneOf(values) => values
-                    .iter()
-                    .all(|v| v.as_deref().is_none_or(|t| !array && scalar_ok(scalar, t))),
-                Val::Text(_) => !array && scalar == Scalar::Text,
-                // A nested array is a dimension of the same array.
-                Val::Array(elements) => {
-                    array
-                        && elements
-                            .iter()
-                            .all(|e| ok(scalar, matches!(e, Val::Array(_)), e))
+    }
+
+    /// It as a variable of type `target` holds it once assigned
+    /// (exec_assign_value): converted, unknown where the analyzer can't.
+    pub(crate) fn assigned_to(&self, target: Type, interp: &PgCatalog) -> Result<Val, Failure> {
+        let (t, typmod) = target;
+        let strings = [oid::TEXT, oid::VARCHAR].contains(&t);
+        Ok(match (&self.val, self.ty) {
+            (Val::OneOf(values), ty) => {
+                let mut held = Vec::new();
+                for value in values {
+                    let source = match (ty, value) {
+                        (Some(ty), _) => ty,
+                        (None, None) => oid::TEXT,
+                        (None, Some(_)) => return Ok(Val::any()),
+                    };
+                    match eval::assigned(source, value.as_deref(), t, typmod, interp) {
+                        Outcome::Value(_, v) => held.push(Some(v)),
+                        Outcome::Null => held.push(None),
+                        Outcome::Error(e) if values.len() == 1 => return Err(e),
+                        Outcome::Error(_) | Outcome::Unknown => return Ok(Val::any()),
+                    }
                 }
+                Val::one_of(held.into_iter())
             }
-        }
-        if (self.scalar == Scalar::Text && !self.array) || ok(self.scalar, self.array, &value) {
-            value
-        } else {
-            Val::any()
-        }
+            (Val::Text(_), Some(ty)) if strings && typmod.is_none() && is_string(ty) => {
+                self.val.clone()
+            }
+            (Val::Array(_), _) if t == oid::TEXTARRAY && typmod.is_none() => self.val.clone(),
+            _ => Val::any(),
+        })
     }
 }
 
-/// What an expression can read: the block's variables and records' fields.
+/// What an expression can read: the block's variables and records' fields,
+/// and the catalog.
 pub(crate) trait Scope {
     /// The value of variable `name`; `None` when no variable has that name.
-    fn variable(&self, name: &str) -> Option<Val>;
-    /// The declared type of variable `name`, when it is a scalar variable
-    /// in scope.
-    fn variable_type(&self, _name: &str) -> Option<VarType> {
-        None
-    }
+    fn variable(&self, name: &str) -> Option<Typed>;
     /// The value of field `field` of record `record`; `None` when no
     /// record has that name.
-    fn field(&self, record: &str, field: &str) -> Option<Val>;
+    fn field(&self, record: &str, field: &str) -> Option<Typed>;
+    /// The catalog names are resolved in.
+    fn interp(&self) -> &PgCatalog;
     /// The catalog, when what it holds now is what the expression reads
     /// (a statement that certainly runs, not one that only may).
-    fn catalog(&self) -> Option<&PgCatalog> {
-        None
-    }
-}
-
-/// `quote_literal` (quote.c): `'...'` with quotes doubled, `E'...'` with
-/// backslashes doubled when there are any.
-fn quote_literal(s: &str) -> String {
-    let mut out = String::new();
-    if s.contains('\\') {
-        out.push('E');
-    }
-    out.push('\'');
-    for c in s.chars() {
-        if c == '\'' || c == '\\' {
-            out.push(c);
-        }
-        out.push(c);
-    }
-    out.push('\'');
-    out
+    fn catalog(&self) -> Option<&PgCatalog>;
 }
 
 /// Parse `expr` as a select-list expression.
@@ -317,23 +258,324 @@ fn parse_expression(expr: &str) -> Option<Node> {
     let Some(Node::SelectStmt(select)) = raw.stmt.as_ref() else {
         return None;
     };
-    if !select.from_clause.is_empty() || select.where_clause.is_some() {
-        return None;
-    }
-    let [target] = select.target_list.as_slice() else {
-        return None;
-    };
-    let Some(Node::ResTarget(rt)) = target.as_ref() else {
-        return None;
-    };
-    rt.val.clone()
+    scalar(select).cloned()
 }
 
-/// The value of PL/pgSQL expression `expr` (its SQL text).
-pub(crate) fn eval(scope: &dyn Scope, expr: &str) -> Val {
+/// The expression `SELECT expr` gives, reading nothing.
+fn scalar(select: &ast::SelectStmt) -> Option<&Node> {
+    if !plain(select) || !select.from_clause.is_empty() || !select.values_lists.is_empty() {
+        return None;
+    }
+    let [Some(Node::ResTarget(target))] = select.target_list.as_slice() else {
+        return None;
+    };
+    target.val.as_ref()
+}
+
+/// Whether a `SELECT` is only its output columns, and what they read.
+fn plain(s: &ast::SelectStmt) -> bool {
+    s.where_clause.is_none()
+        && s.group_clause.is_empty()
+        && s.having_clause.is_none()
+        && s.sort_clause.is_empty()
+        && s.limit_count.is_none()
+        && s.limit_offset.is_none()
+        && s.with_clause.is_none()
+        && s.distinct_clause.is_empty()
+        && s.larg.is_none()
+        && s.into_clause.is_none()
+        && s.locking_clause.is_empty()
+}
+
+/// The value of PL/pgSQL expression `expr` (its SQL text), or the error
+/// evaluating it raises.
+pub(crate) fn eval(scope: &dyn Scope, expr: &str) -> Result<Typed, Failure> {
     match parse_expression(expr) {
         Some(node) => eval_node(scope, &node),
-        None => Val::any(),
+        None => Ok(Typed::any()),
+    }
+}
+
+pub(crate) fn eval_node(scope: &dyn Scope, node: &Node) -> Result<Typed, Failure> {
+    Ok(match evaluated(scope, node)? {
+        Some(value) => value,
+        None => partly_known(scope, node),
+    })
+}
+
+/// What `node` gives, evaluated for each value what it reads may have: `None`
+/// when one isn't known.
+fn evaluated(scope: &dyn Scope, node: &Node) -> Result<Option<Typed>, Failure> {
+    let mut reads = Reads {
+        scope,
+        types: Vec::new(),
+        values: Vec::new(),
+    };
+    let Some(node) = reads.replaced(node) else {
+        return Ok(None);
+    };
+    // Every combination of what is read.
+    let mut rows: Vec<Vec<Option<Fact>>> = vec![Vec::new()];
+    for values in &reads.values {
+        if rows.len() * values.len() > MAX_ALTERNATIVES {
+            return Ok(None);
+        }
+        rows = rows
+            .iter()
+            .flat_map(|row| {
+                values.iter().map(move |v| {
+                    let mut row = row.clone();
+                    row.push(v.clone());
+                    row
+                })
+            })
+            .collect();
+    }
+    let outcomes = eval::plpgsql(&node, &reads.types, &rows, scope.interp());
+    let mut ty = None;
+    let mut values = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Value(t, v) => {
+                ty = Some(t);
+                values.push(Some(v));
+            }
+            Outcome::Null => values.push(None),
+            Outcome::Error(e) if rows.len() == 1 => return Err(e),
+            Outcome::Error(_) | Outcome::Unknown => return Ok(None),
+        }
+    }
+    Ok(Some(Typed {
+        val: Val::one_of(values.into_iter()),
+        ty,
+    }))
+}
+
+/// What an expression reads, each replaced by an [`eval::read`].
+struct Reads<'a> {
+    scope: &'a dyn Scope,
+    types: Vec<Type>,
+    /// The values each may have (`None`: one that isn't known).
+    values: Vec<Vec<Option<Fact>>>,
+}
+
+impl Reads<'_> {
+    /// `node` over what it reads. `None` when the type of something it reads
+    /// isn't known, or it holds a query.
+    fn replaced(&mut self, node: &Node) -> Option<Node> {
+        // An operand of an AND, an OR or a NOT that can't be told is a
+        // condition nobody knows.
+        if let Node::BoolExpr(b) = node {
+            let mut b = b.clone();
+            for arg in b.args.iter_mut().flatten() {
+                *arg = match self.replaced(arg) {
+                    Some(arg) => arg,
+                    None => self.read(oid::BOOL, vec![None]),
+                };
+            }
+            return Some(Node::BoolExpr(b));
+        }
+        let mut node = node.clone();
+        let mut known = true;
+        node.rewrite(&mut |n| !matches!(n, Node::SubLink(_)), &mut |n| {
+            if !known {
+                return;
+            }
+            let read = match n {
+                Node::ColumnRef(c) => {
+                    let names: Option<Vec<&str>> =
+                        c.fields.iter().map(|f| string_of(f.as_ref())).collect();
+                    match names.as_deref() {
+                        Some([name]) => self.scope.variable(name),
+                        Some([record, field]) => self.scope.field(record, field),
+                        _ => None,
+                    }
+                }
+                Node::ParamRef(_) => None,
+                Node::SubLink(link) => match self.sublink(link) {
+                    Some(replaced) => {
+                        *n = replaced;
+                        return;
+                    }
+                    None => None,
+                },
+                Node::FuncCall(call) => match self.call(call) {
+                    Some(value) => Some(value),
+                    None => return,
+                },
+                _ => return,
+            };
+            match read.and_then(|r| self.value(&r)) {
+                Some(read) => *n = read,
+                None => known = false,
+            }
+        });
+        known.then_some(node)
+    }
+
+    fn read(&mut self, t: PgTypeOid, values: Vec<Option<Fact>>) -> Node {
+        self.types.push((t, None));
+        self.values.push(values);
+        eval::read(self.types.len() - 1)
+    }
+
+    fn value(&mut self, value: &Typed) -> Option<Node> {
+        let fact = |v: &Option<String>| Some(v.clone().map_or(Fact::Null, Fact::Value));
+        Some(match (&value.val, value.ty) {
+            (Val::OneOf(values), Some(t)) => self.read(t, values.iter().map(fact).collect()),
+            (Val::OneOf(values), None) if values.iter().all(Option::is_none) => {
+                self.read(oid::TEXT, vec![Some(Fact::Null)])
+            }
+            (_, Some(t)) => self.read(t, vec![None]),
+            _ => return None,
+        })
+    }
+
+    /// `(SELECT expr)`, or an `EXISTS` over a view of the catalog.
+    fn sublink(&mut self, link: &ast::SubLink) -> Option<Node> {
+        let Some(Node::SelectStmt(select)) = link.subselect.as_ref() else {
+            return None;
+        };
+        match link.sub_link_type {
+            ast::SubLinkType::ExistsSublink => {
+                let exists = catalog_exists(self.scope, self.scope.catalog()?, select);
+                Some(self.read(oid::BOOL, vec![exists.map(|e| Fact::Value(bool_text(e)))]))
+            }
+            ast::SubLinkType::ExprSublink => self.replaced(scalar(select)?),
+            _ => None,
+        }
+    }
+
+    /// The value the catalog, or a routine the migrations created, gives a
+    /// call over what is already replaced. `None` for one [`eval`] evaluates.
+    fn call(&self, call: &ast::FuncCall) -> Option<Typed> {
+        if call.agg_star || call.agg_distinct || call.over.is_some() || call.func_variadic {
+            return None;
+        }
+        let scope = self.scope;
+        let name = function_name(&call.funcname);
+        let args = || -> Vec<Typed> {
+            call.args
+                .iter()
+                .map(|a| a.as_ref().map_or_else(Typed::any, |a| self.argument(a)))
+                .collect()
+        };
+        let bool = |answer: Option<bool>| {
+            Typed::of(
+                oid::BOOL,
+                answer.map_or_else(Val::any, |a| Val::known(Some(bool_text(a)))),
+            )
+        };
+        let text = |v: &Typed| v.val.as_known().cloned().flatten();
+        Some(match (name, call.args.len()) {
+            (Some("current_setting"), 1 | 2) => Typed::text(current_setting(scope, &args())),
+            (Some("current_schema"), 0) => Typed::of(
+                oid::NAME,
+                scope.catalog().map_or_else(Val::any, |interp| {
+                    Val::known(super::util::creation_schema(interp).ok())
+                }),
+            ),
+            (Some("to_regclass"), 1) => {
+                let arg = &args()[0];
+                Typed::of(
+                    REGCLASS,
+                    match (scope.catalog(), arg.val.as_known()) {
+                        (_, Some(None)) => Val::known(None),
+                        (Some(interp), Some(Some(name))) if !interp.roles.uncertain.catalog => {
+                            regclass(interp, name)
+                        }
+                        _ => Val::any(),
+                    },
+                )
+            }
+            // Answered from the catalog (pgmq.create's `IF NOT
+            // has_column_privilege('pg_monitor', …) THEN GRANT …`), which is
+            // authoritative while nothing it reads is recorded uncertain.
+            (
+                Some("has_table_privilege" | "has_sequence_privilege" | "has_column_privilege"),
+                3 | 4,
+            ) => {
+                let args: Option<Vec<String>> = args().iter().map(text).collect();
+                bool(args.and_then(|args| {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    privilege_answer(scope.catalog()?, name?, &args)
+                }))
+            }
+            // A PL/pgSQL function the migrations created, run on a copy.
+            _ => {
+                let interp = scope.catalog()?;
+                let proc = super::do_block::followable(interp, call)?;
+                super::do_block::function_value(interp, &proc, &args())
+            }
+        })
+    }
+
+    /// The value of `node`, whose reads are already replaced.
+    fn argument(&self, node: &Node) -> Typed {
+        struct Replaced<'a, 'b>(&'a Reads<'b>);
+        impl Scope for Replaced<'_, '_> {
+            fn variable(&self, name: &str) -> Option<Typed> {
+                let i = (0..self.0.types.len()).find(|i| {
+                    matches!(eval::read(*i), Node::ColumnRef(c)
+                        if c.fields.first().is_some_and(|f| string_of(f.as_ref()) == Some(name)))
+                })?;
+                let values: Option<Vec<Option<String>>> = self.0.values[i]
+                    .iter()
+                    .map(|v| match v {
+                        Some(Fact::Value(v)) => Some(Some(v.clone())),
+                        Some(Fact::Null) => Some(None),
+                        None => None,
+                    })
+                    .collect();
+                Some(Typed::of(
+                    self.0.types[i].0,
+                    values.map_or_else(Val::any, Val::OneOf),
+                ))
+            }
+            fn field(&self, _: &str, _: &str) -> Option<Typed> {
+                None
+            }
+            fn interp(&self) -> &PgCatalog {
+                self.0.scope.interp()
+            }
+            fn catalog(&self) -> Option<&PgCatalog> {
+                self.0.scope.catalog()
+            }
+        }
+        eval_node(&Replaced(self), node).unwrap_or_else(|_| Typed::any())
+    }
+}
+
+/// `pg_type.oid` of `regclass`.
+const REGCLASS: PgTypeOid = PgTypeOid::from_raw(2205);
+
+fn bool_text(value: bool) -> String {
+    if value { "t" } else { "f" }.to_owned()
+}
+
+/// `current_setting` of the search path, or of a custom setting.
+fn current_setting(scope: &dyn Scope, args: &[Typed]) -> Val {
+    let (Some(interp), [name, missing_ok @ ..]) = (scope.catalog(), args) else {
+        return Val::any();
+    };
+    let Some(Some(name)) = name.val.as_known() else {
+        return Val::any();
+    };
+    if name == "search_path" {
+        return Val::known(Some(interp.search_path_guc.effective_setting()));
+    }
+    let uncertain = &interp.roles.uncertain;
+    if !super::session::CustomSettings::is_custom(name) || uncertain.settings || uncertain.catalog {
+        return Val::any();
+    }
+    match interp.custom_settings.get(name) {
+        Some(value) => Val::known(Some(value.to_owned())),
+        // One the session never set is NULL with `missing_ok` (an error
+        // without, which isn't followed).
+        None => match missing_ok.first().map(|m| m.val.as_known()) {
+            Some(Some(Some(m))) if m == "t" => Val::known(None),
+            _ => Val::any(),
+        },
     }
 }
 
@@ -356,463 +598,297 @@ fn function_name(names: &[Option<Node>]) -> Option<&str> {
     }
 }
 
-/// The text types whose values the analyzer follows through a cast.
-fn is_text_type(type_name: &ast::TypeName) -> bool {
-    let names: Vec<&str> = type_name
-        .names
-        .iter()
-        .filter_map(|n| string_of(n.as_ref()))
-        .collect();
-    let last = names.last().copied().unwrap_or_default();
-    type_name.array_bounds.is_empty()
-        && matches!(
-            last,
-            "text" | "varchar" | "name" | "bpchar" | "char" | "character varying"
-        )
-        && type_name.typmods.is_empty()
-}
+// ─── Strings with unknown parts ─────────────────────────────────────────────
 
-/// An array type over a text type (`text[]`, `varchar[][]`): a known
-/// array cast to it keeps its elements (their output text is the text
-/// type's).
-fn is_text_array_type(type_name: &ast::TypeName) -> bool {
-    let names: Vec<&str> = type_name
-        .names
-        .iter()
-        .filter_map(|n| string_of(n.as_ref()))
-        .collect();
-    let last = names.last().copied().unwrap_or_default();
-    let elem = last.strip_prefix('_').unwrap_or(last);
-    (!type_name.array_bounds.is_empty() || elem != last)
-        && matches!(
-            elem,
-            "text" | "varchar" | "name" | "bpchar" | "char" | "character varying"
-        )
-        && type_name.typmods.is_empty()
-}
-
-/// The shape of a known array (its dimension lengths), when rectangular,
-/// as PG requires; `[]` for a scalar, `None` for a ragged nest.
-fn array_dims(value: &Val) -> Option<Vec<usize>> {
-    let Val::Array(elems) = value else {
-        return Some(Vec::new());
-    };
-    if elems.is_empty() {
-        return Some(vec![0]);
-    }
-    let first = array_dims(&elems[0])?;
-    if !elems.iter().all(|e| array_dims(e).as_ref() == Some(&first)) {
-        return None;
-    }
-    let mut dims = vec![elems.len()];
-    dims.extend(first);
-    Some(dims)
-}
-
-/// `ARRAY[...]` of known values (`eval_node` on each element, nested
-/// arrays included): a ragged constructor — one PG rejects at runtime —
-/// is not followed.
-fn array_value(scope: &dyn Scope, array: &ast::AArrayExpr) -> Val {
-    let mut elems = Vec::with_capacity(array.elements.len());
-    for e in &array.elements {
-        let Some(e) = e.as_ref() else {
-            return Val::any();
-        };
-        elems.push(eval_node(scope, e));
-    }
-    let nested = elems.iter().any(|v| matches!(v, Val::Array(_)));
-    if nested
-        && (elems.iter().any(|v| !matches!(v, Val::Array(_)))
-            || elems
-                .windows(2)
-                .any(|w| array_dims(&w[0]) != array_dims(&w[1])))
-    {
-        return Val::any();
-    }
-    Val::Array(elems)
-}
-
-/// `left || right`: PG's `||` — text concatenation, or, when either side
-/// is a known array, array concatenation (`array_cat`, `array_append`,
-/// `array_prepend`). A NULL beside an array is a NULL array, the identity
-/// (`v := v || ARRAY[...]` on a variable that starts out NULL); a NULL
-/// beside text makes the text NULL.
-fn concat_values(left: Val, right: Val) -> Val {
-    if matches!(left, Val::Array(_)) || matches!(right, Val::Array(_)) {
-        return array_concat(left, right);
-    }
-    if left.as_known() == Some(&None) || right.as_known() == Some(&None) {
-        return Val::known(None);
-    }
-    let mut pieces = left.pieces();
-    pieces.extend(right.pieces());
-    Val::from_pieces(pieces)
-}
-
-fn array_concat(left: Val, right: Val) -> Val {
-    match (left, right) {
-        (Val::Array(mut a), Val::Array(b)) => {
-            // `array_cat`: the same number of dimensions, the trailing
-            // ones equal, appends along the first.
-            let (dims_a, dims_b) = (
-                array_dims(&Val::Array(a.clone())),
-                array_dims(&Val::Array(b.clone())),
-            );
-            match (dims_a, dims_b) {
-                (Some(da), Some(db)) if da.len() == db.len() && da[1..] == db[1..] => {
-                    a.extend(b);
-                    Val::Array(a)
-                }
-                _ => Val::any(),
-            }
-        }
-        (Val::Array(a), scalar) => {
-            if scalar.as_known() == Some(&None) {
-                Val::Array(a)
-            } else if array_dims(&Val::Array(a.clone())) == Some(vec![a.len()]) {
-                let mut a = a;
-                a.push(scalar);
-                Val::Array(a)
-            } else {
-                Val::any()
-            }
-        }
-        (scalar, Val::Array(mut b)) => {
-            if scalar.as_known() == Some(&None) {
-                Val::Array(b)
-            } else if array_dims(&Val::Array(b.clone())) == Some(vec![b.len()]) {
-                b.insert(0, scalar);
-                Val::Array(b)
-            } else {
-                Val::any()
-            }
-        }
-        _ => Val::any(),
-    }
-}
-
-/// The subscripting of a known array (`arr[i]`, `arr[l:u]`,
-/// `arr[:][1:1]`), as PG's `array_get_element` / `array_get_slice`
-/// compute it with lower bounds 1: a plain subscripting that doesn't
-/// name one element of every dimension, or names one outside, is a NULL
-/// element; slices clamp to the array, an empty slice is `{}`. A slice
-/// mixed with a plain subscript is not followed.
-fn subscript_value(scope: &dyn Scope, ind: &ast::AIndirection) -> Val {
-    fn flatten(ind: &ast::AIndirection) -> Option<(&Node, Vec<&ast::AIndices>)> {
-        let arg = ind.arg.as_ref()?;
-        let (base, mut items) = match arg {
-            Node::AIndirection(inner) => flatten(inner)?,
-            other => (other, Vec::new()),
-        };
-        for item in &ind.indirection {
-            let Some(Node::AIndices(ai)) = item.as_ref() else {
-                return None;
-            };
-            items.push(ai);
-        }
-        Some((base, items))
-    }
-    fn slice_ranges(value: &Val, ranges: &[(i64, i64)]) -> Option<Val> {
-        if ranges.is_empty() {
-            return Some(value.clone());
-        }
-        let Val::Array(elems) = value else {
-            return None;
-        };
-        let (lo, hi) = ranges[0];
-        let mut out = Vec::new();
-        for i in lo..=hi {
-            out.push(slice_ranges(elems.get((i - 1) as usize)?, &ranges[1..])?);
-        }
-        Some(Val::Array(out))
-    }
-    let Some((base_node, items)) = flatten(ind) else {
-        return Val::any();
-    };
-    // One bound: `None` (outer) not followed, `None` (inner) omitted or
-    // NULL — PG reads both as the array's own bound in a slice.
-    let bound = |n: &Option<Node>| -> Option<Option<i64>> {
-        match n {
-            None => Some(None),
-            Some(node) => match eval_node(scope, node).as_known() {
-                Some(None) => Some(None),
-                Some(Some(text)) => text.trim().parse::<i64>().ok().map(Some),
-                None => None,
-            },
-        }
-    };
-    let subs = items
-        .iter()
-        .map(|item| Some((item.is_slice, bound(&item.lidx)?, bound(&item.uidx)?)))
-        .collect::<Option<Vec<_>>>();
-    let Some(subs) = subs else {
-        return Val::any();
-    };
-    let base = eval_node(scope, base_node);
-    if base.as_known() == Some(&None) {
-        return Val::known(None);
-    }
-    if !matches!(base, Val::Array(_)) {
-        return Val::any();
-    }
-    let Some(dims) = array_dims(&base) else {
-        return Val::any();
-    };
-    if subs.iter().any(|(slice, ..)| *slice) {
-        if subs.iter().any(|(slice, ..)| !*slice) || subs.len() > dims.len() {
-            return Val::any();
-        }
-        let mut ranges: Vec<(i64, i64)> = Vec::new();
-        for (d, &len) in dims.iter().enumerate() {
-            let ub = len as i64;
-            let (lo, hi) = match subs.get(d) {
-                None => (1, ub),
-                Some((_, lo, hi)) => (lo.unwrap_or(1), hi.unwrap_or(ub)),
-            };
-            let (lo, hi) = (lo.max(1), hi.min(ub));
-            if lo > hi {
-                return Val::Array(Vec::new());
-            }
-            ranges.push((lo, hi));
-        }
-        return slice_ranges(&base, &ranges).unwrap_or_else(Val::any);
-    }
-    if subs.len() != dims.len() {
-        return Val::known(None);
-    }
-    let mut cur = base;
-    // A plain subscript's index is `uidx` (`lidx` is its slice lower bound).
-    for (_, _, hi) in subs {
-        let Some(index) = hi else {
-            return Val::known(None);
-        };
-        let Val::Array(elems) = &cur else {
-            return Val::any();
-        };
-        let Some(picked) = index
-            .checked_sub(1)
-            .and_then(|p| usize::try_from(p).ok())
-            .and_then(|p| elems.get(p))
-        else {
-            return Val::known(None);
-        };
-        cur = picked.clone();
-    }
-    cur
-}
-
-pub(crate) fn eval_node(scope: &dyn Scope, node: &Node) -> Val {
+/// A string `node` gives some part of which isn't known: what is known of it.
+fn partly_known(scope: &dyn Scope, node: &Node) -> Typed {
+    let string = |val: Val| Typed::text(val);
     match node {
-        Node::AConst(c) => {
-            if c.isnull {
-                return Val::known(None);
-            }
-            Val::known(Some(match c.val.as_ref() {
-                Some(ast::AConstValue::Integer(i)) => i.ival.to_string(),
-                Some(ast::AConstValue::Float(f)) => f.fval.clone(),
-                Some(ast::AConstValue::String(s)) => s.sval.clone(),
-                Some(ast::AConstValue::Boolean(b)) => if b.boolval { "t" } else { "f" }.to_owned(),
-                Some(ast::AConstValue::BitString(b)) => b.bsval.clone(),
-                None => return Val::any(),
-            }))
-        }
         Node::ColumnRef(c) => {
             let names: Vec<Option<&str>> = c.fields.iter().map(|f| string_of(f.as_ref())).collect();
             match names.as_slice() {
-                [Some(name)] => scope.variable(name).unwrap_or_else(Val::any),
-                [Some(record), Some(field)] => scope.field(record, field).unwrap_or_else(Val::any),
-                _ => Val::any(),
+                [Some(name)] => scope.variable(name),
+                [Some(record), Some(field)] => scope.field(record, field),
+                _ => None,
             }
+            .unwrap_or_else(Typed::any)
         }
-        Node::TypeCast(cast) => {
-            let Some(arg) = cast.arg.as_ref() else {
-                return Val::any();
-            };
-            match cast.type_name.as_deref() {
-                Some(t) if is_text_type(t) => eval_node(scope, arg),
-                Some(t) if is_text_array_type(t) => {
-                    let value = eval_node(scope, arg);
-                    if matches!(value, Val::Array(_)) {
-                        value
-                    } else {
-                        Val::any()
+        Node::TypeCast(cast) => match (cast.arg.as_ref(), cast.type_name.as_deref()) {
+            (Some(arg), Some(t)) => {
+                let t = super::util::resolve_type_name(t, scope.interp())
+                    .filter(|_| t.typmods.is_empty());
+                match t {
+                    Some(t) if [oid::TEXT, oid::VARCHAR].contains(&t) => {
+                        Typed::of(t, text_of(scope, arg))
                     }
+                    Some(oid::TEXTARRAY) => match partly_known(scope, arg) {
+                        array @ Typed {
+                            val: Val::Array(_), ..
+                        } => array,
+                        _ => Typed::of(oid::TEXTARRAY, Val::any()),
+                    },
+                    Some(t) => Typed::of(t, Val::any()),
+                    None => Typed::any(),
                 }
-                // A typed NULL (`NULL::text[]`) is NULL, of that type.
-                _ if matches!(arg, Node::AConst(c) if c.isnull) => Val::known(None),
-                _ => Val::any(),
+            }
+            _ => Typed::any(),
+        },
+        Node::AArrayExpr(array) => {
+            let elements: Option<Vec<Val>> = array
+                .elements
+                .iter()
+                .map(|e| {
+                    let e = eval_node(scope, e.as_ref()?).ok()?;
+                    let null = e.val == Val::known(None);
+                    (null || e.ty.is_none_or(is_string)).then_some(e.val)
+                })
+                .collect();
+            match elements {
+                Some(elements) => Typed::of(oid::TEXTARRAY, Val::Array(elements)),
+                None => Typed::any(),
             }
         }
-        Node::AArrayExpr(array) => array_value(scope, array),
-        Node::AIndirection(ind) => subscript_value(scope, ind),
         Node::AExpr(e)
-            if e.kind == ast::AExprKind::AexprOp
-                && function_name(&e.name) == Some("||")
-                && e.lexpr.is_some() =>
+            if e.kind == ast::AExprKind::AexprOp && function_name(&e.name) == Some("||") =>
         {
-            let left = e
-                .lexpr
-                .as_ref()
-                .map_or_else(Val::any, |l| eval_node(scope, l));
-            let right = e
-                .rexpr
-                .as_ref()
-                .map_or_else(Val::any, |r| eval_node(scope, r));
-            concat_values(left, right)
+            let (Some(left), Some(right)) = (e.lexpr.as_ref(), e.rexpr.as_ref()) else {
+                return Typed::any();
+            };
+            if let Some(joined) = joined_arrays(scope, left, right) {
+                return Typed::of(oid::TEXTARRAY, Val::Array(joined));
+            }
+            let (left, right) = (text_of(scope, left), text_of(scope, right));
+            if [&left, &right].iter().any(|v| v.as_known() == Some(&None)) {
+                return string(Val::known(None));
+            }
+            let mut pieces = left.pieces();
+            pieces.extend(right.pieces());
+            string(Val::from_pieces(pieces))
         }
         Node::CaseExpr(case) => {
             // One of the results, whichever branch is taken.
-            let mut result: Option<Val> = None;
-            let mut add = |v: Val| {
-                result = Some(match result.take() {
-                    Some(r) => r.join(&v),
-                    None => v,
-                });
-            };
+            let mut results: Vec<Option<&Node>> = Vec::new();
             for when in &case.args {
                 let Some(Node::CaseWhen(w)) = when.as_ref() else {
-                    return Val::any();
+                    return Typed::any();
                 };
-                add(w
-                    .result
-                    .as_ref()
-                    .map_or_else(Val::any, |r| eval_node(scope, r)));
+                results.push(w.result.as_ref());
             }
-            add(case
-                .defresult
-                .as_ref()
-                .map_or_else(|| Val::known(None), |d| eval_node(scope, d)));
-            result.unwrap_or_else(Val::any)
+            results.push(case.defresult.as_ref());
+            results
+                .into_iter()
+                .map(|r| match r {
+                    Some(r) => eval_node(scope, r).unwrap_or_else(|_| Typed::any()),
+                    None => Typed::null(),
+                })
+                .reduce(|a, b| a.join(&b))
+                .unwrap_or_else(Typed::any)
         }
-        Node::FuncCall(call) => eval_call(scope, call),
-        _ => Val::any(),
+        Node::FuncCall(call) => partly_known_call(scope, call),
+        _ => Typed::any(),
     }
 }
 
-fn eval_call(scope: &dyn Scope, call: &ast::FuncCall) -> Val {
-    if call.agg_star || call.agg_distinct || call.over.is_some() || call.func_variadic {
-        return Val::any();
-    }
-    let args: Vec<Val> = call
-        .args
-        .iter()
-        .map(|a| a.as_ref().map_or_else(Val::any, |a| eval_node(scope, a)))
-        .collect();
-    match (function_name(&call.funcname), args.as_slice()) {
-        (Some("pg_get_functiondef"), [_]) => Val::Text(vec![Piece::Hole(Hole::FunctionDef)]),
-        (Some("current_setting"), [name])
-            if name.as_known() == Some(&Some("search_path".into())) =>
-        {
-            match scope.catalog() {
-                Some(interp) => Val::known(Some(interp.search_path_guc.effective_setting())),
-                None => Val::any(),
-            }
+/// `node` converted to `text`, as far as it is known.
+fn text_of(scope: &dyn Scope, node: &Node) -> Val {
+    let cast = Node::TypeCast(
+        ast::TypeCast {
+            arg: Some(node.clone()),
+            type_name: Some(
+                ast::TypeName {
+                    type_oid: oid::TEXT.get(),
+                    typemod: -1,
+                    location: -1,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            location: -1,
         }
-        // A custom setting the session never set is NULL with `missing_ok`
-        // (an error without, which isn't followed).
-        (Some("current_setting"), [name, rest @ ..])
-            if rest.len() <= 1
-                && matches!(name.as_known(), Some(Some(n))
-                    if super::session::CustomSettings::is_custom(n)) =>
-        {
-            let (Some(interp), Some(Some(name))) = (scope.catalog(), name.as_known()) else {
-                return Val::any();
-            };
-            let uncertain = &interp.roles.uncertain;
-            if uncertain.settings || uncertain.catalog {
-                return Val::any();
-            }
-            match interp.custom_settings.get(name) {
-                Some(value) => Val::known(Some(value.to_owned())),
-                None => match rest.first().map(Val::as_known) {
-                    Some(Some(Some(missing_ok))) if missing_ok == "t" || missing_ok == "true" => {
-                        Val::known(None)
-                    }
-                    _ => Val::any(),
-                },
-            }
-        }
-        (Some("current_schema"), []) => match scope.catalog() {
-            Some(interp) => Val::known(super::util::creation_schema(interp).ok()),
-            None => Val::any(),
-        },
-        (Some("quote_ident"), [arg]) => arg.quoted(|v| v.map(typedpg_core::quote_identifier)),
-        (Some("quote_literal"), [arg]) => arg.quoted(|v| v.map(quote_literal)),
-        (Some("quote_nullable"), [arg]) => {
-            arg.quoted(|v| Some(v.map_or_else(|| "NULL".to_owned(), quote_literal)))
-        }
-        (Some("replace"), [text, from, to]) => {
-            match (text.as_known(), from.as_known(), to.as_known()) {
-                (Some(t), Some(f), Some(r)) => match (t, f, r) {
-                    (Some(t), Some(f), Some(r)) if !f.is_empty() => {
-                        Val::known(Some(t.replace(f.as_str(), r)))
-                    }
-                    (Some(t), Some(f), Some(_)) if f.is_empty() => Val::known(Some(t.clone())),
-                    _ => Val::known(None),
-                },
-                // Replacing text in a routine's definition still defines
-                // that routine.
-                _ if *text == Val::Text(vec![Piece::Hole(Hole::FunctionDef)]) => text.clone(),
+        .into(),
+    );
+    match evaluated(scope, &cast) {
+        Ok(Some(text)) => text.val,
+        Err(_) => Val::any(),
+        Ok(None) => {
+            let value = partly_known(scope, node);
+            match value.val {
+                Val::Text(_) => value.val,
+                Val::OneOf(_) if value.ty.is_some_and(is_string) => value.val,
                 _ => Val::any(),
             }
         }
-        (Some("format"), [format, rest @ ..]) => match format.as_known() {
-            Some(Some(format)) => eval_format(format, rest),
-            Some(None) => Val::known(None),
-            None => Val::any(),
-        },
-        // Case mapping is the collation's: followed for ASCII only, any
-        // other text's is unknown.
-        (Some("lower"), [arg]) => {
-            let ascii = match arg {
-                Val::OneOf(values) => values.iter().flatten().all(|t| t.is_ascii()),
-                Val::Text(pieces) => pieces.iter().all(|p| match p {
-                    Piece::Lit(t) => t.is_ascii(),
-                    Piece::Hole(Hole::OneOf(texts)) => texts.iter().all(|t| t.is_ascii()),
-                    Piece::Hole(_) => true,
-                }),
-                Val::Array(_) => true,
-            };
-            if ascii {
-                arg.map_text(|v| v.map(str::to_ascii_lowercase))
-            } else {
-                Val::any()
-            }
-        }
-        (Some("length" | "char_length" | "character_length"), [arg]) => match arg.as_known() {
-            Some(Some(text)) => Val::known(Some(text.chars().count().to_string())),
-            Some(None) => Val::known(None),
-            None => Val::any(),
-        },
-        (Some("to_regclass"), [arg]) => match (scope.catalog(), arg.as_known()) {
-            (Some(interp), Some(Some(text))) if !interp.roles.uncertain.catalog => {
-                regclass(interp, text)
-            }
-            (_, Some(None)) => Val::known(None),
-            _ => Val::any(),
-        },
-        // `has_table_privilege` / `has_sequence_privilege` /
-        // `has_column_privilege` over constants, answered from the
-        // catalog (pgmq.create's `IF NOT has_column_privilege('pg_monitor',
-        // …) THEN GRANT …`): the catalog is authoritative while nothing
-        // it reads is recorded uncertain.
-        (Some("has_table_privilege"), [role, object, privilege]) => {
-            privilege_answer(scope, Some(role), object, None, privilege, false)
-        }
-        (Some("has_sequence_privilege"), [role, object, privilege]) => {
-            privilege_answer(scope, Some(role), object, None, privilege, true)
-        }
-        (Some("has_column_privilege"), [role, object, column, privilege]) => {
-            privilege_answer(scope, Some(role), object, Some(column), privilege, false)
-        }
-        // A PL/pgSQL function the migrations created, run on a copy.
-        _ if function_name(&call.funcname).is_none() || scope.catalog().is_some() => scope
-            .catalog()
-            .and_then(|interp| super::do_block::function_value(interp, call, &args))
-            .unwrap_or_else(Val::any),
-        _ => Val::any(),
     }
 }
+
+/// `left || right` when either is an array of strings, some of which have
+/// unknown parts.
+fn joined_arrays(scope: &dyn Scope, left: &Node, right: &Node) -> Option<Vec<Val>> {
+    let side = |node: &Node| {
+        let value = eval_node(scope, node).ok()?;
+        Some(match (value.val, value.ty) {
+            (Val::Array(elements), _) => (true, elements),
+            // (Whatever it holds, however many, is as unknown.)
+            (Val::Text(_), Some(oid::TEXTARRAY)) => (true, vec![Val::any()]),
+            (Val::OneOf(values), Some(oid::TEXTARRAY)) => {
+                let [value] = values.as_slice() else {
+                    return None;
+                };
+                let elements = match value {
+                    None => Vec::new(),
+                    Some(value) => {
+                        let array = Array::read(scope.interp(), oid::TEXT, value)?;
+                        if array.dimensions.len() > 1 {
+                            return None;
+                        }
+                        array.items.into_iter().map(Val::known).collect()
+                    }
+                };
+                (true, elements)
+            }
+            (val, t) if t.is_none_or(is_string) => (false, vec![val]),
+            _ => return None,
+        })
+    };
+    let ((l, mut elements), (r, more)) = (side(left)?, side(right)?);
+    // (`array || NULL` joins a NULL array.)
+    let null = |array: bool, e: &[Val]| !array && e == [Val::known(None)];
+    if !(l || r) || null(l, &elements) || null(r, &more) {
+        return None;
+    }
+    elements.extend(more);
+    Some(elements)
+}
+
+fn partly_known_call(scope: &dyn Scope, call: &ast::FuncCall) -> Typed {
+    if call.agg_star || call.agg_distinct || call.over.is_some() || call.func_variadic {
+        return Typed::any();
+    }
+    let args: Vec<&Node> = call.args.iter().flatten().collect();
+    let quoted = || Val::Text(vec![Piece::Hole(Hole::Quoted)]);
+    match (function_name(&call.funcname), args.as_slice()) {
+        (Some("pg_get_functiondef"), [_]) => {
+            Typed::text(Val::Text(vec![Piece::Hole(Hole::FunctionDef)]))
+        }
+        // Whatever it holds, quoting makes it one name or one value.
+        (Some("quote_ident" | "quote_literal" | "quote_nullable"), [_]) => Typed::text(quoted()),
+        // Replacing text in a routine's definition still defines that
+        // routine.
+        (Some("replace"), [text, _, _]) => {
+            let text = partly_known(scope, text);
+            if text.val == Val::Text(vec![Piece::Hole(Hole::FunctionDef)]) {
+                text
+            } else {
+                Typed::text(Val::any())
+            }
+        }
+        (Some("format"), [format, rest @ ..]) => {
+            let format = eval_node(scope, format).ok();
+            match format.as_ref().and_then(|f| f.val.as_known()) {
+                Some(Some(format)) => Typed::text(formatted(scope, format, rest)),
+                _ => Typed::text(Val::any()),
+            }
+        }
+        // What its body's RETURN gives.
+        _ => {
+            let reads = Reads {
+                scope,
+                types: Vec::new(),
+                values: Vec::new(),
+            };
+            scope
+                .catalog()
+                .and_then(|interp| {
+                    let proc = super::do_block::followable(interp, call)?;
+                    let args: Vec<Typed> = args
+                        .iter()
+                        .map(|a| eval_node(scope, a).unwrap_or_else(|_| Typed::any()))
+                        .collect();
+                    Some(super::do_block::function_value(interp, &proc, &args))
+                })
+                .or_else(|| reads.call(call))
+                .unwrap_or_else(Typed::any)
+        }
+    }
+}
+
+/// `format(format, args...)` where not every argument is known: each
+/// conversion (`%s`, `%2$I`, `%-10L`) on its own, by [`eval`] when its
+/// argument is.
+fn formatted(scope: &dyn Scope, format: &str, args: &[&Node]) -> Val {
+    let mut pieces = Vec::new();
+    let mut next = 0;
+    let mut chars = format.chars().peekable();
+    let mut literal = String::new();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            literal.push(c);
+            continue;
+        }
+        if chars.next_if_eq(&'%').is_some() {
+            literal.push('%');
+            continue;
+        }
+        let mut conversion = String::from("%");
+        let mut digits = String::new();
+        while let Some(d) = chars.next_if(char::is_ascii_digit) {
+            digits.push(d);
+        }
+        // `n$`: the argument at position n; the next one follows it.
+        if chars.next_if_eq(&'$').is_some() {
+            match digits.parse::<usize>() {
+                Ok(n) if n >= 1 => next = n - 1,
+                _ => return Val::any(),
+            }
+        } else {
+            conversion.push_str(&digits);
+        }
+        while let Some(c) = chars.next_if(|c| c.is_ascii_digit() || *c == '-') {
+            conversion.push(c);
+        }
+        let (Some(kind @ ('s' | 'I' | 'L')), Some(arg)) = (chars.next(), args.get(next)) else {
+            return Val::any();
+        };
+        let plain = conversion == "%";
+        conversion.push(kind);
+        next += 1;
+        pieces.push(Piece::Lit(std::mem::take(&mut literal)));
+        let one = Node::FuncCall(
+            ast::FuncCall {
+                funcname: ["pg_catalog", "format"]
+                    .map(|name| Some(string_node(name)))
+                    .to_vec(),
+                args: vec![
+                    Some(eval::literal(oid::TEXT, Some(&conversion))),
+                    Some((*arg).clone()),
+                ],
+                location: -1,
+                ..Default::default()
+            }
+            .into(),
+        );
+        match (evaluated(scope, &one), kind) {
+            (Ok(Some(text)), _) => pieces.extend(text.val.pieces()),
+            (Ok(None), 's') if plain => pieces.extend(text_of(scope, arg).pieces()),
+            (Ok(None), 'I' | 'L') if plain => pieces.push(Piece::Hole(Hole::Quoted)),
+            // (A NULL `%I` fails.)
+            _ => return Val::any(),
+        }
+    }
+    pieces.push(Piece::Lit(literal));
+    Val::from_pieces(pieces)
+}
+
+fn string_node(text: &str) -> Node {
+    Node::String(
+        ast::String {
+            sval: text.to_owned(),
+        }
+        .into(),
+    )
+}
+
+// ─── What the catalog answers ───────────────────────────────────────────────
 
 /// `to_regclass(text)` of a constant: the relation's name, or NULL when it
 /// doesn't exist (a malformed name is an error, not followed).
@@ -843,26 +919,15 @@ fn regclass(interp: &PgCatalog, text: &str) -> Val {
     }
 }
 
-/// `has_*_privilege(role, object[, column], privilege)` over constants,
-/// answered from the catalog: `Val::any` when the catalog is absent, the
-/// role or object isn't known, the privilege name isn't one (PG would
-/// error), or a recorded change may have altered what the answer reads.
-fn privilege_answer(
-    scope: &dyn Scope,
-    role: Option<&Val>,
-    object: &Val,
-    column: Option<&Val>,
-    privilege: &Val,
-    sequence: bool,
-) -> Val {
-    let text = |v: &Val| -> Option<String> { v.as_known().cloned().flatten() };
-    let (Some(interp), Some(role), Some(object), Some(privilege_name)) = (
-        scope.catalog(),
-        role.and_then(text),
-        text(object),
-        text(privilege),
-    ) else {
-        return Val::any();
+/// `function(role, object[, column], privilege)` over constants, answered from
+/// the catalog: `None` when the role or object isn't known, the privilege
+/// name isn't one (PG would error), or a recorded change may have altered what
+/// the answer reads.
+fn privilege_answer(interp: &PgCatalog, function: &str, args: &[&str]) -> Option<bool> {
+    let (role, object, column, privilege) = match (function, args) {
+        ("has_column_privilege", [r, o, c, p]) => (r, o, Some(c), p),
+        ("has_table_privilege" | "has_sequence_privilege", [r, o, p]) => (r, o, None, p),
+        _ => return None,
     };
     let uncertain = &interp.roles.uncertain;
     if uncertain.catalog
@@ -871,14 +936,12 @@ fn privilege_answer(
         || uncertain.roles
         || uncertain.owners
         || uncertain.default_acls
-        || interp.roles.id(&role).is_none()
+        || interp.roles.id(role).is_none()
     {
-        return Val::any();
+        return None;
     }
-    let Some(relid) = relation_oid(interp, &object) else {
-        return Val::any();
-    };
-    let privilege = match privilege_name.to_ascii_lowercase().as_str() {
+    let relid = relation_oid(interp, object)?;
+    let privilege = match privilege.to_ascii_lowercase().as_str() {
         "select" => crate::ddl::acl::Privilege::Select,
         "insert" => crate::ddl::acl::Privilege::Insert,
         "update" => crate::ddl::acl::Privilege::Update,
@@ -890,27 +953,19 @@ fn privilege_answer(
         "usage" => crate::ddl::acl::Privilege::Usage,
         "create" => crate::ddl::acl::Privilege::Create,
         "maintain" => crate::ddl::acl::Privilege::Maintain,
-        _ => return Val::any(),
+        _ => return None,
     };
-    let answer = match column {
+    Some(match column {
         Some(column) => {
-            let Some(column) = text(column) else {
-                return Val::any();
-            };
-            let Some(attnum) = interp
-                .attributes_of(relid)
-                .iter()
-                .find(|a| a.attname == column)
-                .map(|a| a.attnum)
-            else {
-                return Val::any();
-            };
-            interp.has_column_privilege(&role, relid, attnum, privilege)
+            let attributes = interp.attributes_of(relid);
+            let attnum = attributes.iter().find(|a| a.attname == **column)?.attnum;
+            interp.has_column_privilege(role, relid, attnum, privilege)
         }
-        None if sequence => interp.has_sequence_privilege(&role, relid, privilege),
-        None => interp.has_table_privilege(&role, relid, privilege),
-    };
-    Val::known(Some(if answer { "t" } else { "f" }.to_owned()))
+        None if function == "has_sequence_privilege" => {
+            interp.has_sequence_privilege(role, relid, privilege)
+        }
+        None => interp.has_table_privilege(role, relid, privilege),
+    })
 }
 
 /// The relation `text` names (a qualified name, or an OID as text), when
@@ -929,112 +984,36 @@ fn relation_oid(interp: &PgCatalog, text: &str) -> Option<crate::oid::PgClassOid
     class.map(|c| c.oid)
 }
 
-/// `format(format, args...)` (varlena.c `text_format`): `%s`, `%I`, `%L`
-/// and `%%`, with an argument position (`%2$I`). Widths and flags are not
-/// followed.
-fn eval_format(format: &str, args: &[Val]) -> Val {
-    let mut pieces = Vec::new();
-    let mut next = 0;
-    let mut chars = format.chars().peekable();
-    let mut literal = String::new();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            literal.push(c);
-            continue;
-        }
-        if chars.next_if_eq(&'%').is_some() {
-            literal.push('%');
-            continue;
-        }
-        // `n$`: the argument at position n; the next one follows it.
-        let mut digits = String::new();
-        while let Some(d) = chars.next_if(char::is_ascii_digit) {
-            digits.push(d);
-        }
-        if !digits.is_empty() {
-            if chars.next_if_eq(&'$').is_none() {
-                return Val::any();
-            }
-            match digits.parse::<usize>() {
-                Ok(n) if n >= 1 => next = n - 1,
-                _ => return Val::any(),
-            }
-        }
-        let Some(spec) = chars.next() else {
-            return Val::any();
-        };
-        let Some(arg) = args.get(next) else {
-            return Val::any();
-        };
-        next += 1;
-        pieces.push(Piece::Lit(std::mem::take(&mut literal)));
-        let value = match spec {
-            's' => arg.clone(),
-            // A NULL `%I` fails; one that runs had a value.
-            'I' => arg.quoted(|v| v.map(typedpg_core::quote_identifier)),
-            'L' => arg.quoted(|v| Some(v.map_or_else(|| "NULL".to_owned(), quote_literal))),
-            _ => return Val::any(),
-        };
-        pieces.extend(value.pieces());
-    }
-    pieces.push(Piece::Lit(literal));
-    Val::from_pieces(pieces)
-}
+// ─── Rows ───────────────────────────────────────────────────────────────────
 
-/// The elements of a known array expression (`ARRAY['a', 'b']`, a
-/// variable holding one, a slice of one), flattened: what a `FOREACH`
-/// without `SLICE` assigns each iteration.
-pub(crate) fn array_elements(scope: &dyn Scope, expr: &str) -> Option<Vec<Val>> {
-    fn flatten(value: Val, out: &mut Vec<Val>) {
-        match value {
-            Val::Array(elems) => {
-                for e in elems {
-                    flatten(e, out);
-                }
-            }
-            other => out.push(other),
-        }
+/// What `FOREACH` assigns each iteration over a known array: its elements in
+/// order, or its arrays of `slice` dimensions.
+pub(crate) fn array_elements(scope: &dyn Scope, expr: &str, slice: i32) -> Option<Vec<Typed>> {
+    let array = eval(scope, expr).ok()?;
+    if let Val::Array(elements) = array.val {
+        return (slice == 0).then(|| elements.into_iter().map(Typed::text).collect());
     }
-    let node = parse_expression(expr)?;
-    let Val::Array(elems) = eval_node(scope, &node) else {
-        return None;
-    };
-    let mut out = Vec::new();
-    for e in elems {
-        flatten(e, &mut out);
-    }
-    Some(out)
-}
-
-/// The slices of a known array along dimension `slice` (1-based), one
-/// per position: what `FOREACH target SLICE n IN ARRAY expr` assigns
-/// each iteration (the sliced dimension drops out, the rest keep their
-/// order). `None` when the array or the dimension isn't known.
-pub(crate) fn array_slices(scope: &dyn Scope, expr: &str, slice: i32) -> Option<Vec<Val>> {
-    fn slice_at(value: &Val, dim: usize, pos: usize) -> Option<Val> {
-        let Val::Array(elems) = value else {
-            return None;
-        };
-        let picked = elems.get(pos)?;
-        if dim == 0 {
-            Some(picked.clone())
-        } else {
-            slice_at(picked, dim - 1, pos)
-        }
-    }
-    if slice < 1 {
+    let interp = scope.interp();
+    let t = array.ty?;
+    let elem = interp.get_type(t)?.typelem?;
+    if interp.array_type_of(elem) != Some(t) {
         return None;
     }
-    let node = parse_expression(expr)?;
-    let value = eval_node(scope, &node);
-    let dims = array_dims(&value)?;
-    let dim = (slice - 1) as usize;
-    if dim >= dims.len() || !matches!(value, Val::Array(_)) {
-        return None;
+    let array = Array::read(interp, elem, array.val.as_known()?.as_deref()?)?;
+    match usize::try_from(slice).ok()? {
+        0 => Some(
+            array
+                .items
+                .into_iter()
+                .map(|e| Typed::of(elem, Val::known(e)))
+                .collect(),
+        ),
+        slice => array
+            .slices(slice)?
+            .iter()
+            .map(|a| Some(Typed::of(t, Val::known(Some(a.write(interp, t, elem)?)))))
+            .collect(),
     }
-    (0..dims[dim])
-        .map(|pos| slice_at(&value, dim, pos))
-        .collect()
 }
 
 /// The rows of a `SELECT * FROM (VALUES (...), ...) AS alias (columns)`
@@ -1042,7 +1021,7 @@ pub(crate) fn array_slices(scope: &dyn Scope, expr: &str, slice: i32) -> Option<
 pub(crate) fn constant_values_rows(
     scope: &dyn Scope,
     query: &str,
-) -> Option<Vec<Vec<(String, Val)>>> {
+) -> Option<Vec<Vec<(String, Typed)>>> {
     let parsed = typedpg_pg_query::parse(query).ok()?;
     let [raw] = parsed.tree.stmts.as_slice() else {
         return None;
@@ -1050,39 +1029,17 @@ pub(crate) fn constant_values_rows(
     let Some(Node::SelectStmt(select)) = raw.stmt.as_ref() else {
         return None;
     };
-    let plain = |s: &ast::SelectStmt| {
-        s.where_clause.is_none()
-            && s.group_clause.is_empty()
-            && s.having_clause.is_none()
-            && s.sort_clause.is_empty()
-            && s.limit_count.is_none()
-            && s.limit_offset.is_none()
-            && s.with_clause.is_none()
-            && s.distinct_clause.is_empty()
-            && s.larg.is_none()
-            && s.into_clause.is_none()
-            && s.locking_clause.is_empty()
-    };
-    if !plain(select) {
-        return None;
-    }
     // `SELECT *`.
-    let [target] = select.target_list.as_slice() else {
+    let [Some(Node::ResTarget(rt))] = select.target_list.as_slice() else {
         return None;
     };
-    let Some(Node::ResTarget(rt)) = target.as_ref() else {
-        return None;
-    };
-    let Some(Node::ColumnRef(star)) = rt.val.as_ref() else {
-        return None;
-    };
-    if !matches!(star.fields.as_slice(), [Some(Node::AStar(_))]) {
+    if !plain(select)
+        || !matches!(rt.val.as_ref(), Some(Node::ColumnRef(star))
+            if matches!(star.fields.as_slice(), [Some(Node::AStar(_))]))
+    {
         return None;
     }
-    let [from] = select.from_clause.as_slice() else {
-        return None;
-    };
-    let Some(Node::RangeSubselect(sub)) = from.as_ref() else {
+    let [Some(Node::RangeSubselect(sub))] = select.from_clause.as_slice() else {
         return None;
     };
     let Some(Node::SelectStmt(values)) = sub.subquery.as_ref() else {
@@ -1098,7 +1055,7 @@ pub(crate) fn constant_values_rows(
         .iter()
         .map(|c| string_of(c.as_ref()).map(str::to_owned))
         .collect::<Option<_>>()?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<Vec<(String, Typed)>> = Vec::new();
     for list in &values.values_lists {
         let Some(Node::List(list)) = list.as_ref() else {
             return None;
@@ -1108,11 +1065,21 @@ pub(crate) fn constant_values_rows(
         }
         let mut row = Vec::new();
         for (column, item) in columns.iter().zip(&list.items) {
-            let value = eval_node(scope, item.as_ref()?);
-            value.as_known()?;
+            let value = eval_node(scope, item.as_ref()?).ok()?;
+            value.val.as_known()?;
             row.push((column.clone(), value));
         }
         rows.push(row);
+    }
+    // A column has one type: where its values have several, they are converted
+    // to one, which isn't followed.
+    for i in 0..columns.len() {
+        let mut types = rows.iter().filter_map(|row| row[i].1.ty);
+        let ty = types.next();
+        if types.any(|t| Some(t) != ty) {
+            return None;
+        }
+        rows.iter_mut().for_each(|row| row[i].1.ty = ty);
     }
     Some(rows)
 }
@@ -1122,7 +1089,24 @@ pub(crate) fn constant_values_rows(
 /// expression alone tells (a constant, a `CASE` of constants, a routine's
 /// definition), unknown otherwise. `None` when the query isn't a plain
 /// `SELECT` whose output columns are named.
-pub(crate) fn query_record(scope: &dyn Scope, query: &str) -> Option<Vec<(String, Val)>> {
+pub(crate) fn query_record(scope: &dyn Scope, query: &str) -> Option<Vec<(String, Typed)>> {
+    /// The query's rows, not the block's variables, are what its column
+    /// references read.
+    struct Rows<'a>(&'a dyn Scope);
+    impl Scope for Rows<'_> {
+        fn variable(&self, _: &str) -> Option<Typed> {
+            None
+        }
+        fn field(&self, _: &str, _: &str) -> Option<Typed> {
+            None
+        }
+        fn interp(&self) -> &PgCatalog {
+            self.0.interp()
+        }
+        fn catalog(&self) -> Option<&PgCatalog> {
+            self.0.catalog()
+        }
+    }
     let parsed = typedpg_pg_query::parse(query).ok()?;
     let [raw] = parsed.tree.stmts.as_slice() else {
         return None;
@@ -1145,320 +1129,17 @@ pub(crate) fn query_record(scope: &dyn Scope, query: &str) -> Option<Vec<(String
         } else {
             rt.name.clone()
         };
-        // Column references read the query's rows, not the block's
-        // variables: only expressions without any are followed.
-        let reads_rows = value
-            .nodes()
-            .any(|(n, _)| matches!(n, typedpg_pg_query::NodeRef::ColumnRef(_)));
-        let val = match value {
-            Node::FuncCall(f) if function_name(&f.funcname) == Some("pg_get_functiondef") => {
-                Val::Text(vec![Piece::Hole(Hole::FunctionDef)])
-            }
-            Node::CaseExpr(case) => {
-                // The results alone, when they are constants.
-                let mut result: Option<Val> = None;
-                let mut ok = true;
-                for when in &case.args {
-                    match when.as_ref() {
-                        Some(Node::CaseWhen(w)) => match w.result.as_ref() {
-                            Some(r @ Node::AConst(_)) => {
-                                let v = eval_node(scope, r);
-                                result = Some(result.map_or(v.clone(), |acc| acc.join(&v)));
-                            }
-                            _ => ok = false,
-                        },
-                        _ => ok = false,
-                    }
-                }
-                let default = match case.defresult.as_ref() {
-                    None => Some(Val::known(None)),
-                    Some(d @ Node::AConst(_)) => Some(eval_node(scope, d)),
-                    Some(_) => None,
-                };
-                match (ok, default, result) {
-                    (true, Some(d), Some(r)) => r.join(&d),
-                    _ => Val::any(),
-                }
-            }
-            _ if reads_rows => Val::any(),
-            _ => eval_node(scope, value),
-        };
-        fields.push((name, val));
+        let value = eval_node(&Rows(scope), value).unwrap_or_else(|_| Typed::any());
+        fields.push((name, value));
     }
     Some(fields)
 }
 
-// ─── Conditions ─────────────────────────────────────────────────────────────
-
-/// The truth of a condition, when the analyzer knows it.
-pub(crate) fn truth(scope: &dyn Scope, expr: &str) -> Option<bool> {
-    let node = parse_expression(expr)?;
-    truth_node(scope, &node)
-}
-
-fn truth_node(scope: &dyn Scope, node: &Node) -> Option<bool> {
-    match node {
-        Node::BoolExpr(b) => {
-            let args: Vec<Option<bool>> = b
-                .args
-                .iter()
-                .map(|a| a.as_ref().and_then(|a| truth_node(scope, a)))
-                .collect();
-            match b.boolop {
-                ast::BoolExprType::NotExpr => match args.as_slice() {
-                    [Some(v)] => Some(!v),
-                    _ => None,
-                },
-                ast::BoolExprType::AndExpr => {
-                    if args.contains(&Some(false)) {
-                        Some(false)
-                    } else if args.iter().all(|a| *a == Some(true)) {
-                        Some(true)
-                    } else {
-                        None
-                    }
-                }
-                ast::BoolExprType::OrExpr => {
-                    if args.contains(&Some(true)) {
-                        Some(true)
-                    } else if args.iter().all(|a| *a == Some(false)) {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
-        Node::SubLink(link) if link.sub_link_type == ast::SubLinkType::ExistsSublink => {
-            let Some(Node::SelectStmt(select)) = link.subselect.as_ref() else {
-                return None;
-            };
-            catalog_exists(scope, scope.catalog()?, select)
-        }
-        // `(SELECT condition)`: a scalar subquery of one condition, read
-        // from nothing.
-        Node::SubLink(link) if link.sub_link_type == ast::SubLinkType::ExprSublink => {
-            let Some(Node::SelectStmt(select)) = link.subselect.as_ref() else {
-                return None;
-            };
-            if !select.from_clause.is_empty()
-                || select.where_clause.is_some()
-                || select.larg.is_some()
-                || !select.values_lists.is_empty()
-                || select.with_clause.is_some()
-                || select.limit_count.is_some()
-                || select.limit_offset.is_some()
-                || select.having_clause.is_some()
-                || !select.group_clause.is_empty()
-            {
-                return None;
-            }
-            let [Some(Node::ResTarget(target))] = select.target_list.as_slice() else {
-                return None;
-            };
-            truth_node(scope, target.val.as_ref()?)
-        }
-        Node::NullTest(test) => {
-            let value = eval_node(scope, test.arg.as_ref()?);
-            // A known array is a value, not NULL.
-            let is_null = match &value {
-                Val::Array(_) => false,
-                _ => value.as_known()?.is_none(),
-            };
-            Some(match test.nulltesttype {
-                ast::NullTestType::IsNull => is_null,
-                ast::NullTestType::IsNotNull => !is_null,
-            })
-        }
-        Node::AExpr(e) => {
-            let op = function_name(&e.name)?;
-            let (lexpr, rexpr) = (e.lexpr.as_ref()?, e.rexpr.as_ref()?);
-            let left = eval_node(scope, lexpr);
-            let right = eval_node(scope, rexpr);
-            let (Some(left), Some(right)) = (left.as_known(), right.as_known()) else {
-                return None;
-            };
-            let kinds = (operand(scope, lexpr), operand(scope, rexpr));
-            // Both sides text: compared as text, by the collation —
-            // equality only.
-            let texts = matches!(
-                kinds,
-                (
-                    Operand::Text | Operand::String,
-                    Operand::Text | Operand::String
-                )
-            );
-            // Ordered as integers only when both sides are: an integer
-            // operand, or a string literal facing one (coerced to its
-            // type). Text, `name`, a concatenation… order by their own
-            // type (`'9' < '10'` is false as text).
-            let integers = || -> Option<(i64, i64)> {
-                if !matches!(
-                    kinds,
-                    (Operand::Integer, Operand::Integer | Operand::String)
-                        | (Operand::String, Operand::Integer)
-                ) {
-                    return None;
-                }
-                // Only a literal already in the integer's own form: `' 2'`
-                // or `'02'` is 2 only through the type's input function.
-                let canonical =
-                    |text: &str| text.parse::<i64>().ok().filter(|n| n.to_string() == text);
-                Some((canonical(left.as_deref()?)?, canonical(right.as_deref()?)?))
-            };
-            // Whether two non-NULL values are equal, when that doesn't
-            // depend on coercing one to the other's type (no coercion is
-            // implemented): the same text is the same value; different
-            // texts are different values when both are integers in
-            // canonical form, or both are text.
-            // Sides PG compares without a coercion the analyzer would have
-            // to follow: two texts, two integers, or a string literal
-            // facing a value (it takes that value's type). Two typed
-            // values of different or unknown types (`int = text` has no
-            // operator) are not decided.
-            let comparable = matches!(
-                kinds,
-                (
-                    Operand::Text | Operand::String,
-                    Operand::Text | Operand::String
-                ) | (Operand::Integer, Operand::Integer | Operand::String)
-                    | (Operand::String, Operand::Integer | Operand::Other)
-                    | (Operand::Other, Operand::String)
-            );
-            let equal = |l: &str, r: &str| -> Option<bool> {
-                if !comparable {
-                    return None;
-                }
-                let canonical = |t: &str| {
-                    !t.is_empty()
-                        && t.bytes().all(|b| b.is_ascii_digit())
-                        && (t == "0" || !t.starts_with('0'))
-                };
-                if l == r {
-                    Some(true)
-                } else if texts
-                    || (matches!(
-                        kinds,
-                        (Operand::Integer, Operand::Integer | Operand::String)
-                            | (Operand::String, Operand::Integer)
-                    ) && canonical(l)
-                        && canonical(r))
-                {
-                    Some(false)
-                } else {
-                    None
-                }
-            };
-            let distinct = || -> Option<bool> {
-                if !comparable {
-                    return None;
-                }
-                match (left, right) {
-                    (Some(l), Some(r)) => equal(l, r).map(|eq| !eq),
-                    _ => Some(left != right),
-                }
-            };
-            match (e.kind, op) {
-                (ast::AExprKind::AexprOp, "=") => equal(left.as_ref()?, right.as_ref()?),
-                (ast::AExprKind::AexprOp, "<>" | "!=") => {
-                    equal(left.as_ref()?, right.as_ref()?).map(|eq| !eq)
-                }
-                // Integers only: anything else compares by its type.
-                (ast::AExprKind::AexprOp, "<") => integers().map(|(l, r)| l < r),
-                (ast::AExprKind::AexprOp, "<=") => integers().map(|(l, r)| l <= r),
-                (ast::AExprKind::AexprOp, ">") => integers().map(|(l, r)| l > r),
-                (ast::AExprKind::AexprOp, ">=") => integers().map(|(l, r)| l >= r),
-                (ast::AExprKind::AexprDistinct, _) => distinct(),
-                (ast::AExprKind::AexprNotDistinct, _) => distinct().map(|d| !d),
-                _ => None,
-            }
-        }
-        _ => match eval_node(scope, node).as_known()?.as_deref()? {
-            "t" | "true" => Some(true),
-            "f" | "false" => Some(false),
-            _ => None,
-        },
-    }
-}
-
-/// What a comparison's operand is, as far as its type goes.
-#[derive(Clone, Copy)]
-enum Operand {
-    /// Of a text type: a text or `varchar` variable, a text function's
-    /// result.
-    Text,
-    /// Of an integer type: an integer constant or variable, a length.
-    Integer,
-    /// A string literal: of the other side's type (`unknown` until then).
-    String,
-    /// Anything else.
-    Other,
-}
-
-/// The functions whose result is `text` (of those [`eval_call`] follows).
-const TEXT_FUNCTIONS: &[&str] = &[
-    "lower",
-    "upper",
-    "quote_ident",
-    "quote_literal",
-    "quote_nullable",
-    "replace",
-    "format",
-    "concat",
-    "concat_ws",
-    "current_setting",
-    "pg_get_functiondef",
-];
-
-fn operand(scope: &dyn Scope, node: &Node) -> Operand {
-    match node {
-        Node::AConst(c) => match c.val {
-            Some(ast::AConstValue::String(_)) => Operand::String,
-            Some(ast::AConstValue::Integer(_)) => Operand::Integer,
-            _ => Operand::Other,
-        },
-        // `name` is not text here: it orders differently (by bytes).
-        Node::ColumnRef(c) => match c.fields.as_slice() {
-            [field] => match string_of(field.as_ref()).and_then(|n| scope.variable_type(n)) {
-                Some(VarType {
-                    scalar: Scalar::Text | Scalar::Varchar(_),
-                    array: false,
-                }) => Operand::Text,
-                Some(VarType {
-                    scalar: Scalar::Int2 | Scalar::Int4 | Scalar::Int8,
-                    array: false,
-                }) => Operand::Integer,
-                _ => Operand::Other,
-            },
-            _ => Operand::Other,
-        },
-        // `text` or `varchar`: `name` and `char` compare differently.
-        Node::TypeCast(cast)
-            if cast.type_name.as_deref().is_some_and(|t| {
-                is_text_type(t)
-                    && matches!(
-                        t.names.last().and_then(|n| string_of(n.as_ref())),
-                        Some("text" | "varchar")
-                    )
-            }) =>
-        {
-            Operand::Text
-        }
-        Node::FuncCall(call)
-            if function_name(&call.funcname).is_some_and(|f| TEXT_FUNCTIONS.contains(&f)) =>
-        {
-            Operand::Text
-        }
-        Node::FuncCall(call)
-            if matches!(
-                function_name(&call.funcname),
-                Some("length" | "char_length" | "character_length")
-            ) =>
-        {
-            Operand::Integer
-        }
-        _ => Operand::Other,
-    }
+/// The truth of a condition — NULL isn't TRUE —, when the analyzer knows it.
+pub(crate) fn truth(scope: &dyn Scope, expr: &str) -> Result<Option<bool>, Failure> {
+    let value = eval(scope, expr)?;
+    let value = value.assigned_to((oid::BOOL, None), scope.interp())?;
+    Ok(value.as_known().map(|v| v.as_deref() == Some("t")))
 }
 
 /// `EXISTS (SELECT ... FROM view WHERE column = value AND ...)` over a
@@ -1540,7 +1221,7 @@ fn catalog_exists(scope: &dyn Scope, interp: &PgCatalog, select: &ast::SelectStm
                     (None, Some(c)) => (c, l),
                     _ => return None,
                 };
-                let Some(Some(value)) = eval_node(scope, value).as_known().cloned() else {
+                let Some(Some(value)) = text_of(scope, value).as_known().cloned() else {
                     return None;
                 };
                 equal.push((col, value));
@@ -2045,20 +1726,44 @@ mod tests {
         catalog: None,
     };
 
-    /// A scope with the variables `vars`, no record and no catalog.
-    struct Vars(Vec<(&'static str, Val)>);
+    /// A scope with some variables and no record, whose catalog may have
+    /// changed.
+    struct Vars(Vec<(&'static str, Typed)>, PgCatalog);
+
+    impl Vars {
+        fn of(vars: Vec<(&'static str, Typed)>) -> Vars {
+            Vars(vars, PgCatalog::new().unwrap())
+        }
+    }
 
     impl Scope for Vars {
-        fn variable(&self, name: &str) -> Option<Val> {
+        fn variable(&self, name: &str) -> Option<Typed> {
             self.0
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| v.clone())
         }
 
-        fn field(&self, _: &str, _: &str) -> Option<Val> {
+        fn field(&self, _: &str, _: &str) -> Option<Typed> {
             None
         }
+
+        fn interp(&self) -> &PgCatalog {
+            &self.1
+        }
+
+        fn catalog(&self) -> Option<&PgCatalog> {
+            None
+        }
+    }
+
+    fn val(scope: &Vars, expr: &str) -> Val {
+        eval(scope, expr).unwrap().val
+    }
+
+    fn elements(scope: &Vars, expr: &str, slice: i32) -> Vec<Val> {
+        let elements = array_elements(scope, expr, slice).unwrap();
+        elements.into_iter().map(|e| e.val).collect()
     }
 
     fn text(s: &str) -> Val {
@@ -2067,28 +1772,31 @@ mod tests {
 
     #[test]
     fn format_follows_positions_and_quoting() {
-        let scope = Vars(vec![("t", text("My Table")), ("n", text("1"))]);
+        let scope = Vars::of(vec![
+            ("t", Typed::text(text("My Table"))),
+            ("n", Typed::text(text("1"))),
+        ]);
         assert_eq!(
-            eval(
+            val(
                 &scope,
                 "format('UPDATE %1$I SET a = %2$L WHERE %1$I.b = %s', t, n)"
             ),
             text("UPDATE \"My Table\" SET a = '1' WHERE \"My Table\".b = 1")
         );
-        assert_eq!(eval(&scope, "format('%L', NULL)"), text("NULL"));
+        assert_eq!(val(&scope, "format('%L', NULL)"), text("NULL"));
         assert_eq!(
-            eval(&scope, "quote_literal('it''s \\ here')"),
+            val(&scope, "quote_literal('it''s \\ here')"),
             text("E'it''s \\\\ here'")
         );
     }
 
     #[test]
     fn unknown_parts_stay_holes_between_known_text() {
-        let scope = Vars(vec![]);
+        let scope = Vars::of(vec![]);
         // Quoted by the code: one name each.
-        let val = eval(&scope, "format('GRANT SELECT ON %I TO %I', o, 'app')");
+        let one = val(&scope, "format('GRANT SELECT ON %I TO %I', o, 'app')");
         assert_eq!(
-            val,
+            one,
             Val::Text(vec![
                 Piece::Lit("GRANT SELECT ON ".into()),
                 Piece::Hole(Hole::Quoted),
@@ -2096,18 +1804,18 @@ mod tests {
             ])
         );
         let mut found = Uncertain::default();
-        classify_dynamic(&val, BOOTSTRAP, &mut found);
+        classify_dynamic(&one, BOOTSTRAP, &mut found);
         assert!(found.privileges, "{found:?}");
         assert!(!found.catalog);
         // Quoting a concatenation still makes it one name.
         assert_eq!(
-            eval(&scope, "quote_ident(s || '_mv')"),
+            val(&scope, "quote_ident(s || '_mv')"),
             Val::Text(vec![Piece::Hole(Hole::Quoted)])
         );
         // Pasted in raw: the text may close the statement and run anything.
-        let val = eval(&scope, "format('GRANT %s ON %s TO %I', p, o, 'app')");
+        let one = val(&scope, "format('GRANT %s ON %s TO %I', p, o, 'app')");
         assert_eq!(
-            val,
+            one,
             Val::Text(vec![
                 Piece::Lit("GRANT ".into()),
                 Piece::Hole(Hole::Any),
@@ -2117,7 +1825,7 @@ mod tests {
             ])
         );
         let mut found = Uncertain::default();
-        classify_dynamic(&val, BOOTSTRAP, &mut found);
+        classify_dynamic(&one, BOOTSTRAP, &mut found);
         assert!(found.catalog, "{found:?}");
     }
 
@@ -2130,60 +1838,46 @@ mod tests {
 
     #[test]
     fn a_case_of_constants_is_one_of_its_results() {
-        let scope = Vars(vec![]);
-        let val = eval(
+        let scope = Vars::of(vec![]);
+        let one = val(
             &scope,
             "format('GRANT %I TO %I', CASE x WHEN 1 THEN 'a' ELSE 'b' END, m)",
         );
         let mut found = Uncertain::default();
-        classify_dynamic(&val, BOOTSTRAP, &mut found);
+        classify_dynamic(&one, BOOTSTRAP, &mut found);
         assert!(found.memberships, "{found:?}");
     }
 
     #[test]
     fn a_known_array_concatenates_slices_and_subscripts() {
-        let scope = Vars(vec![
-            ("t", Val::Array(vec![text("a"), text("b")])),
-            (
-                "g",
-                Val::Array(vec![
-                    Val::Array(vec![text("a"), text("x")]),
-                    Val::Array(vec![text("b"), text("y")]),
-                ]),
-            ),
+        let array = |v: Option<&str>| Typed::of(oid::TEXTARRAY, Val::known(v.map(str::to_owned)));
+        let scope = Vars::of(vec![
+            ("t", array(Some("{a,b}"))),
+            ("g", array(Some("{{a,x},{b,y}}"))),
+            ("n", array(None)),
         ]);
+        let texts = |t: &[&str]| t.iter().map(|t| text(t)).collect::<Vec<_>>();
         assert_eq!(
-            array_elements(&scope, "t || ARRAY['c']"),
-            Some(vec![text("a"), text("b"), text("c")])
+            elements(&scope, "t || ARRAY['c']", 0),
+            texts(&["a", "b", "c"])
         );
+        assert_eq!(elements(&scope, "g", 0), texts(&["a", "x", "b", "y"]));
+        assert_eq!(elements(&scope, "g", 1), texts(&["{a,x}", "{b,y}"]));
+        assert_eq!(elements(&scope, "g", 2), texts(&["{{a,x},{b,y}}"]));
+        assert_eq!(elements(&scope, "g[:][1:1]", 0), texts(&["a", "b"]));
+        assert_eq!(val(&scope, "t[2]"), text("b"));
+        assert_eq!(val(&scope, "t[3]"), Val::known(None));
         assert_eq!(
-            array_elements(&scope, "ARRAY[['a', 'x'], ['b', 'y']]"),
-            Some(vec![text("a"), text("x"), text("b"), text("y")])
-        );
-        assert_eq!(
-            array_slices(&scope, "ARRAY[['a', 'x'], ['b', 'y']]", 1),
-            Some(vec![
-                Val::Array(vec![text("a"), text("x")]),
-                Val::Array(vec![text("b"), text("y")]),
-            ])
-        );
-        assert_eq!(eval(&scope, "t[2]"), text("b"));
-        assert_eq!(eval(&scope, "t[3]"), Val::known(None));
-        assert_eq!(
-            eval(&scope, "(ARRAY[['a', 'x'], ['b', 'y']])[2][1]"),
+            val(&scope, "(ARRAY[['a', 'x'], ['b', 'y']])[2][1]"),
             text("b")
         );
-        assert_eq!(
-            array_elements(&scope, "g[:][1:1]"),
-            Some(vec![text("a"), text("b")])
-        );
-        // A scalar element joins a text concatenation as text.
-        assert_eq!(eval(&scope, "'x' || t[1]"), text("xa"));
+        assert_eq!(val(&scope, "'x' || t[1]"), text("xa"));
         // A variable that starts out NULL grows by `|| ARRAY[...]`.
-        let scope = Vars(vec![("t", Val::known(None))]);
+        assert_eq!(elements(&scope, "n || ARRAY['a']", 0), texts(&["a"]));
+        // The parts not known stay apart.
         assert_eq!(
-            array_elements(&scope, "t || ARRAY['a']"),
-            Some(vec![text("a")])
+            elements(&scope, "t || ARRAY['x_' || unknown]", 0)[..2],
+            texts(&["a", "b"])
         );
     }
 }

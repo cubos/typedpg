@@ -20,10 +20,11 @@
 //! equalities, a longer one an opaque atom proven only by an identical one,
 //! and `BETWEEN` an `AND`. The `CHECK` is read as eval_const_expressions
 //! leaves it: `NOT` pushed down (negate_clause), a cast of the column to
-//! its own type dropped, operators over integer constants folded; a column may be qualified with its relation's name. Constants compare across types where predtest's
-//! test operator is immutable and the analyzer compares them exactly: the
-//! integer types among themselves, `date` against `timestamp`, and an
-//! integer constant folded into a `numeric` or `float8` key's type. A
+//! its own type dropped, constants folded ([`crate::eval`]); a column may be
+//! qualified with its relation's name. Constants compare across types where
+//! predtest's test operator is immutable and the analyzer has both in one
+//! order: the integer types among themselves, the floats, `date` against
+//! `timestamp`. A
 //! boolean key's `b = true` / `b <> true` is folded to `b` / `NOT b` on
 //! both sides, as eval_const_expressions does before the proof. Whatever it
 //! can't model —
@@ -37,10 +38,8 @@ use std::cmp::Ordering;
 
 use typedpg_pg_query::ast::{self, AExprKind, BoolExprType, NullTestType, PartitionBoundSpec};
 
-use super::{
-    Bound, Datum, NumericKey, PartKey, PartSpec, RangeDatum, Strategy, normalize, orderable,
-};
-use crate::eval::Session;
+use super::{Bound, Datum, PartKey, PartSpec, RangeDatum, Strategy, datum};
+use crate::eval::{Outcome, Session};
 use crate::oid::PgClassOid;
 use crate::pg_catalog::{ConType, PgCatalog, RelKind, oid};
 
@@ -268,52 +267,14 @@ struct Val {
     datum: Datum,
     /// The literal as written, when it is one.
     raw: Option<String>,
-    /// The constant is a `date`, its [`Datum::Int`] a count of days, where
-    /// the other side may be a `timestamp`'s microseconds: the two compare
-    /// across types in the `datetime_ops` family.
-    days: bool,
 }
 
-/// Microseconds in a day: a `date` is the `timestamp` at its midnight
-/// (date2timestamp).
-const USECS_PER_DAY: i128 = 86_400_000_000;
-
 impl Val {
-    /// A constant of the key's own type.
-    fn of_key(interp: &PgCatalog, datum: Datum, raw: Option<String>, key: &PartKey) -> Val {
-        Val {
-            datum,
-            raw,
-            days: interp.unwrap_domain(key.type_oid) == oid::DATE,
-        }
-    }
-
     /// Their order under the key's comparison, when the analyzer knows it.
     fn cmp(&self, other: &Val) -> Option<Ordering> {
-        if self.days != other.days {
-            // A date against a timestamp (date_cmp_timestamp): the date
-            // at its midnight, ±infinity matching ±infinity.
-            let micros = |v: &Val| match v.datum {
-                Datum::Int(i) if v.days && i != i128::MAX && i != i128::MIN => {
-                    Some(i * USECS_PER_DAY)
-                }
-                Datum::Int(i) => Some(i),
-                _ => None,
-            };
-            return Some(micros(self)?.cmp(&micros(other)?));
-        }
-        if orderable(&self.datum)
-            && std::mem::discriminant(&self.datum) == std::mem::discriminant(&other.datum)
-        {
-            return Some(self.datum.cmp(&other.datum));
-        }
-        if self.datum != Datum::Opaque && self.datum == other.datum {
-            return Some(Ordering::Equal);
-        }
-        match (&self.raw, &other.raw) {
-            (Some(a), Some(b)) if a == b => Some(Ordering::Equal),
-            _ => None,
-        }
+        self.datum
+            .cmp(&other.datum)
+            .or_else(|| (self.raw.is_some() && self.raw == other.raw).then_some(Ordering::Equal))
     }
 }
 
@@ -359,7 +320,10 @@ fn bound_qual(
                     Some(Expr::Cmp(
                         col.clone(),
                         Op::Eq,
-                        Val::of_key(interp, datum, raws.list.get(i).cloned().flatten(), key),
+                        Val {
+                            datum,
+                            raw: raws.list.get(i).cloned().flatten(),
+                        },
                     ))
                 })
                 .collect();
@@ -384,7 +348,7 @@ fn bound_qual(
             // eval_const_expressions folds to `b` / `NOT b` for a boolean
             // key; several are a `= ANY (ARRAY[…])`, left as is.
             let elems = match elems.as_slice() {
-                [Expr::Cmp(col, Op::Eq, val)] => vec![equality(interp, col, val, key)],
+                [Expr::Cmp(col, Op::Eq, val)] => vec![equality(col, val)],
                 _ => elems,
             };
             let any = (!elems.is_empty()).then_some(Expr::Or(elems));
@@ -407,16 +371,14 @@ fn bound_qual(
             let n = cols.len();
             let value =
                 |datums: &[RangeDatum], raws: &[Option<String>], i: usize| match datums.get(i) {
-                    Some(RangeDatum::Value(d)) => Some(Val::of_key(
-                        interp,
-                        d.clone(),
-                        raws.get(i).cloned().flatten(),
-                        &spec.keys[i],
-                    )),
+                    Some(RangeDatum::Value(d)) => Some(Val {
+                        datum: d.clone(),
+                        raw: raws.get(i).cloned().flatten(),
+                    }),
                     _ => None,
                 };
             let compare = |j: usize, op: Op, v: &Val| match op {
-                Op::Eq => equality(interp, &cols[j], v, &spec.keys[j]),
+                Op::Eq => equality(&cols[j], v),
                 _ => Expr::Cmp(cols[j].clone(), op, v.clone()),
             };
             let is_value = |d: Option<&RangeDatum>| matches!(d, Some(RangeDatum::Value(_)));
@@ -508,12 +470,10 @@ fn bound_qual(
 /// `col = val` as the partition constraint holds it once
 /// eval_const_expressions ran: `b` / `NOT b` for a boolean key
 /// (simplify_boolean_equality).
-fn equality(interp: &PgCatalog, col: &str, val: &Val, key: &PartKey) -> Expr {
-    match val.datum {
-        Datum::Int(v) if interp.unwrap_domain(key.type_oid) == oid::BOOL => {
-            Expr::Bool(col.to_owned(), v != 0)
-        }
-        _ => Expr::Cmp(col.to_owned(), Op::Eq, val.clone()),
+fn equality(col: &str, val: &Val) -> Expr {
+    match val.datum.as_bool() {
+        Some(v) => Expr::Bool(col.to_owned(), v),
+        None => Expr::Cmp(col.to_owned(), Op::Eq, val.clone()),
     }
 }
 
@@ -673,16 +633,7 @@ fn aexpr(rel: &Rel<'_>, a: &ast::AExpr) -> Option<Expr> {
     // to `b` / `NOT b` by eval_const_expressions
     // (simplify_boolean_equality).
     let boolean = |e: Expr| match e {
-        Expr::Cmp(col, Op::Eq, val) => match val.datum {
-            Datum::Int(v)
-                if keys.iter().any(|(name, key)| {
-                    *name == col && interp.unwrap_domain(key.type_oid) == oid::BOOL
-                }) =>
-            {
-                Expr::Bool(col, v != 0)
-            }
-            _ => Expr::Cmp(col, Op::Eq, val),
-        },
+        Expr::Cmp(col, Op::Eq, val) => equality(&col, &val),
         e => e,
     };
     let binary = |op: Op| {
@@ -899,128 +850,55 @@ fn column_name<'a>(rel: &Rel<'_>, node: Option<&'a ast::Node>) -> Option<&'a str
 }
 
 /// A constant a `CHECK` compares a key column with, as the key orders it —
-/// only when PostgreSQL compares it with the column itself, under an
-/// operator of the key's family: an untyped literal (coerced to the
-/// column's type), an integer literal for an integer key, or a literal cast
-/// to the key's type. A constant that makes PostgreSQL cast the column
-/// instead (`int_col >= 1.5` compares numerics) is not one.
-///
-/// Three casts to another type are read too, where predtest compares the
-/// constants exactly: an integer cast for a `numeric` key (no cross-type
-/// operator: the constant is coerced to `numeric`, and folded), the same
-/// for a `float8` key, and a
-/// `timestamp` for a `date` key or a `date` for a `timestamp` key (the
-/// immutable cross-type operators of `datetime_ops`; those with
-/// `timestamptz` are only stable, which get_btree_test_op refuses).
+/// only when PostgreSQL compares it with the column itself: an untyped literal
+/// or one of the key's type, or a constant the type's `=` takes on its right
+/// without casting the column (`int_col >= 1.5` compares numerics), converted
+/// to what that operator takes.
 fn check_value(interp: &PgCatalog, v: &ast::Node, key: &PartKey) -> Option<Val> {
     let base = interp.unwrap_domain(key.type_oid);
-    let integer_key = [oid::INT2, oid::INT4, oid::INT8].contains(&base);
-    let (literal, cast) = match v {
-        ast::Node::AConst(c) if !c.isnull => (c, None),
-        ast::Node::TypeCast(tc) => match tc.arg.as_ref() {
-            Some(ast::Node::AConst(c)) if !c.isnull => {
-                let target =
-                    crate::nonnull::cast_target(tc, interp).map(|t| interp.unwrap_domain(t))?;
-                (c, Some(target))
-            }
-            _ => return None,
-        },
-        ast::Node::AExpr(_) => return folded(interp, v, base),
-        _ => return None,
+    let own = match v {
+        ast::Node::AConst(c) => matches!(c.val, Some(ast::AConstValue::String(_))),
+        ast::Node::TypeCast(tc) => {
+            crate::nonnull::cast_target(tc, interp).map(|t| interp.unwrap_domain(t)) == Some(base)
+        }
+        _ => false,
     };
-    let integer = |t: crate::oid::PgTypeOid| [oid::INT2, oid::INT4, oid::INT8].contains(&t);
-    let integer_value = || match literal.val.as_ref()? {
-        ast::AConstValue::Integer(i) => Some(i128::from(i.ival)),
-        // An integer literal past int4's range is an int8 constant;
-        // one with a fraction or an exponent is numeric.
-        ast::AConstValue::Float(f) => crate::eval::read_integer(&f.fval),
-        ast::AConstValue::String(s) => crate::eval::read_integer(&s.sval),
-        _ => None,
-    };
-    // A cast to another type is compared with the column as is when both
-    // are integers (one btree family); the others modeled are read here.
-    if let Some(target) = cast
-        && target != base
-        && !(integer_key && integer(target))
-    {
-        // `float8_col >= 1::integer` resolves to float8's own `>=` (float8
-        // is its category's preferred type), the integer coerced by
-        // int4_float8 / int8_float8 and folded to a float8 constant before
-        // the proof.
-        if base == oid::FLOAT8 && integer(target) {
-            let value = i64::try_from(integer_value()?).ok()?;
+    if own && let Some(raw) = literal_text(Some(v)) {
+        // A datetime literal stored as written because the settings it was
+        // read under are unknown (the server's default TimeZone, mostly): once
+        // this migration has set its own, neither its reading nor the same
+        // text in the bound is known to be the CHECK's value.
+        let unsettled = crate::ddl::const_output::depends_on_settings(interp, base)
+            && interp.timezone.set_here().is_some()
+            && interp.unsettled_datetime_literals.contains(&raw);
+        if unsettled {
             return Some(Val {
-                datum: Datum::Float(super::float_key(value as f64)),
+                datum: Datum::Opaque,
                 raw: None,
-                days: false,
             });
         }
-        if base == oid::NUMERIC && integer(target) {
-            let value = NumericKey::parse(&integer_value()?.to_string())?;
-            return Some(Val {
-                datum: Datum::Numeric(value),
-                raw: None,
-                days: false,
-            });
-        }
-        let ((oid::DATE, oid::TIMESTAMP) | (oid::TIMESTAMP, oid::DATE)) = (base, target) else {
-            return None;
-        };
-        let Some(ast::AConstValue::String(s)) = literal.val.as_ref() else {
-            return None;
-        };
-        let days = target == oid::DATE;
-        let (t, value) = crate::eval::input(&Session::UNKNOWN, target, None, &s.sval).value()?;
-        let value = crate::eval::point(t, &value)?;
+        // (The column's type modifier is not applied to a CHECK's constant.)
+        let value = crate::eval::executed(v, base, None, interp, Session::of(interp));
         return Some(Val {
-            datum: Datum::Int(value),
-            raw: None,
-            days,
-        });
-    }
-    let raw = literal_text(Some(v))?;
-    if integer_key {
-        return Some(Val {
-            datum: Datum::Int(integer_value()?),
+            datum: match value {
+                Outcome::Value(t, value) => datum(interp, key, t, value),
+                Outcome::Null | Outcome::Error(_) => return None,
+                Outcome::Unknown => Datum::Opaque,
+            },
             raw: Some(raw),
-            days: false,
         });
     }
-    // Any other key: an untyped literal or one cast to the key's type is
-    // read by the type's input function; a numeric constant is compared
-    // as a numeric / float key's value, TRUE / FALSE as a boolean key's.
-    // The column's type modifier is not
-    // applied to a CHECK's constant.
-    match literal.val.as_ref()? {
-        ast::AConstValue::String(_) => {}
-        ast::AConstValue::Integer(_) | ast::AConstValue::Float(_)
-            if [oid::NUMERIC, oid::FLOAT4, oid::FLOAT8].contains(&base) && cast.is_none() => {}
-        ast::AConstValue::Boolean(_) if base == oid::BOOL => {}
-        _ => return None,
+    let (t, value) = crate::eval::constant(Some(v), interp).value()?;
+    let operator = interp.find_operator("=", Some(base), t)?;
+    if operator.left_type_oid != Some(base) {
+        return None;
     }
-    let unmodified = PartKey {
-        typmod: None,
-        ..key.clone()
-    };
-    // A datetime literal stored as written because the settings it was
-    // read under are unknown (the server's default TimeZone, mostly): once
-    // this migration has set its own, neither its reading nor the same
-    // text in the bound is known to be the CHECK's value.
-    let unsettled = crate::ddl::const_output::depends_on_settings(interp, base)
-        && interp.timezone.set_here().is_some()
-        && matches!(literal.val.as_ref(), Some(ast::AConstValue::String(s))
-            if interp.unsettled_datetime_literals.contains(&s.sval));
-    if unsettled {
-        return Some(Val {
-            datum: Datum::Opaque,
-            raw: None,
-            days: base == oid::DATE,
-        });
-    }
+    let constant = crate::eval::literal(t, Some(&value));
+    let (t, value) =
+        crate::eval::conversion(Some(&constant), operator.right_type_oid, None, interp).value()?;
     Some(Val {
-        datum: normalize(interp, v, &unmodified, Session::of(interp)),
-        raw: Some(raw),
-        days: base == oid::DATE,
+        datum: datum(interp, key, t, value),
+        raw: None,
     })
 }
 
@@ -1036,29 +914,6 @@ fn bound_text(interp: &PgCatalog, node: Option<&ast::Node>, key: &PartKey) -> Op
         }
     }
     literal_text(node)
-}
-
-/// An operator over constants (`+1000`, `1000 + 0`, `500 * 4`), as
-/// eval_const_expressions folds it before the proof (crate::eval): its
-/// value under the rules [`check_value`] applies to a literal of its type.
-/// An integer compares with an integer key in one btree family, and is
-/// coerced to a `numeric` or `float8` key's type; a `numeric` compares
-/// with a `numeric` key only — against an integer key PostgreSQL casts the
-/// column instead.
-fn folded(interp: &PgCatalog, v: &ast::Node, base: crate::oid::PgTypeOid) -> Option<Val> {
-    let (t, value) = crate::eval::constant(Some(v), interp).value()?;
-    let datum = match (crate::eval::integer(t, &value), base) {
-        (Some(i), oid::INT2 | oid::INT4 | oid::INT8) => Datum::Int(i),
-        (Some(i), oid::FLOAT8) => Datum::Float(super::float_key(i64::try_from(i).ok()? as f64)),
-        (Some(_), oid::NUMERIC) => Datum::Numeric(NumericKey::parse(&value)?),
-        (None, oid::NUMERIC) if t == oid::NUMERIC => Datum::Numeric(NumericKey::parse(&value)?),
-        _ => return None,
-    };
-    Some(Val {
-        datum,
-        raw: None,
-        days: false,
-    })
 }
 
 /// A literal's text (`'2024-01-01'`, `1000`, `'x'::text`'s `x`), the cast
@@ -1112,26 +967,14 @@ fn atom_implies(clause: &Expr, predicate: &Expr) -> bool {
         (Expr::Saop(a, xs), Expr::Saop(b, ys)) => {
             a == b
                 && xs.len() == ys.len()
-                && xs.iter().zip(ys).all(|(x, y)| {
-                    x.days == y.days
-                        && x.datum != Datum::Opaque
-                        && x.datum == y.datum
-                        && x.raw == y.raw
-                })
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| x.datum.equal(&y.datum) == Some(true) && x.raw == y.raw)
         }
         // An `= ANY (ARRAY[…])` element is a `b = true` / `b = false` that
         // was never folded: it implies `b` / `NOT b`.
-        (
-            Expr::Cmp(
-                a,
-                Op::Eq,
-                Val {
-                    datum: Datum::Int(x),
-                    ..
-                },
-            ),
-            Expr::Bool(b, y),
-        ) => a == b && (*x != 0) == *y,
+        (Expr::Cmp(a, Op::Eq, v), Expr::Bool(b, y)) => a == b && v.datum.as_bool() == Some(*y),
         (Expr::Cmp(a, clause_op, c), Expr::Cmp(b, pred_op, p)) if a == b => {
             // The clause's values are a subset of the predicate's.
             let Some(order) = c.cmp(p) else {
@@ -1166,9 +1009,9 @@ mod tests {
 
     fn int(i: i128) -> Val {
         Val {
-            datum: Datum::Int(i),
+            datum: super::super::Value::ordered(oid::INT8, oid::INT8, i.to_string())
+                .map_or(Datum::Opaque, Datum::Value),
             raw: None,
-            days: false,
         }
     }
 

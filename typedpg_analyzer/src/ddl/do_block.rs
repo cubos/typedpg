@@ -4,16 +4,18 @@
 //! The analyzer has no PL/pgSQL interpreter. It runs the block's statements
 //! in order for as long as what they do is certain: SQL statements that
 //! don't read the block's variables, `EXECUTE` of a string whose value it
-//! knows (a constant, a `format()` or concatenation of known values),
-//! `PERFORM`, `RAISE`, assignments, nested `BEGIN ... END` blocks, `RETURN`,
-//! an `IF` or `EXIT WHEN` whose condition it can decide, and loops over
-//! constants (`FOREACH x [SLICE n] IN ARRAY <known array>`, `FOR r IN
-//! SELECT * FROM (VALUES ...)`, `FOR i IN 1..3`), iteration by iteration.
-//! A value is
-//! tracked symbolically ([`super::symbolic`]); a condition is decided from
-//! the variables' values, or from the catalog for the few catalog views
-//! whose rows it holds (`EXISTS (SELECT FROM pg_roles WHERE rolname = ...)`,
-//! `pg_publication`).
+//! knows, `PERFORM`, `RAISE`, assignments, nested `BEGIN ... END` blocks,
+//! `RETURN`, an `IF`, `CASE` or `EXIT WHEN` whose condition it can decide,
+//! and loops, iteration by iteration: `LOOP`, `WHILE`, `FOR i IN 1..3`,
+//! `FOREACH x [SLICE n] IN ARRAY <known array>`, `FOR r IN SELECT * FROM
+//! (VALUES ...)`.
+//!
+//! A variable has the values it may hold ([`super::symbolic`]), and an
+//! expression gives, for each, what [`crate::eval`] says: what it folds is
+//! computed there, the errors included. An assignment converts the value to
+//! the variable's type. What an expression reads of the catalog is known for
+//! the few catalog views whose rows the analyzer holds (`EXISTS (SELECT FROM
+//! pg_roles WHERE rolname = ...)`, `pg_publication`).
 //!
 //! A statement whose effect depends on what the analyzer can't know — a
 //! loop over a table's rows, an `EXECUTE` of a computed string, a condition
@@ -26,8 +28,8 @@
 //! enclosing loop) makes the rest of it uncertain the same way.
 //!
 //! Errors are certain wherever the analyzer is certain of what ran before:
-//! a failing statement, `RAISE EXCEPTION`, a constant the variable's type
-//! rejects — they fail the migration as in PG. Once the catalog itself is
+//! a failing statement, `RAISE EXCEPTION`, an expression that fails, a value
+//! the variable's type rejects — they fail the migration as in PG. Once the catalog itself is
 //! uncertain, a failing statement only becomes uncertain too. An error
 //! inside a block with an EXCEPTION clause rolls the block back; `WHEN
 //! OTHERS` then runs its handler, and a duplicate-object error runs a
@@ -63,15 +65,21 @@ use typedpg_pg_query::plpgsql::{self, Datum, Stmt};
 
 use super::DdlError;
 use super::functions::{AtomicBody, RoutineSource};
-use super::symbolic::{self, Val};
+use super::symbolic::{self, Type, Typed, Val};
 use super::uncertain::Uncertain;
 use crate::error::AnalyzeError;
+use crate::eval::Failure;
 use crate::oid::{PgProcOid, PgTypeOid};
+use crate::pg_catalog::oid;
 use crate::pg_catalog::{PgCatalog, PgProc, ProKind, TypType};
 
 /// How many iterations of a loop over constants the analyzer runs; a
 /// longer loop is uncertain.
 const MAX_ITERATIONS: usize = 1000;
+
+/// How many the loops of one top-level statement run together, one inside
+/// another included.
+const MAX_ALL_ITERATIONS: usize = 5000;
 
 /// A block variable (`PLpgSQL_var`, `_rec`, `_row` datum).
 #[derive(Clone)]
@@ -80,9 +88,8 @@ struct Variable {
     /// The declared type, as a type name the analyzer resolves (`None` for
     /// records and rows).
     type_name: Option<String>,
-    /// The declared type, as far as the values it holds go (`None` for
-    /// records and rows).
-    var_type: Option<symbolic::VarType>,
+    /// The declared type (`None` for records and rows).
+    ty: Option<Type>,
     /// The DEFAULT expression (`default_val`).
     default: Option<String>,
     /// The current value (see [`Val`]); NULL to start with.
@@ -94,23 +101,32 @@ struct Variable {
     is_record: bool,
     /// A record's fields' values, by name, when it holds a row the
     /// analyzer follows.
-    record: Option<BTreeMap<String, Val>>,
+    record: Option<BTreeMap<String, Typed>>,
 }
 
 impl Variable {
-    /// `value` as this variable holds it (see [`symbolic::VarType::hold`]):
-    /// unknown when it would need a coercion to the declared type.
-    fn hold(&self, value: Val) -> Val {
-        match self.var_type {
-            Some(var_type) => var_type.hold(value),
-            None if self.is_record => value,
-            None => Val::any(),
+    /// Its value and type.
+    fn typed(&self) -> Typed {
+        Typed {
+            val: self.value.clone(),
+            ty: self.ty.map(|(t, _)| t),
         }
     }
 
-    /// Set the value to `value`, as the variable holds it.
-    fn set(&mut self, value: Val) {
-        self.value = self.hold(value);
+    /// Assign it `value`, converted to its type (exec_assign_value).
+    fn assign(&mut self, value: &Typed, interp: &PgCatalog) -> Result<(), Failure> {
+        self.record = None;
+        self.value = Val::any();
+        if let Some(ty) = self.ty {
+            self.value = value.assigned_to(ty, interp)?;
+        }
+        Ok(())
+    }
+
+    /// The same where it isn't certain to happen.
+    fn set(&mut self, value: &Typed, interp: &PgCatalog) {
+        // (After one that fails nothing runs.)
+        let _ = self.assign(value, interp);
     }
 }
 
@@ -149,7 +165,7 @@ struct Run {
     /// the loops' targets entered.
     scope: Vec<i32>,
     /// The value a function's `RETURN expr` certainly returned.
-    returned: Option<Val>,
+    returned: Option<Typed>,
     /// Whether the role the body runs as is certainly a superuser, when
     /// it isn't the session's current one (a body whose effects are only
     /// collected, see [`plpgsql_effects`]).
@@ -426,7 +442,10 @@ fn variables(function: &plpgsql::Function) -> Vec<Variable> {
             Variable {
                 name: datum.refname().unwrap_or_default().to_owned(),
                 type_name: datatype.map(type_name),
-                var_type: datatype.map(|t| symbolic::VarType::of(t.typoid, t.atttypmod)),
+                ty: datatype.and_then(|t| {
+                    let typmod = (t.atttypmod >= 0).then_some(t.atttypmod);
+                    Some((PgTypeOid::new(t.typoid)?, typmod))
+                }),
                 default: default.map(|e| e.query.clone()),
                 // A variable starts out NULL; its DEFAULT is evaluated at
                 // block entry.
@@ -519,38 +538,6 @@ fn own_expressions(stmt: &Stmt) -> Vec<&str> {
         | Stmt::Rollback(_) => {}
     }
     exprs.into_iter().filter_map(expr_query).collect()
-}
-
-/// The value of a constant expression: `Some(Some(text))` for a literal
-/// (as its type's output renders it), `Some(None)` for NULL, `None` when
-/// `expr` isn't a constant.
-fn constant(expr: &str) -> Option<Option<String>> {
-    let parsed = typedpg_pg_query::parse(&format!("SELECT {expr}")).ok()?;
-    let [raw] = parsed.tree.stmts.as_slice() else {
-        return None;
-    };
-    let Some(ast::Node::SelectStmt(select)) = raw.stmt.as_ref() else {
-        return None;
-    };
-    let [target] = select.target_list.as_slice() else {
-        return None;
-    };
-    let Some(ast::Node::ResTarget(rt)) = target.as_ref() else {
-        return None;
-    };
-    let Some(ast::Node::AConst(c)) = rt.val.as_ref() else {
-        return None;
-    };
-    if c.isnull {
-        return Some(None);
-    }
-    Some(Some(match c.val.as_ref()? {
-        ast::AConstValue::Integer(i) => i.ival.to_string(),
-        ast::AConstValue::Float(f) => f.fval.clone(),
-        ast::AConstValue::String(s) => s.sval.clone(),
-        ast::AConstValue::Boolean(b) => if b.boolval { "t" } else { "f" }.to_owned(),
-        ast::AConstValue::BitString(b) => b.bsval.clone(),
-    }))
 }
 
 /// The right-hand side of assignment `query` (`name := expr` or `name =
@@ -647,53 +634,51 @@ impl Run {
     }
 }
 
-impl symbolic::Scope for Run {
-    fn variable(&self, name: &str) -> Option<Val> {
-        Some(match self.lookup(name, false)? {
-            Ok(v) if !v.is_record => v.value.clone(),
-            _ => Val::any(),
+/// The block's variables, as an expression reads them.
+struct Reads<'a> {
+    run: &'a Run,
+    interp: &'a PgCatalog,
+    /// The statement certainly runs: what it asks the catalog, it answers as
+    /// it is now (`current_setting('search_path')`, `EXISTS (SELECT FROM
+    /// pg_roles ...)`).
+    now: bool,
+}
+
+impl symbolic::Scope for Reads<'_> {
+    fn variable(&self, name: &str) -> Option<Typed> {
+        Some(match self.run.lookup(name, false)? {
+            Ok(v) if !v.is_record => v.typed(),
+            _ => Typed::any(),
         })
     }
 
-    fn variable_type(&self, name: &str) -> Option<symbolic::VarType> {
-        match self.lookup(name, false)? {
-            Ok(v) if !v.is_record => v.var_type,
-            _ => None,
-        }
-    }
-
-    fn field(&self, record: &str, field: &str) -> Option<Val> {
-        Some(match self.lookup(record, true)? {
+    fn field(&self, record: &str, field: &str) -> Option<Typed> {
+        Some(match self.run.lookup(record, true)? {
             Ok(v) => v
                 .record
                 .as_ref()
                 .and_then(|fields| fields.get(field).cloned())
-                .unwrap_or_else(Val::any),
-            Err(()) => Val::any(),
+                .unwrap_or_else(Typed::any),
+            Err(()) => Typed::any(),
         })
     }
-}
 
-/// The block's variables, as a statement that certainly runs reads them:
-/// with the catalog as it is now (`current_setting('search_path')`,
-/// `EXISTS (SELECT FROM pg_roles ...)`).
-struct Live<'a>(&'a Run, &'a PgCatalog);
-
-impl symbolic::Scope for Live<'_> {
-    fn variable(&self, name: &str) -> Option<Val> {
-        self.0.variable(name)
-    }
-
-    fn variable_type(&self, name: &str) -> Option<symbolic::VarType> {
-        self.0.variable_type(name)
-    }
-
-    fn field(&self, record: &str, field: &str) -> Option<Val> {
-        self.0.field(record, field)
+    fn interp(&self) -> &PgCatalog {
+        self.interp
     }
 
     fn catalog(&self) -> Option<&PgCatalog> {
-        Some(self.1)
+        self.now.then_some(self.interp)
+    }
+}
+
+/// `result` of what certainly runs: its error is the body's, unless a change
+/// the analyzer couldn't follow may have altered what it comes from.
+fn or_fails<T>(interp: &PgCatalog, result: Result<T, Failure>, unknown: T) -> Result<T, DdlError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(_) if interp.roles.uncertain.unfollowable().is_some() => Ok(unknown),
+        Err(e) => Err(DdlError::Parse(e.at(None).to_string())),
     }
 }
 
@@ -701,9 +686,9 @@ impl symbolic::Scope for Live<'_> {
 #[derive(Clone)]
 enum Binding {
     /// A scalar variable's value.
-    Value(Val),
+    Value(Typed),
     /// A record's (or row's) fields, by name, in order.
-    Fields(Vec<(String, Val)>),
+    Fields(Vec<(String, Typed)>),
 }
 
 /// A binding standing for any of `bindings`: each value, or each field,
@@ -719,21 +704,58 @@ fn join_bindings(bindings: impl IntoIterator<Item = Binding>) -> Binding {
                     .map(|(name, value)| {
                         let joined = match b.iter().find(|(n, _)| *n == name) {
                             Some((_, other)) => value.join(other),
-                            None => Val::any(),
+                            None => Typed::any(),
                         };
                         (name, joined)
                     })
                     .collect(),
             ),
-            _ => Binding::Value(Val::any()),
+            _ => Binding::Value(Typed::any()),
         });
     }
     // A loop over nothing runs no iteration: its target's value doesn't
     // matter.
-    joined.unwrap_or(Binding::Value(Val::known(None)))
+    joined.unwrap_or(Binding::Value(Typed::null()))
 }
 
 impl Run {
+    /// Its variables, as a statement that certainly runs now reads them.
+    fn now<'a>(&'a self, interp: &'a PgCatalog) -> Reads<'a> {
+        Reads {
+            run: self,
+            interp,
+            now: true,
+        }
+    }
+
+    /// As one that may run later does.
+    fn later<'a>(&'a self, interp: &'a PgCatalog) -> Reads<'a> {
+        Reads {
+            run: self,
+            interp,
+            now: false,
+        }
+    }
+
+    /// The value of `query`, which certainly runs now.
+    fn value(&self, interp: &PgCatalog, query: &str) -> Result<Typed, DdlError> {
+        let value = symbolic::eval(&self.now(interp), query);
+        or_fails(interp, value, Typed::any())
+    }
+
+    /// The value of `query`, were it to run later.
+    fn possible(&self, interp: &PgCatalog, query: &str) -> Typed {
+        symbolic::eval(&self.later(interp), query).unwrap_or_else(|_| Typed::any())
+    }
+
+    /// Whether the condition `query`, which certainly runs now, holds.
+    fn holds(&self, interp: &PgCatalog, query: Option<&str>) -> Result<Option<bool>, DdlError> {
+        let Some(query) = query else {
+            return Ok(None);
+        };
+        or_fails(interp, symbolic::truth(&self.now(interp), query), None)
+    }
+
     /// Whether SQL `query` reads one of the block's variables (any
     /// identifier naming one — a column of the same name counts too, which
     /// only makes the run stop earlier).
@@ -792,7 +814,7 @@ impl Run {
             return None;
         }
         let scan = typedpg_pg_query::scan(query).ok()?;
-        let live = Live(self, interp);
+        let live = self.now(interp);
         let mut out = String::new();
         let mut copied = 0;
         let tokens = &scan.tokens;
@@ -839,7 +861,7 @@ impl Run {
             if variable.is_record {
                 return None;
             }
-            let value = symbolic::Scope::variable(&live, &name)?;
+            let value = symbolic::Scope::variable(&live, &name)?.val;
             let value = value.as_known()?;
             let literal = match value {
                 Some(text) => format!("'{}'", text.replace('\'', "''")),
@@ -849,11 +871,8 @@ impl Run {
             // A string type's value as a plain literal, which resolves to
             // the parameter's string type as the variable would (and which
             // `set_config` reads as the constant it is).
-            let string_type = variable.type_name.as_deref().is_some_and(|t| {
-                let t = t.to_ascii_lowercase().replace('"', "");
-                ["text", "varchar", "character varying", "name"]
-                    .iter()
-                    .any(|s| t == *s || t == format!("pg_catalog.{s}"))
+            let string_type = variable.ty.is_some_and(|(t, typmod)| {
+                typmod.is_none() && [oid::TEXT, oid::VARCHAR, oid::NAME].contains(&t)
             });
             match &variable.type_name {
                 Some(type_name) if !string_type || value.is_none() => {
@@ -874,13 +893,12 @@ impl Run {
     }
 
     /// Bind a loop's target `varno` for one iteration.
-    fn bind(&mut self, varno: i32, binding: &Binding) {
+    fn bind(&mut self, interp: &PgCatalog, varno: i32, binding: &Binding) {
         let row_fields = self.variable_mut(varno).and_then(|v| v.fields.clone());
         match (binding, row_fields) {
             (Binding::Value(value), _) => {
                 if let Some(v) = self.variable_mut(varno) {
-                    v.set(value.clone());
-                    v.record = None;
+                    v.set(value, interp);
                 }
             }
             // A row: its variables, by position.
@@ -888,9 +906,9 @@ impl Run {
                 for (i, &field) in varnos.iter().enumerate() {
                     let value = fields
                         .get(i)
-                        .map_or_else(Val::any, |(_, value)| value.clone());
+                        .map_or_else(Typed::any, |(_, value)| value.clone());
                     if let Some(v) = self.variable_mut(field) {
-                        v.set(value);
+                        v.set(&value, interp);
                     }
                 }
             }
@@ -924,7 +942,7 @@ impl Run {
             let mut walk = start.clone();
             if let Some((varno, binding)) = &target {
                 walk.scope.push(*varno);
-                walk.bind(*varno, binding);
+                walk.bind(interp, *varno, binding);
             }
             for stmt in body {
                 walk.taint(interp, stmt, found);
@@ -970,7 +988,7 @@ impl Run {
                         .map(|(name, value)| {
                             let joined = match b.get(&name) {
                                 Some(other) => value.join(other),
-                                None => Val::any(),
+                                None => Typed::any(),
                             };
                             (name, joined)
                         })
@@ -1005,7 +1023,9 @@ impl Run {
                     .iter()
                     .map(|p| p.query.as_str())
                     .chain(s.options.iter().filter_map(|o| expr_query(o.expr.as_ref())))
-                    .any(|q| !is_certain(&symbolic::eval(&Live(self, interp), q))),
+                    .any(|q| {
+                        !symbolic::eval(&self.now(interp), q).is_ok_and(|v| is_certain(&v.val))
+                    }),
                 _ => false,
             };
             if may_fail {
@@ -1066,9 +1086,11 @@ impl Run {
                 if s.into || !s.params.is_empty() {
                     return self.unknown(interp, stmt);
                 }
-                let value =
-                    expr_query(s.query.as_ref()).map(|q| symbolic::eval(&Live(self, interp), q));
-                let sql = match value.as_ref().and_then(Val::as_known).cloned() {
+                let value = match expr_query(s.query.as_ref()) {
+                    Some(query) => self.value(interp, query)?,
+                    None => return self.unknown(interp, stmt),
+                };
+                let sql = match value.printed(interp) {
                     Some(Some(sql)) => sql,
                     // exec_stmt_dynexecute.
                     Some(None) => {
@@ -1107,10 +1129,10 @@ impl Run {
                 Ok(Flow::Done)
             }
             Stmt::Assign(s) => self.assign(interp, stmt, s),
-            Stmt::Raise(s) => self.raise(s),
+            Stmt::Raise(s) => self.raise(interp, s),
             Stmt::Return(s) => {
                 if let Some(query) = expr_query(s.expr.as_ref()) {
-                    self.returned = Some(symbolic::eval(&Live(self, interp), query));
+                    self.returned = Some(self.value(interp, query)?);
                 }
                 Ok(Flow::Return)
             }
@@ -1123,23 +1145,18 @@ impl Run {
                 };
                 match expr_query(s.cond.as_ref()) {
                     None => Ok(flow),
-                    Some(cond) => match symbolic::truth(&Live(self, interp), cond) {
-                        Some(true) => Ok(flow),
-                        Some(false) => Ok(Flow::Done),
-                        None => Ok(Flow::Unknown),
-                    },
+                    cond => Ok(match self.holds(interp, cond)? {
+                        Some(true) => flow,
+                        Some(false) => Flow::Done,
+                        None => Flow::Unknown,
+                    }),
                 }
             }
             Stmt::ForeachA(s) => {
-                let elements = expr_query(s.expr.as_ref()).and_then(|q| {
-                    if s.slice == 0 {
-                        symbolic::array_elements(&Live(self, interp), q)
-                    } else {
-                        symbolic::array_slices(&Live(self, interp), q, s.slice)
-                    }
-                });
+                let elements = expr_query(s.expr.as_ref())
+                    .and_then(|q| symbolic::array_elements(&self.now(interp), q, s.slice));
                 match elements {
-                    Some(elements) if elements.len() <= MAX_ITERATIONS => {
+                    Some(elements) if may_iterate(elements.len()) => {
                         let bindings = elements.into_iter().map(Binding::Value).collect();
                         self.unroll(interp, s.label.as_ref(), s.varno, &s.body, bindings)
                     }
@@ -1148,9 +1165,9 @@ impl Run {
             }
             Stmt::Fors(s) => {
                 let rows = expr_query(s.query.as_ref())
-                    .and_then(|q| symbolic::constant_values_rows(&Live(self, interp), q));
+                    .and_then(|q| symbolic::constant_values_rows(&self.now(interp), q));
                 match (rows, s.var) {
-                    (Some(rows), Some(var)) if rows.len() <= MAX_ITERATIONS => {
+                    (Some(rows), Some(var)) if may_iterate(rows.len()) => {
                         let bindings = rows.into_iter().map(Binding::Fields).collect();
                         self.unroll(interp, s.label.as_ref(), var, &s.body, bindings)
                     }
@@ -1158,15 +1175,20 @@ impl Run {
                 }
             }
             Stmt::Fori(s) => match (self.fori_values(interp, s)?, s.var) {
-                (Some(values), Some(var)) => {
+                (Some(values), Some(var)) if may_iterate(values.len()) => {
                     let bindings = values
                         .into_iter()
-                        .map(|i| Binding::Value(Val::known(Some(i.to_string()))))
+                        .map(|i| {
+                            Binding::Value(Typed::of(oid::INT4, Val::known(Some(i.to_string()))))
+                        })
                         .collect();
                     self.unroll(interp, s.label.as_ref(), var, &s.body, bindings)
                 }
                 _ => self.unknown(interp, stmt),
             },
+            Stmt::While(s) => self.repeat(interp, stmt, s.label.as_ref(), s.cond.as_ref(), &s.body),
+            Stmt::Loop(s) => self.repeat(interp, stmt, s.label.as_ref(), None, &s.body),
+            Stmt::Case(s) => self.case_statement(interp, stmt, s),
             Stmt::Call(s) => self.call(interp, stmt, s),
             // _SPI_commit / _SPI_rollback: an atomic context can't end its
             // transaction.
@@ -1217,29 +1239,29 @@ impl Run {
     }
 
     /// The `FOR i IN lower .. upper [BY step]` values, when its bounds are
-    /// constants. exec_stmt_fori evaluates the lower bound, the upper one,
-    /// then the step, each checked as it comes: a NULL one, or a step that
-    /// isn't positive, fails. Only one written as a literal fails here
-    /// (once every value before it is known): one a variable or an
-    /// expression gives leaves the loop uncertain.
+    /// known. exec_stmt_fori evaluates the lower bound, the upper one, then
+    /// the step, each converted to `integer` and checked as it comes: a NULL
+    /// one, or a step that isn't positive, fails.
     fn fori_values(
         &self,
         interp: &PgCatalog,
         s: &plpgsql::StmtFori,
-    ) -> Result<Option<Vec<i64>>, DdlError> {
-        let int = |expr: Option<&plpgsql::Expr>, what: &str| -> Result<Option<i64>, DdlError> {
+    ) -> Result<Option<Vec<i32>>, DdlError> {
+        let int = |expr: Option<&plpgsql::Expr>, what: &str| -> Result<Option<i32>, DdlError> {
             let Some(query) = expr_query(expr) else {
                 return Ok(None);
             };
-            match symbolic::eval(&Live(self, interp), query).as_known() {
-                Some(None) if constant(query).is_some() => Err(DdlError::UnsupportedDdl(format!(
+            let value = self
+                .value(interp, query)?
+                .assigned_to((oid::INT4, None), interp);
+            match or_fails(interp, value, Val::any())?.as_known() {
+                Some(None) => Err(DdlError::UnsupportedDdl(format!(
                     "{what} of FOR loop cannot be null"
                 ))),
-                Some(Some(value)) => Ok(value.trim().parse().ok()),
-                _ => Ok(None),
+                Some(Some(value)) => Ok(value.parse().ok()),
+                None => Ok(None),
             }
         };
-        let literal = |expr: Option<&plpgsql::Expr>| expr_query(expr).and_then(constant).is_some();
         let Some(lower) = int(s.lower.as_ref(), "lower bound")? else {
             return Ok(None);
         };
@@ -1248,38 +1270,101 @@ impl Run {
         };
         let step = match s.step.as_ref() {
             Some(expr) => match int(Some(expr), "BY value")? {
-                Some(step) if step <= 0 && literal(Some(expr)) => {
+                Some(step) if step <= 0 => {
                     return Err(DdlError::UnsupportedDdl(
                         "BY value of FOR loop must be greater than zero".into(),
                     ));
                 }
-                Some(step) if step > 0 => step,
-                _ => return Ok(None),
+                Some(step) => step,
+                None => return Ok(None),
             },
             None => 1,
         };
+        // (It stops at what would overflow.)
         let mut values = Vec::new();
-        let mut i = lower;
-        loop {
-            let more = if s.reverse { i >= upper } else { i <= upper };
-            if !more {
-                break;
-            }
+        let mut next = Some(lower);
+        while let Some(i) = next.filter(|i| if s.reverse { *i >= upper } else { *i <= upper }) {
             if values.len() >= MAX_ITERATIONS {
                 return Ok(None);
             }
             values.push(i);
-            let next = if s.reverse {
+            next = if s.reverse {
                 i.checked_sub(step)
             } else {
                 i.checked_add(step)
             };
-            let Some(next) = next else {
-                return Ok(None);
-            };
-            i = next;
         }
         Ok(Some(values))
+    }
+
+    /// `WHILE condition LOOP`, or a plain `LOOP`, for as long as whether it
+    /// goes on is known.
+    fn repeat(
+        &mut self,
+        interp: &mut PgCatalog,
+        stmt: &Stmt,
+        label: Option<&String>,
+        condition: Option<&plpgsql::Expr>,
+        body: &[Stmt],
+    ) -> Result<Flow, DdlError> {
+        let ours = |l: &Option<String>| l.is_none() || l.as_ref() == label;
+        for _ in 0..MAX_ITERATIONS {
+            if !may_iterate(1) {
+                break;
+            }
+            if condition.is_some() {
+                match self.holds(interp, expr_query(condition))? {
+                    Some(true) => {}
+                    Some(false) => return Ok(Flow::Done),
+                    None => return self.unknown(interp, stmt),
+                }
+            }
+            match self.statements(interp, body)? {
+                Flow::Done => {}
+                Flow::Continue(l) if ours(&l) => {}
+                Flow::Exit(l) if ours(&l) => return Ok(Flow::Done),
+                // The remaining iterations may run.
+                Flow::Unknown => {
+                    self.unknown(interp, stmt)?;
+                    return Ok(Flow::Unknown);
+                }
+                other => return Ok(other),
+            }
+        }
+        self.unknown(interp, stmt)
+    }
+
+    /// `CASE` (exec_stmt_case): the first WHEN that holds selects its
+    /// statements; with none, and no ELSE, it fails.
+    fn case_statement(
+        &mut self,
+        interp: &mut PgCatalog,
+        stmt: &Stmt,
+        s: &plpgsql::StmtCase,
+    ) -> Result<Flow, DdlError> {
+        let before = self.clone();
+        if let Some(query) = expr_query(s.t_expr.as_ref()) {
+            let value = self.value(interp, query)?;
+            // (Its variable takes the type of the value.)
+            if let Some(v) = self.variable_mut(s.t_varno) {
+                v.ty = value.ty.map(|t| (t, None));
+                v.value = value.val;
+            }
+        }
+        for when in &s.case_when_list {
+            match self.holds(interp, expr_query(when.expr.as_ref()))? {
+                Some(true) => return self.statements(interp, &when.stmts),
+                Some(false) => {}
+                None => {
+                    *self = before;
+                    return self.unknown(interp, stmt);
+                }
+            }
+        }
+        if !s.have_else {
+            return Err(DdlError::UnsupportedDdl("case not found".into()));
+        }
+        self.statements(interp, &s.else_stmts)
     }
 
     /// Run a loop over values the analyzer knows, iteration by iteration
@@ -1310,7 +1395,7 @@ impl Run {
         ours: impl Fn(&Option<String>) -> bool,
     ) -> Result<Flow, DdlError> {
         for (i, binding) in bindings.iter().enumerate() {
-            self.bind(varno, binding);
+            self.bind(interp, varno, binding);
             match self.statements(interp, body)? {
                 Flow::Done => {}
                 Flow::Continue(l) if ours(&l) => {}
@@ -1320,7 +1405,7 @@ impl Run {
                     let mut found = Uncertain::default();
                     let mut walk = self.clone();
                     for binding in &bindings[i + 1..] {
-                        walk.bind(varno, binding);
+                        walk.bind(interp, varno, binding);
                         for stmt in body {
                             walk.taint(interp, stmt, &mut found);
                         }
@@ -1372,9 +1457,7 @@ impl Run {
         let branches = std::iter::once((s.cond.as_ref(), &s.then_body))
             .chain(s.elsif_list.iter().map(|e| (e.cond.as_ref(), &e.stmts)));
         for (cond, body) in branches {
-            let truth =
-                expr_query(cond).and_then(|cond| symbolic::truth(&Live(self, interp), cond));
-            match truth {
+            match self.holds(interp, expr_query(cond))? {
                 Some(true) => return self.statements(interp, body),
                 Some(false) => {}
                 None => return self.unknown(interp, stmt),
@@ -1558,20 +1641,17 @@ impl Run {
                 continue;
             };
             let value = match variable.default.as_deref() {
-                None => Val::known(None),
+                None => Typed::null(),
                 Some(default) => {
-                    if let (Some(Some(_)), Some(type_name)) =
-                        (constant(default), &variable.type_name)
-                    {
+                    if let Some(type_name) = &variable.type_name {
                         check_constant(interp, default, type_name)?;
                     }
-                    symbolic::eval(&Live(self, interp), default)
+                    self.value(interp, default)?
                 }
             };
             let guarded = self.guarded;
             if let Some(v) = self.variable_mut(varno) {
-                v.set(value);
-                v.record = None;
+                or_fails(interp, v.assign(&value, interp), ())?;
                 // Computing a DEFAULT the analyzer doesn't know may fail,
                 // inside the handlers' subtransaction.
                 let certain = is_certain(&v.value);
@@ -1604,14 +1684,13 @@ impl Run {
         let Some(rhs) = assignment_rhs(query, &variable.name) else {
             return self.unknown(interp, stmt);
         };
-        if let (Some(Some(_)), Some(type_name)) = (constant(rhs), &variable.type_name) {
+        if let Some(type_name) = &variable.type_name {
             check_constant(interp, rhs, type_name)?;
         }
-        let value = symbolic::eval(&Live(self, interp), rhs);
+        let value = self.value(interp, rhs)?;
         let guarded = self.guarded;
         if let Some(v) = self.variable_mut(s.varno) {
-            v.set(value);
-            v.record = None;
+            or_fails(interp, v.assign(&value, interp), ())?;
             // Computing a value the analyzer doesn't know may fail.
             let certain = is_certain(&v.value);
             if guarded && !certain {
@@ -1665,12 +1744,9 @@ impl Run {
                     .unwrap_or_default();
                 let value = expr_query(s.expr.as_ref())
                     .and_then(|q| assignment_rhs(q, &name))
-                    .map(|rhs| symbolic::eval(self, rhs));
+                    .map(|rhs| self.possible(interp, rhs));
                 match (value, self.variable_mut(s.varno)) {
-                    (Some(value), Some(v)) => {
-                        v.set(value);
-                        v.record = None;
-                    }
+                    (Some(value), Some(v)) => v.set(&value, interp),
                     _ => self.forget_targets(Some(s.varno)),
                 }
             }
@@ -1683,7 +1759,8 @@ impl Run {
                     .chain(s.elsif_list.iter().map(|e| (e.cond.as_ref(), &e.stmts)));
                 let mut decided = false;
                 for (cond, body) in branches {
-                    let truth = expr_query(cond).and_then(|c| symbolic::truth(&before, c));
+                    let truth = expr_query(cond)
+                        .and_then(|c| symbolic::truth(&before.later(interp), c).ok().flatten());
                     if truth == Some(false) {
                         continue;
                     }
@@ -1712,10 +1789,8 @@ impl Run {
                 }
             }
             Stmt::Case(s) => {
-                let value = expr_query(s.t_expr.as_ref())
-                    .map_or_else(Val::any, |q| symbolic::eval(self, q));
                 if let Some(v) = self.variable_mut(s.t_varno) {
-                    v.value = value;
+                    v.value = Val::any();
                 }
                 let before = self.clone();
                 let mut first = true;
@@ -1740,42 +1815,38 @@ impl Run {
             Stmt::Loop(s) => self.taint_loop(interp, &s.body, None, found),
             Stmt::While(s) => self.taint_loop(interp, &s.body, None, found),
             Stmt::Fori(s) => {
-                let target = s.var.map(|var| (var, Binding::Value(Val::any())));
+                let target = s.var.map(|var| (var, Binding::Value(Typed::any())));
                 self.taint_loop(interp, &s.body, target, found);
             }
             Stmt::Fors(s) => {
                 let target = s.var.map(|var| {
                     let query = expr_query(s.query.as_ref());
-                    let rows = query.and_then(|q| symbolic::constant_values_rows(self, q));
+                    let rows =
+                        query.and_then(|q| symbolic::constant_values_rows(&self.later(interp), q));
                     let binding = match rows {
                         Some(rows) => join_bindings(rows.into_iter().map(Binding::Fields)),
                         None => query
-                            .and_then(|q| symbolic::query_record(self, q))
-                            .map_or(Binding::Value(Val::any()), Binding::Fields),
+                            .and_then(|q| symbolic::query_record(&self.later(interp), q))
+                            .map_or(Binding::Value(Typed::any()), Binding::Fields),
                     };
                     (var, binding)
                 });
                 self.taint_loop(interp, &s.body, target, found);
             }
             Stmt::Forc(s) => {
-                let target = s.var.map(|var| (var, Binding::Value(Val::any())));
+                let target = s.var.map(|var| (var, Binding::Value(Typed::any())));
                 self.taint_loop(interp, &s.body, target, found);
             }
             Stmt::Dynfors(s) => {
-                let target = s.var.map(|var| (var, Binding::Value(Val::any())));
+                let target = s.var.map(|var| (var, Binding::Value(Typed::any())));
                 self.taint_loop(interp, &s.body, target, found);
             }
             Stmt::ForeachA(s) => {
-                let elements = expr_query(s.expr.as_ref()).and_then(|q| {
-                    if s.slice == 0 {
-                        symbolic::array_elements(self, q)
-                    } else {
-                        symbolic::array_slices(self, q, s.slice)
-                    }
-                });
+                let elements = expr_query(s.expr.as_ref())
+                    .and_then(|q| symbolic::array_elements(&self.later(interp), q, s.slice));
                 let binding = match elements {
                     Some(elements) => join_bindings(elements.into_iter().map(Binding::Value)),
-                    None => Binding::Value(Val::any()),
+                    None => Binding::Value(Typed::any()),
                 };
                 self.taint_loop(interp, &s.body, Some((s.varno, binding)), found);
             }
@@ -1788,9 +1859,9 @@ impl Run {
                 }
             }
             Stmt::Dynexecute(s) => {
-                let value =
-                    expr_query(s.query.as_ref()).map_or_else(Val::any, |q| symbolic::eval(self, q));
-                symbolic::classify_dynamic(&value, self.runner(interp), found);
+                let value = expr_query(s.query.as_ref())
+                    .map_or_else(Typed::any, |q| self.possible(interp, q));
+                symbolic::classify_dynamic(&value.val, self.runner(interp), found);
                 if s.into {
                     self.forget_targets(s.target);
                 }
@@ -1838,10 +1909,9 @@ impl Run {
             let value = self
                 .variable_mut(varno)
                 .and_then(|v| v.default.clone())
-                .map_or(Val::known(None), |d| symbolic::eval(self, &d));
+                .map_or_else(Typed::null, |d| self.possible(interp, &d));
             if let Some(v) = self.variable_mut(varno) {
-                v.set(value);
-                v.record = None;
+                v.set(&value, interp);
             }
         }
         let entry = self.clone();
@@ -1905,7 +1975,7 @@ impl Run {
     /// EXCEPTION the block fails with the message — the format with each
     /// `%` replaced by the next parameter's text, `USING MESSAGE`, the
     /// condition's name or the SQLSTATE.
-    fn raise(&self, s: &plpgsql::StmtRaise) -> Result<Flow, DdlError> {
+    fn raise(&self, interp: &PgCatalog, s: &plpgsql::StmtRaise) -> Result<Flow, DdlError> {
         /// `ERROR` (elog.h): RAISE EXCEPTION's level.
         const ERROR: i32 = 21;
         if s.elog_level < ERROR {
@@ -1917,10 +1987,12 @@ impl Run {
         if format.is_none() && condname.is_none() && s.options.is_empty() {
             return Ok(Flow::Unknown);
         }
-        let text = |expr: Option<&plpgsql::Expr>| -> Option<String> {
-            let query = expr_query(expr)?;
-            let value = symbolic::eval(self, query).as_known()?.clone();
-            Some(value.unwrap_or_else(|| "<NULL>".to_owned()))
+        let text = |expr: Option<&plpgsql::Expr>| -> Result<Option<String>, DdlError> {
+            let Some(query) = expr_query(expr) else {
+                return Ok(None);
+            };
+            let value = self.value(interp, query)?.printed(interp);
+            Ok(value.map(|v| v.unwrap_or_else(|| "<NULL>".to_owned())))
         };
         let mut message = match format {
             Some(format) => {
@@ -1933,7 +2005,7 @@ impl Run {
                     } else if chars.next_if_eq(&'%').is_some() {
                         out.push('%');
                     } else {
-                        match text(params.next()) {
+                        match text(params.next())? {
                             Some(value) => out.push_str(&value),
                             // A value only running the block would give:
                             // the block fails, with a message the analyzer
@@ -1948,7 +2020,7 @@ impl Run {
         };
         let mut errcode = None;
         for option in &s.options {
-            let value = text(option.expr.as_ref());
+            let value = text(option.expr.as_ref())?;
             match option.opt_type {
                 plpgsql::RaiseOptionType::Errcode => match value {
                     Some(code) => errcode = Some(code),
@@ -1988,6 +2060,18 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// The bodies run since the outermost one began.
     static CALLS_RUN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The iterations of loops since then.
+    static ITERATIONS_RUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a loop may run `n` more iterations.
+fn may_iterate(n: usize) -> bool {
+    let run = ITERATIONS_RUN.get().saturating_add(n);
+    let may = n <= MAX_ITERATIONS && run <= MAX_ALL_ITERATIONS;
+    if may {
+        ITERATIONS_RUN.set(run);
+    }
+    may
 }
 
 /// Leaves the body [`enter_body`] entered.
@@ -2006,6 +2090,7 @@ fn enter_body(proc: Option<PgProcOid>) -> Option<Leave> {
     CALL_STACK.with_borrow_mut(|stack| {
         if stack.is_empty() {
             CALLS_RUN.set(0);
+            ITERATIONS_RUN.set(0);
         }
         if stack.len() >= MAX_CALL_DEPTH
             || (proc.is_some() && stack.contains(&proc))
@@ -2193,8 +2278,8 @@ fn run_plpgsql_routine(
     interp: &mut PgCatalog,
     create_sql: &str,
     atomic: bool,
-    args: &[Val],
-) -> Result<(Flow, Option<Val>), DdlError> {
+    args: &[Typed],
+) -> Result<(Flow, Option<Typed>), DdlError> {
     let Ok(parsed) = typedpg_pg_query::parse_plpgsql_with_catalog(create_sql, &*interp) else {
         return unknowable(interp).map(|flow| (flow, None));
     };
@@ -2219,7 +2304,7 @@ fn run_plpgsql_routine(
             .ok()
             .and_then(|i| run.variables.get_mut(i))
         {
-            v.set(args.get(i).cloned().unwrap_or_else(Val::any));
+            v.set(args.get(i).unwrap_or(&Typed::any()), interp);
         }
     }
     let flow = run.block(interp, action)?;
@@ -2309,14 +2394,17 @@ fn search_path_clause(create_sql: &str) -> Option<Vec<String>> {
 }
 
 /// The arguments of a call, as far as the analyzer knows them.
-fn call_arguments(interp: &PgCatalog, call: &ast::FuncCall) -> Vec<Val> {
+fn call_arguments(interp: &PgCatalog, call: &ast::FuncCall) -> Vec<Typed> {
     struct Constants<'a>(&'a PgCatalog);
     impl symbolic::Scope for Constants<'_> {
-        fn variable(&self, _: &str) -> Option<Val> {
+        fn variable(&self, _: &str) -> Option<Typed> {
             None
         }
-        fn field(&self, _: &str, _: &str) -> Option<Val> {
+        fn field(&self, _: &str, _: &str) -> Option<Typed> {
             None
+        }
+        fn interp(&self) -> &PgCatalog {
+            self.0
         }
         fn catalog(&self) -> Option<&PgCatalog> {
             Some(self.0)
@@ -2326,7 +2414,8 @@ fn call_arguments(interp: &PgCatalog, call: &ast::FuncCall) -> Vec<Val> {
         .iter()
         .map(|a| {
             a.as_ref()
-                .map_or_else(Val::any, |a| symbolic::eval_node(&Constants(interp), a))
+                .and_then(|a| symbolic::eval_node(&Constants(interp), a).ok())
+                .unwrap_or_else(Typed::any)
         })
         .collect()
 }
@@ -2400,32 +2489,50 @@ pub(crate) fn plpgsql_effects(
     run.taint_block(interp, action, found);
 }
 
-/// The value `call` of a PL/pgSQL function the migrations created returns
-/// (see [`plpgsql_function`]), its arguments `args`, when running its body
-/// on a copy of the catalog certainly returns one (pgmq's
-/// `format_table_name`). What the body does to the catalog is not kept.
-pub(crate) fn function_value(
-    interp: &PgCatalog,
-    call: &ast::FuncCall,
-    args: &[Val],
-) -> Option<Val> {
+/// A function [`function_value`] runs.
+pub(crate) struct Followable {
+    proc: PgProc,
+    create_sql: String,
+    search_path: Option<Vec<String>>,
+}
+
+/// The PL/pgSQL function `call` names (see [`plpgsql_function`]).
+pub(crate) fn followable(interp: &PgCatalog, call: &ast::FuncCall) -> Option<Followable> {
     let (proc, create_sql, search_path) = plpgsql_function(interp, call)?;
+    Some(Followable {
+        proc,
+        create_sql,
+        search_path,
+    })
+}
+
+/// The value the function returns, its arguments `args`: known when running
+/// its body on a copy of the catalog certainly returns one (pgmq's
+/// `format_table_name`). What the body does to the catalog is not kept.
+pub(crate) fn function_value(interp: &PgCatalog, function: &Followable, args: &[Typed]) -> Typed {
     let mut scratch = interp.clone();
     let pending = Pending::enter();
-    if let Some(path) = search_path {
-        scratch.replace_search_path(path);
+    if let Some(path) = &function.search_path {
+        scratch.replace_search_path(path.clone());
     }
-    let returned = match enter_body(Some(proc.oid)) {
+    let returned = match enter_body(Some(function.proc.oid)) {
         Some(_leave) => {
             let _barrier = crate::error::DiagContextGuard::barrier();
-            run_plpgsql_routine(&mut scratch, &create_sql, true, args)
+            run_plpgsql_routine(&mut scratch, &function.create_sql, true, args)
                 .ok()
                 .and_then(|(_, returned)| returned)
         }
         None => None,
     };
     drop(pending.finish());
-    returned
+    let ty = function.proc.prorettype;
+    let returned = returned.unwrap_or_else(Typed::any);
+    Typed::of(
+        ty,
+        returned
+            .assigned_to((ty, None), interp)
+            .unwrap_or_else(|_| Val::any()),
+    )
 }
 
 /// What may fail in trigger function `function`'s body (a `LANGUAGE
@@ -2791,6 +2898,11 @@ fn statement_runs_in_a_function(interp: &PgCatalog, stmt: &ast::Node) -> bool {
 /// A constant coerced to `type_name`: what the type's input function
 /// rejects fails, with its message.
 fn check_constant(interp: &PgCatalog, constant: &str, type_name: &str) -> Result<(), DdlError> {
+    let literal = typedpg_pg_query::scan(constant)
+        .is_ok_and(|s| matches!(s.tokens.as_slice(), [t] if t.token == Token::Sconst));
+    if !literal {
+        return Ok(());
+    }
     let sql = format!("SELECT CAST({constant} AS {type_name})");
     let Ok(parsed) = typedpg_pg_query::parse(&sql) else {
         return Ok(());

@@ -10,9 +10,11 @@
 //! execution raises, in PostgreSQL's words.
 
 mod allowed;
+mod array;
 mod collation;
 mod condition;
 mod fold;
+mod plpgsql;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -20,11 +22,13 @@ mod tests;
 use typedpg_pg_query::ast;
 use typedpg_pg_query::eval as pg;
 
+pub(crate) use array::Array;
 pub(crate) use collation::Collation;
 pub(crate) use condition::{
     Constants, Expression, folded_truth, over_row, over_scope, truth, truth_in_routine,
 };
 pub(crate) use fold::Folder;
+pub(crate) use plpgsql::{assigned, plpgsql, printed, read};
 pub(crate) use session::{Session, depends_on_settings};
 
 /// Whether the folded condition `c` is TRUE.
@@ -34,7 +38,7 @@ pub(crate) fn is_true(c: &Cooked) -> bool {
 
 use crate::ddl::cooked::{Cooked, Cooker};
 use crate::error::{AnalyzeError, RawError, SourceSpan};
-use crate::oid::PgTypeOid;
+use crate::oid::{PgProcOid, PgTypeOid};
 use crate::pg_catalog::{PgCatalog, oid};
 
 /// What an expression evaluates to.
@@ -555,11 +559,62 @@ pub(crate) fn range_shape(interp: &PgCatalog, t: PgTypeOid, text: &str) -> Optio
 /// How two values of type `t` compare, by its default operator class (under
 /// the C collation).
 pub(crate) fn compare(t: PgTypeOid, a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    compare_by(comparison(t)?, t, a, b)
+}
+
+/// How they compare by the btree comparison function `proc`.
+pub(crate) fn compare_by(
+    proc: PgProcOid,
+    t: PgTypeOid,
+    a: &str,
+    b: &str,
+) -> Option<std::cmp::Ordering> {
+    // jsonb_cmp orders strings by the database's collation.
+    order(proc, t, a, b).filter(|o| o.is_eq() || ![oid::JSONB, oid::JSONB_ARRAY].contains(&t))
+}
+
+/// Whether two values of type `t` are equal by that function.
+pub(crate) fn equal_by(proc: PgProcOid, t: PgTypeOid, a: &str, b: &str) -> Option<bool> {
+    Some(order(proc, t, a, b)?.is_eq())
+}
+
+fn order(proc: PgProcOid, t: PgTypeOid, a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let args = [(t.get(), Some(a)), (t.get(), Some(b))];
-    match Session::UNKNOWN.call(pg::comparison(t.get())?, oid::INT4, &args, false) {
+    match Session::UNKNOWN.call(proc.get(), oid::INT4, &args, false) {
         pg::Outcome::Value(order) => Some(order.parse::<i32>().ok()?.cmp(&0)),
         _ => None,
     }
+}
+
+/// The comparison function of type `t`'s own default btree operator class.
+pub(crate) fn comparison(t: PgTypeOid) -> Option<PgProcOid> {
+    PgProcOid::new(pg::comparison(t.get())?)
+}
+
+/// The place of `value`, of type `t`, among those of a type it compares with
+/// whatever the session — an integer's in `int8`'s order, a date's in
+/// `timestamp`'s — where that is an integer's.
+pub(crate) fn rank(t: PgTypeOid, value: &str) -> Option<(PgTypeOid, i128)> {
+    if let Some(number) = integer(t, value) {
+        return Some((oid::INT8, number));
+    }
+    let point = point(t, value)?;
+    Some(match t {
+        oid::DATE if point != i128::MIN && point != i128::MAX => {
+            (oid::TIMESTAMP, point * 86_400_000_000)
+        }
+        oid::DATE => (oid::TIMESTAMP, point),
+        t => (t, point),
+    })
+}
+
+/// The place of `label` among the labels of the enum type `t`
+/// (`enumsortorder`). `None` when it isn't one, or another has its place.
+pub(crate) fn enum_place(interp: &PgCatalog, t: PgTypeOid, label: &str) -> Option<f32> {
+    let labels = interp.pg_enum.get(&t)?;
+    let place = labels.iter().find(|e| e.enumlabel == label)?.enumsortorder;
+    let tied = labels.iter().filter(|e| e.enumsortorder == place).count() > 1;
+    (!tied).then_some(place)
 }
 
 /// An integer value's number.

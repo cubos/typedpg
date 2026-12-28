@@ -1184,12 +1184,21 @@ impl Cooker<'_> {
         let mut elems = Vec::new();
         for e in &a.elements {
             let e = e.as_ref()?;
-            // A multidimensional constructor merges its sub-arrays.
-            if matches!(e, ast::Node::AArrayExpr(_)) {
-                return None;
+            match e {
+                // A multidimensional constructor merges its sub-arrays.
+                ast::Node::AArrayExpr(e) if self.relation.is_none() => {
+                    elems.push(self.array(e, array, elem)?);
+                }
+                ast::Node::AArrayExpr(_) => return None,
+                _ => elems.push(self.arg(e, Some(elem))),
             }
-            elems.push(self.arg(e, Some(elem)));
         }
+        let nested = |e: &&ast::Node| matches!(e, ast::Node::AArrayExpr(_));
+        let elem = match a.elements.iter().flatten().filter(nested).count() {
+            0 => elem,
+            n if n == elems.len() => array,
+            _ => return None,
+        };
         Some(Cooked {
             kind: Kind::Array(elem, elems),
             ty: Some(Ty {

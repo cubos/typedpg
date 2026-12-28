@@ -823,8 +823,13 @@ fn not_null_violation_names_the_target_when_the_partition_is_unknown() {
         ),
         // HASH partitioning (PG routes 1 to hashed_0).
         ("INSERT INTO hashed VALUES (1, NULL)", "hashed"),
-        // A text key under a user's collation (PG routes it to collated_aaa).
-        ("INSERT INTO collated VALUES ('aaa', NULL)", "collated"),
+        // A text key under a user's collation: the same bytes are equal under
+        // any.
+        ("INSERT INTO collated VALUES ('aaa', NULL)", "collated_aaa"),
+        (
+            "INSERT INTO collated VALUES ('b', NULL)",
+            "collated_default",
+        ),
         (
             "MERGE INTO errtst t USING (SELECT 1 k) s ON false \
              WHEN NOT MATCHED THEN INSERT (a, b) VALUES ($1, NULL)",
@@ -933,9 +938,9 @@ fn insert_row_routing_uncertain_is_accepted() {
          CREATE TABLE keydef_1 PARTITION OF keydef FOR VALUES IN (1);
          CREATE TABLE hashed (a int) PARTITION BY HASH (a);
          CREATE TABLE hashed_0 PARTITION OF hashed FOR VALUES WITH (MODULUS 2, REMAINDER 0);
-         CREATE COLLATION user_c FROM \"C\";
-         CREATE TABLE collated (a text COLLATE user_c) PARTITION BY LIST (a);
-         CREATE TABLE collated_aaa PARTITION OF collated FOR VALUES IN ('aaa');
+         CREATE COLLATION fold (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+         CREATE TABLE folded (a text COLLATE fold) PARTITION BY LIST (a);
+         CREATE TABLE folded_aaa PARTITION OF folded FOR VALUES IN ('AAA');
          CREATE TABLE exprkey (a int) PARTITION BY LIST ((a + 1));
          CREATE TABLE exprkey_1 PARTITION OF exprkey FOR VALUES IN (1);
          CREATE TABLE sk (a int2) PARTITION BY LIST (a);
@@ -970,8 +975,8 @@ fn insert_row_routing_uncertain_is_accepted() {
         "INSERT INTO nodef SELECT 2, 'x' FROM nodef",
         // HASH partitioning.
         "INSERT INTO hashed VALUES (1)",
-        // A text key under a user's collation.
-        "INSERT INTO collated VALUES ('zzz')",
+        // A text key under a collation that may take other bytes as equal.
+        "INSERT INTO folded VALUES ('zzz')",
         // An expression key.
         "INSERT INTO exprkey VALUES (5)",
         // A DO INSTEAD rule replaces the INSERT.

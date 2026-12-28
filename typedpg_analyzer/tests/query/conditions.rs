@@ -54,6 +54,12 @@ const CONDITIONS: &[(&str, &str, Option<bool>)] = &[
         Some(true),
     ),
     ("CASE {a} WHEN 5 THEN 'five' END = 'five'", "5", Some(true)),
+    ("(ARRAY[1, {a}])[2] = 5", "5", Some(true)),
+    (
+        "ARRAY['x', 'y,z'] || ARRAY['w'] = '{x,\"y,z\",w}'",
+        "5",
+        Some(true),
+    ),
     // What isn't evaluated raises nothing.
     (
         "CASE WHEN {a} <> 0 THEN 1 / {a} = 1 ELSE true END",

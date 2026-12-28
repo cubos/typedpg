@@ -7,10 +7,13 @@
 //! (`canonicalize_qual`, which an index's predicate goes through too, isn't
 //! modeled.)
 
+use std::cmp::Ordering;
+
 use typedpg_pg_query::ast;
 use typedpg_pg_query::eval as pg;
 
 use super::allowed;
+use super::array::{self, Array};
 use super::collation::Collation;
 use super::{Failure, Outcome, Session};
 use crate::coerce::{CoercionContext, CoercionPath, coercion_pathway};
@@ -112,7 +115,12 @@ impl<'a> Folder<'a> {
             Err(e) => Outcome::Error(e),
             Ok(f) => match constant_of(&f.node) {
                 Some((_, None)) => Outcome::Null,
-                Some((t, Some(v))) if allowed::readable(t, v) => Outcome::Value(t, v.to_owned()),
+                Some((t, Some(v)))
+                    if allowed::readable(t, v)
+                        || super::enum_place(self.interp, t, v).is_some() =>
+                {
+                    Outcome::Value(t, v.to_owned())
+                }
                 _ => Outcome::Unknown,
             },
         }
@@ -296,12 +304,23 @@ impl<'a> Folder<'a> {
                 };
                 over(node, Collation::None)
             }
+            Kind::Subscript(base, subs) => {
+                let base = self.fold(base)?;
+                let bound = |b: &Option<Cooked>| -> Result<Option<Cooked>> {
+                    b.as_ref().map(|b| Ok(self.fold(b)?.node)).transpose()
+                };
+                let subs = subs
+                    .iter()
+                    .map(|(lower, upper, slice)| Ok((bound(lower)?, bound(upper)?, *slice)))
+                    .collect::<Result<Vec<_>>>()?;
+                let folded = self.subscript(&base.node, &subs);
+                over(
+                    folded.unwrap_or_else(|| kept(Kind::Subscript(Box::new(base.node), subs))),
+                    base.collation,
+                )
+            }
             // Not known, or not modeled.
-            Kind::Var(_)
-            | Kind::Raw(_)
-            | Kind::Subscript(..)
-            | Kind::Field(..)
-            | Kind::Call(..) => Folded {
+            Kind::Var(_) | Kind::Raw(_) | Kind::Field(..) | Kind::Call(..) => Folded {
                 node: c.clone(),
                 collation: Collation::Unknown.of_result(self.interp, result_oid),
             },
@@ -390,7 +409,7 @@ impl<'a> Folder<'a> {
         let Some(values) = args.iter().map(constant_of).collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
-        // An enum's value is a row of pg_enum: its label tells it apart.
+        // An enum's value is a row of pg_enum.
         if let [(l, Some(a)), (r, Some(b))] = values.as_slice()
             && l == r
             && row.prolang == crate::pg_catalog::INTERNAL_LANGUAGE
@@ -399,11 +418,26 @@ impl<'a> Folder<'a> {
                 .get_type(*l)
                 .is_some_and(|t| t.typtype == TypType::Enum)
         {
-            return Ok(match row.prosrc.as_deref() {
-                Some("enum_eq") => Some(bool_const(Some(a == b))),
-                Some("enum_ne") => Some(bool_const(Some(a != b))),
+            let order = || {
+                let place = |label| super::enum_place(self.interp, *l, label);
+                place(a)?.partial_cmp(&place(b)?)
+            };
+            let holds = match row.prosrc.as_deref() {
+                Some("enum_eq") => Some(a == b),
+                Some("enum_ne") => Some(a != b),
+                Some("enum_lt") => order().map(Ordering::is_lt),
+                Some("enum_le") => order().map(Ordering::is_le),
+                Some("enum_gt") => order().map(Ordering::is_gt),
+                Some("enum_ge") => order().map(Ordering::is_ge),
                 _ => None,
-            });
+            };
+            return Ok(holds.map(|h| bool_const(Some(h))));
+        }
+        if let Some(folded) = self
+            .array_joined(row, result, &values)
+            .or_else(|| self.array_function(row, &values, collation))
+        {
+            return Ok(Some(folded));
         }
         let types = values.iter().map(|(t, _)| *t);
         let collation = match (row.prosrc.as_deref(), values.as_slice()) {
@@ -1089,22 +1123,190 @@ impl<'a> Folder<'a> {
         }
     }
 
-    /// An ARRAY of constants is evaluated (ece_evaluate_expr): its value in
-    /// `array_out`'s form, for integer and boolean elements.
+    /// An ARRAY of constants is evaluated (ece_evaluate_expr).
     fn array(&self, elem: PgTypeOid, elems: &[Cooked], ty: Option<Ty>) -> Option<Cooked> {
-        if ![oid::INT2, oid::INT4, oid::INT8, oid::BOOL].contains(&elem) {
+        let t = ty?.oid;
+        let of = array::element(self.interp, t)?;
+        let items: Vec<(PgTypeOid, Option<&str>)> =
+            elems.iter().map(constant_of).collect::<Option<_>>()?;
+        if items
+            .iter()
+            .any(|(i, v)| *i != elem || v.is_some_and(|v| !allowed::readable(*i, v)))
+        {
             return None;
         }
-        let items = elems
+        let array = if of == elem {
+            Array::of(items.iter().map(|(_, v)| v.map(str::to_owned)).collect())
+        } else {
+            let arrays = items
+                .iter()
+                .map(|(_, v)| Array::read(self.interp, of, (*v)?))
+                .collect::<Option<_>>()?;
+            Array::nested(arrays)?
+        };
+        Some(constant(t, Some(array.write(self.interp, t, of)?)))
+    }
+
+    /// A subscripting of a constant array by constants (`a[i]`, `a[l:u]`).
+    fn subscript(&self, base: &Cooked, subs: &[Subscripts]) -> Option<Cooked> {
+        let (t, value) = constant_of(base)?;
+        let elem = array::element(self.interp, t)?;
+        let slices = subs.iter().any(|(_, _, slice)| *slice);
+        let result = if slices { t } else { elem };
+        let Some(value) = value else {
+            return Some(constant(result, None));
+        };
+        if !allowed::readable(t, value) {
+            return None;
+        }
+        let array = Array::read(self.interp, elem, value)?;
+        // A bound: omitted, or its value (`None`: NULL).
+        let bound = |b: &Option<Cooked>| match b {
+            None => Some(Ok(None)),
+            Some(b) => match constant_of(b)? {
+                (_, None) => Some(Err(())),
+                (_, Some(i)) => Some(Ok(Some(i.parse::<i32>().ok()?))),
+            },
+        };
+        let bounds: Vec<_> = subs
             .iter()
-            .map(|e| match constant_of(e)? {
-                (t, v) if t == elem => Some(v.unwrap_or("NULL")),
-                _ => None,
+            .map(|(lower, upper, slice)| Some((bound(lower)?, bound(upper)?, *slice)))
+            .collect::<Option<_>>()?;
+        // A NULL bound makes the result NULL.
+        let bounds: std::result::Result<Vec<_>, ()> = bounds
+            .into_iter()
+            .map(|(lower, upper, slice)| match (lower?, upper?) {
+                // In a slicing, `[n]` is `[1:n]`.
+                (None, upper) if slices && !slice => Ok((Some(1), upper)),
+                bounds => Ok(bounds),
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some(constant(ty?.oid, Some(format!("{{{}}}", items.join(",")))))
+            .collect();
+        let Ok(bounds) = bounds else {
+            return Some(constant(result, None));
+        };
+        if slices {
+            let slice = array.slice(&bounds);
+            return Some(constant(t, Some(slice.write(self.interp, t, elem)?)));
+        }
+        let at: Vec<i32> = bounds.iter().map(|(_, i)| *i).collect::<Option<_>>()?;
+        Some(constant(elem, array.get(&at)))
+    }
+
+    /// `array || array`, `array || element`, `element || array`.
+    fn array_joined(
+        &self,
+        proc: &crate::pg_catalog::PgProc,
+        result: Option<PgTypeOid>,
+        args: &[(PgTypeOid, Option<&str>)],
+    ) -> Option<Cooked> {
+        if proc.prolang != crate::pg_catalog::INTERNAL_LANGUAGE {
+            return None;
+        }
+        let (prosrc, [l, r]) = (proc.prosrc.as_deref()?, args) else {
+            return None;
+        };
+        let (t, of) = match prosrc {
+            "array_cat" => (l.0, r.0),
+            "array_append" => (l.0, self.interp.array_type_of(r.0)?),
+            "array_prepend" => (r.0, self.interp.array_type_of(l.0)?),
+            _ => return None,
+        };
+        if t != of || result.is_some_and(|r| r != t) {
+            return None;
+        }
+        let elem = array::element(self.interp, t)?;
+        if [l, r]
+            .iter()
+            .any(|(t, v)| v.is_some_and(|v| !allowed::readable(*t, v)))
+        {
+            return None;
+        }
+        let read = |value: Option<&str>| match value {
+            Some(v) => Array::read(self.interp, elem, v),
+            None => Some(Array::of(Vec::new())),
+        };
+        let joined = match prosrc {
+            "array_cat" => match (l.1, r.1) {
+                (one, None) | (None, one) => {
+                    return Some(constant(t, one.map(str::to_owned)));
+                }
+                _ => read(l.1)?.joined(read(r.1)?)?,
+            },
+            "array_append" => read(l.1)?.with(r.1.map(str::to_owned), false)?,
+            _ => read(r.1)?.with(l.1.map(str::to_owned), true)?,
+        };
+        Some(constant(t, Some(joined.write(self.interp, t, elem)?)))
+    }
+
+    /// The bounds of an array, and how two of a type compare.
+    fn array_function(
+        &self,
+        proc: &crate::pg_catalog::PgProc,
+        args: &[(PgTypeOid, Option<&str>)],
+        collation: Collation,
+    ) -> Option<Cooked> {
+        if proc.prolang != crate::pg_catalog::INTERNAL_LANGUAGE {
+            return None;
+        }
+        let ((t, Some(value)), rest) = args.split_first()? else {
+            return None;
+        };
+        let elem = array::element(self.interp, *t)?;
+        if !allowed::readable(*t, value) {
+            return None;
+        }
+        let prosrc = proc.prosrc.as_deref()?;
+        let number = |n: Option<i32>| Some(constant(oid::INT4, n.map(|n| n.to_string())));
+        match (prosrc, rest) {
+            ("array_ndims" | "array_cardinality", []) => {
+                let array = Array::read(self.interp, elem, value)?;
+                match prosrc {
+                    "array_ndims" => {
+                        let n = i32::try_from(array.dimensions.len()).ok()?;
+                        number((n > 0).then_some(n))
+                    }
+                    _ => number(Some(i32::try_from(array.items.len()).ok()?)),
+                }
+            }
+            ("array_length" | "array_lower" | "array_upper", [(oid::INT4, Some(dimension))]) => {
+                let array = Array::read(self.interp, elem, value)?;
+                let dimension: i64 = dimension.parse().ok()?;
+                let bounds = usize::try_from(dimension - 1)
+                    .ok()
+                    .and_then(|d| array.dimensions.get(d));
+                number(match (prosrc, bounds) {
+                    (_, None) => None,
+                    ("array_length", Some((_, n))) => Some(*n),
+                    ("array_lower", Some((lower, _))) => Some(*lower),
+                    (_, Some((lower, n))) => Some(lower.checked_add(n - 1)?),
+                })
+            }
+            (
+                "array_eq" | "array_ne" | "array_lt" | "array_le" | "array_gt" | "array_ge",
+                [(other, Some(b))],
+            ) if t == other && allowed::readable(*t, b) => {
+                let equality = matches!(prosrc, "array_eq" | "array_ne");
+                let ordered = collation == Collation::None || collation.is_c();
+                if !(ordered || equality && collation.is_deterministic(self.interp)) {
+                    return None;
+                }
+                let by = super::comparison(crate::polymorphic::ANYARRAY)?;
+                Some(bool_const(Some(match prosrc {
+                    "array_eq" => super::equal_by(by, *t, value, b)?,
+                    "array_ne" => !super::equal_by(by, *t, value, b)?,
+                    "array_lt" => super::compare_by(by, *t, value, b)?.is_lt(),
+                    "array_le" => super::compare_by(by, *t, value, b)?.is_le(),
+                    "array_gt" => super::compare_by(by, *t, value, b)?.is_gt(),
+                    _ => super::compare_by(by, *t, value, b)?.is_ge(),
+                })))
+            }
+            _ => None,
+        }
     }
 }
+
+/// A subscript of a [`Kind::Subscript`].
+type Subscripts = (Option<Cooked>, Option<Cooked>, bool);
 
 /// Whether every locale maps the case of `text` as C does: ASCII without the
 /// letter whose mapping one changes (Turkish `i` → `İ`).

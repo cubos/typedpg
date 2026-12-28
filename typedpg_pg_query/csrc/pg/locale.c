@@ -25,8 +25,10 @@ pg_locale_t
 pg_newlocale_from_collation(Oid collid)
 {
 	/* jsonpath's input function compiles a like_regex pattern, which has the
-	 * same errors under any collation. */
-	if (collid != C_COLLATION_OID && !typedpg_reading_literal())
+	 * same errors under any collation.  The other function that names the
+	 * database's is jsonb's comparison: its callers only trust an "equal". */
+	if (collid != C_COLLATION_OID && collid != DEFAULT_COLLATION_OID &&
+		!typedpg_reading_literal())
 		typedpg_unavailable("a collation other than C");
 	return &c_locale;
 }
