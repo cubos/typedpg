@@ -24,6 +24,9 @@ const CALLS: usize = 160;
 
 /// Arguments the generator is unlikely to come up with together.
 const EXTRA: &[(&str, &[&str])] = &[
+    // Along the axes, where a distance is the same under every libm.
+    ("lseg_interpt", &["[(0,0),(2,0)]", "[(1,-1),(1,1)]"]),
+    ("close_lseg", &["[(0,0),(2,0)]", "[(1,-1),(1,1)]"]),
     ("extract_date", &["year", "2024-02-29"]),
     ("regexp_substr", &["foobarbaz", "b(..)", "1", "2", "i", "1"]),
     (

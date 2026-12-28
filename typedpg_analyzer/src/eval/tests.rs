@@ -89,6 +89,8 @@ fn constants_give_what_postgresql_gives() {
         ("gcd(12, 18)", "6"),
         ("5 # 3", "6"),
         ("1 << 40", "256"),
+        ("point '(1,5)' <-> point '(1,2)'", "3"),
+        ("circle '<(1,0),1>' * point '(2,0)'", "<(2,0),2>"),
         // numeric: PostgreSQL's scale.
         ("1.10 + 2.205", "3.305"),
         ("1.10 * 2.0", "2.200"),
@@ -244,7 +246,9 @@ fn what_is_not_certain_is_unknown() {
         "now() IS NULL",
         "CURRENT_DATE = CURRENT_DATE",
         "current_setting('x')",
-        // libm.
+        // libm: glibc and musl differ in a distance's last bit.
+        "point '(41.079217568784998,16.67275081737445)' <-> point '(0,0)'",
+        "circle '<(0,0),1>' * point '(3,4)'",
         "ln(2.0)",
         "2.0 ^ 3.0",
         "exp(2.0::float8)",

@@ -35,6 +35,8 @@ const BATTERY: &[&str] = &[
     "SELECT '$-123'::money",
     "SELECT '  12  '::money",
     "SELECT 'hello'::money",
+    "SELECT '{1,abc}'::money[]",
+    "SELECT '{\"1 000\"}'::money[]",
     "SELECT ''::money",
     "SELECT '(,]'::money",
     "SELECT '- - 1'::money",

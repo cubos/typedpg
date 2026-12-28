@@ -65,11 +65,14 @@ fn main() {
     // Compiled through a file of csrc/ that includes them: aset.c with its
     // malloc() charged to the evaluation in progress (csrc/pg/eval.c),
     // localtime.c with its functions guarded against a time zone nothing is
-    // known of, the range and row types with the splitting of a literal
-    // (csrc/parts.h).
+    // known of, cash.c telling the amount it reads, geo_ops.c with a hypot()
+    // every libm agrees on, the range and row types with the splitting of a
+    // literal (csrc/parts.h).
     for (imported, wrapper) in [
         ("src/backend/utils/mmgr/aset.c", "csrc/wrapped/aset.c"),
         ("src/timezone/localtime.c", "csrc/wrapped/localtime.c"),
+        ("src/backend/utils/adt/cash.c", "csrc/wrapped/cash.c"),
+        ("src/backend/utils/adt/geo_ops.c", "csrc/wrapped/geo_ops.c"),
         (
             "src/backend/utils/adt/rangetypes.c",
             "csrc/wrapped/rangetypes.c",

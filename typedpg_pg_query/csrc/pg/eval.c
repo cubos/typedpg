@@ -194,8 +194,8 @@ static bool world_read;
 /* Whether the clock may be read: by a literal, or by a time of day for its
  * zone.  Nothing else that reads it has one answer. */
 static bool clock_allowed;
-/* The money literal being read. */
-static const char *money_literal;
+/* The amount of money cash_in() is reading (csrc/wrapped/cash.c). */
+const char *typedpg_money_literal;
 /* What the evaluation gives depends on something not known here. */
 static bool value_unknown;
 
@@ -215,8 +215,10 @@ GetCurrentTransactionStartTimestamp(void)
 struct lconv *
 PGLC_localeconv(void)
 {
-	if (money_literal && strpbrk(money_literal, "0123456789") &&
-		money_literal[strspn(money_literal, "0123456789+-.,() \t\n\r\v\f")] != '\0')
+	const char *amount = typedpg_money_literal;
+
+	if (amount && strpbrk(amount, "0123456789") &&
+		amount[strspn(amount, "0123456789+-.,() \t\n\r\v\f")] != '\0')
 		typedpg_unavailable("the currency symbol");
 	world_read = true;
 	return unconstify(struct lconv *, &world->locale);
@@ -462,9 +464,7 @@ evaluate(ShimEvalOp op, Oid func, Oid rettype, int32 typmod, int nargs,
 				typedpg_unavailable("the libc's sscanf");
 			typedpg_offsets_discarded = elem == DATEOID ||
 				elem == TIMEOID || elem == TIMESTAMPOID;
-			money_literal = elem == CASHOID ? args[0].text : NULL;
 			value = read_value(rettype, args[0].text, typmod);
-			money_literal = NULL;
 			typedpg_offsets_discarded = false;
 			canonical_settings();
 			return write_canonical(rettype, value);
@@ -526,7 +526,7 @@ evaluate_once(ShimEvalOp op, Oid func, Oid rettype,
 	bytes_used = 0;
 	steps_used = 0;
 	clock_allowed = op == EVAL_INPUT || rettype == TIMETZOID;
-	money_literal = NULL;
+	typedpg_money_literal = NULL;
 	value_unknown = false;
 	evaluating = true;
 	InterruptPending = true;
